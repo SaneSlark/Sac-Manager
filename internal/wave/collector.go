@@ -279,7 +279,7 @@ func (c *Collector) decodeMessage(item message, count bool) (Station, []Frame, e
 		if frame.Start.Before(item.received.Add(-c.maxPast)) || frame.Start.After(item.received.Add(c.maxFuture)) {
 			if count {
 				c.stale.Add(1)
-				c.noteDrop(station, "stale", staleDetail(frame, item.received, c.maxPast, c.maxFuture))
+				c.noteDrop(station, "stale", staleDetail(frame, item.received))
 			}
 			continue
 		}
@@ -321,14 +321,14 @@ func (c *Collector) noteDrop(station Station, reason string, details ...string) 
 }
 
 // staleDetail explains which side of the accepted time window a frame fell on.
-func staleDetail(frame Frame, received time.Time, maxPast, maxFuture time.Duration) string {
+func staleDetail(frame Frame, received time.Time) string {
 	delta := frame.Start.Sub(received)
-	label, span, window := "超前", delta, maxFuture
+	label, span := "超前", delta
 	if delta < 0 {
-		label, span, window = "落后", -delta, maxPast
+		label, span = "落后", -delta
 	}
-	return fmt.Sprintf("时间%s %s（样本 %s，允许 %s）", label, formatSpan(span),
-		frame.Start.UTC().Format("2006-01-02 15:04:05.000"), formatSpan(window))
+	return fmt.Sprintf("时间越界：时间%s %s（%s）", label, formatSpan(span),
+		frame.Start.UTC().Format("2006-01-02 15:04:05.000"))
 }
 
 func formatSpan(span time.Duration) string {

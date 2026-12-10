@@ -559,6 +559,22 @@ func TestBrokenTraceIsSkippedWithoutStoppingTheWriter(t *testing.T) {
 	}
 }
 
+func TestStaleDetailTemplate(t *testing.T) {
+	received := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
+	cases := []struct {
+		start time.Time
+		want  string
+	}{
+		{received.Add(-100 * 24 * time.Hour), "时间越界：时间落后 100.0天（2026-09-01 06:00:00.000）"},
+		{received.Add(2 * time.Minute), "时间越界：时间超前 2.0分钟（2026-12-10 06:02:00.000）"},
+	}
+	for _, tc := range cases {
+		if got := staleDetail(Frame{Start: tc.start}, received); got != tc.want {
+			t.Errorf("staleDetail(%s)=%q, want %q", tc.start, got, tc.want)
+		}
+	}
+}
+
 func TestReportPersistsIngestStats(t *testing.T) {
 	dir := t.TempDir()
 	storage := filepath.Join(dir, "storage")
