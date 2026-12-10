@@ -1,0 +1,8 @@
+.git
+bin
+service/bin
+data
+storage
+source
+web/node_modules
+web/dist

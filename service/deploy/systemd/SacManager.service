@@ -1,0 +1,14 @@
+[Unit]
+Description=SacManager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sacmanager
+WorkingDirectory=/opt/SacManager
+ExecStart=/opt/SacManager/bin/SacManager -config /etc/SacManager/server.yaml
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

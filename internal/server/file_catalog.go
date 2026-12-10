@@ -1,0 +1,393 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+var (
+	fileCatalogBucket        = []byte("files")
+	fileCatalogTimeBucket    = []byte("time")
+	fileCatalogProjectBucket = []byte("project-time")
+	fileCatalogMetaBucket    = []byte("meta")
+)
+
+const catalogTimeLayout = "20060102150405.000000000"
+
+type catalogFile struct {
+	ID          string  `json:"id"`
+	Project     string  `json:"project"`
+	Name        string  `json:"name"`
+	Relative    string  `json:"-"`
+	Station     string  `json:"station"`
+	StationName string  `json:"station_name"`
+	Channel     string  `json:"channel"`
+	Start       string  `json:"start"`
+	Delta       float64 `json:"delta"`
+	Points      int64   `json:"points"`
+	Size        int64   `json:"size"`
+	SHA         string  `json:"sha"`
+	Received    int64   `json:"received"`
+	Missing     int64   `json:"missing"`
+}
+
+type storedCatalogFile struct {
+	File     catalogFile `json:"file"`
+	Relative string      `json:"relative"`
+}
+
+type fileCatalog struct {
+	db *bolt.DB
+}
+
+const fileCatalogQueueSchema = `
+CREATE TABLE IF NOT EXISTS file_catalog_changes(
+	sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+	file_id TEXT NOT NULL,
+	deleted INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS file_catalog_changes_order ON file_catalog_changes(sequence);
+CREATE TRIGGER IF NOT EXISTS files_catalog_insert AFTER INSERT ON files BEGIN
+	INSERT INTO file_catalog_changes(file_id,deleted) VALUES(NEW.id,0);
+END;
+CREATE TRIGGER IF NOT EXISTS files_catalog_update AFTER UPDATE OF id,project,name,station,channel,start,delta,points,size,sha,received ON files BEGIN
+	INSERT INTO file_catalog_changes(file_id,deleted) VALUES(NEW.id,0);
+END;
+CREATE TRIGGER IF NOT EXISTS files_catalog_path_update AFTER UPDATE OF relative ON files WHEN OLD.relative IS NOT NEW.relative BEGIN
+	INSERT INTO file_catalog_changes(file_id,deleted) VALUES(NEW.id,0);
+END;
+CREATE TRIGGER IF NOT EXISTS files_catalog_delete AFTER DELETE ON files BEGIN
+	INSERT INTO file_catalog_changes(file_id,deleted) VALUES(OLD.id,1);
+END;
+CREATE TRIGGER IF NOT EXISTS project_stations_catalog_insert AFTER INSERT ON project_stations BEGIN
+	INSERT INTO file_catalog_changes(file_id,deleted)
+	SELECT id,0 FROM files WHERE project=NEW.project AND station=NEW.station;
+END;
+CREATE TRIGGER IF NOT EXISTS project_stations_catalog_update AFTER UPDATE ON project_stations BEGIN
+	INSERT INTO file_catalog_changes(file_id,deleted)
+	SELECT id,0 FROM files WHERE project=OLD.project AND station=OLD.station;
+	INSERT INTO file_catalog_changes(file_id,deleted)
+	SELECT id,0 FROM files WHERE project=NEW.project AND station=NEW.station;
+END;
+CREATE TRIGGER IF NOT EXISTS project_stations_catalog_delete AFTER DELETE ON project_stations BEGIN
+	INSERT INTO file_catalog_changes(file_id,deleted)
+	SELECT id,0 FROM files WHERE project=OLD.project AND station=OLD.station;
+END;`
+
+func initFileCatalogQueue(db *sql.DB) error {
+	_, err := db.Exec(fileCatalogQueueSchema)
+	return err
+}
+
+func openFileCatalog(filename string) (*fileCatalog, error) {
+	if err := os.MkdirAll(filepath.Dir(filename), 0750); err != nil {
+		return nil, err
+	}
+	db, err := bolt.Open(filename, 0600, &bolt.Options{Timeout: time.Second})
+	if err != nil {
+		return nil, err
+	}
+	if err := db.Update(func(tx *bolt.Tx) error {
+		for _, name := range [][]byte{fileCatalogBucket, fileCatalogTimeBucket, fileCatalogProjectBucket, fileCatalogMetaBucket} {
+			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &fileCatalog{db: db}, nil
+}
+
+func (c *fileCatalog) close() error {
+	return c.db.Close()
+}
+
+func (c *fileCatalog) seed(db *sql.DB) error {
+	ready := false
+	if err := c.db.View(func(tx *bolt.Tx) error {
+		ready = bytes.Equal(tx.Bucket(fileCatalogMetaBucket).Get([]byte("ready")), []byte{1})
+		return nil
+	}); err != nil || ready {
+		return err
+	}
+	if _, err := db.Exec(`INSERT INTO file_catalog_changes(file_id,deleted) SELECT id,0 FROM files`); err != nil {
+		return err
+	}
+	return c.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(fileCatalogMetaBucket).Put([]byte("ready"), []byte{1})
+	})
+}
+
+func catalogTimeKey(start, id string) ([]byte, error) {
+	instant, err := time.Parse(time.RFC3339Nano, start)
+	if err != nil {
+		return nil, fmt.Errorf("invalid SAC start time %q: %w", start, err)
+	}
+	return []byte(instant.UTC().Format(catalogTimeLayout) + "\x00" + id), nil
+}
+
+func catalogProjectTimeKey(project, start, id string) ([]byte, error) {
+	key, err := catalogTimeKey(start, id)
+	if err != nil {
+		return nil, err
+	}
+	return append(append([]byte(project), 0), key...), nil
+}
+
+func (c *fileCatalog) apply(upserts []catalogFile, deletes []string) error {
+	return c.db.Update(func(tx *bolt.Tx) error {
+		files := tx.Bucket(fileCatalogBucket)
+		times := tx.Bucket(fileCatalogTimeBucket)
+		projects := tx.Bucket(fileCatalogProjectBucket)
+		for _, id := range deletes {
+			raw := files.Get([]byte(id))
+			if raw == nil {
+				continue
+			}
+			var old storedCatalogFile
+			if err := json.Unmarshal(raw, &old); err != nil {
+				return err
+			}
+			timeKey, err := catalogTimeKey(old.File.Start, old.File.ID)
+			if err != nil {
+				return err
+			}
+			projectKey, err := catalogProjectTimeKey(old.File.Project, old.File.Start, old.File.ID)
+			if err != nil {
+				return err
+			}
+			if err := times.Delete(timeKey); err != nil {
+				return err
+			}
+			if err := projects.Delete(projectKey); err != nil {
+				return err
+			}
+			if err := files.Delete([]byte(id)); err != nil {
+				return err
+			}
+		}
+		for _, file := range upserts {
+			if raw := files.Get([]byte(file.ID)); raw != nil {
+				var old storedCatalogFile
+				if err := json.Unmarshal(raw, &old); err != nil {
+					return err
+				}
+				oldTime, err := catalogTimeKey(old.File.Start, old.File.ID)
+				if err != nil {
+					return err
+				}
+				oldProjectTime, err := catalogProjectTimeKey(old.File.Project, old.File.Start, old.File.ID)
+				if err != nil {
+					return err
+				}
+				if err := times.Delete(oldTime); err != nil {
+					return err
+				}
+				if err := projects.Delete(oldProjectTime); err != nil {
+					return err
+				}
+			}
+			raw, err := json.Marshal(storedCatalogFile{File: file, Relative: file.Relative})
+			if err != nil {
+				return err
+			}
+			timeKey, err := catalogTimeKey(file.Start, file.ID)
+			if err != nil {
+				return err
+			}
+			projectKey, err := catalogProjectTimeKey(file.Project, file.Start, file.ID)
+			if err != nil {
+				return err
+			}
+			if err := files.Put([]byte(file.ID), raw); err != nil {
+				return err
+			}
+			if err := times.Put(timeKey, []byte(file.ID)); err != nil {
+				return err
+			}
+			if err := projects.Put(projectKey, []byte(file.ID)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (c *fileCatalog) get(id string) (catalogFile, error) {
+	var file catalogFile
+	err := c.db.View(func(tx *bolt.Tx) error {
+		raw := tx.Bucket(fileCatalogBucket).Get([]byte(id))
+		if raw == nil {
+			return sql.ErrNoRows
+		}
+		var stored storedCatalogFile
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			return err
+		}
+		file = stored.File
+		file.Relative = stored.Relative
+		return nil
+	})
+	return file, err
+}
+
+func (c *fileCatalog) list(ctx context.Context, from, to time.Time, project, keyword string, after time.Time, afterID string, limit int) ([]catalogFile, error) {
+	var items []catalogFile
+	lower := from.UTC().Format(catalogTimeLayout)
+	upper := to.UTC().Format(catalogTimeLayout)
+	keyword = strings.ToLower(keyword)
+	err := c.db.View(func(tx *bolt.Tx) error {
+		index := tx.Bucket(fileCatalogTimeBucket)
+		prefix := ""
+		if project != "" {
+			index = tx.Bucket(fileCatalogProjectBucket)
+			prefix = project + "\x00"
+		}
+		startKey := []byte(prefix + lower + "\x00")
+		endKey := []byte(prefix + upper + "\x00")
+		cursor := index.Cursor()
+		var key, value []byte
+		if !after.IsZero() {
+			cursorKey := []byte(prefix + after.UTC().Format(catalogTimeLayout) + "\x00" + afterID)
+			key, value = cursor.Seek(cursorKey)
+			if key == nil {
+				key, value = cursor.Last()
+			} else {
+				key, value = cursor.Prev()
+			}
+		} else {
+			key, value = cursor.Seek(endKey)
+			if key == nil {
+				key, value = cursor.Last()
+			} else {
+				key, value = cursor.Prev()
+			}
+		}
+		for key != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if string(key) < string(startKey) {
+				break
+			}
+			if len(value) == 0 {
+				return errors.New("SAC catalog contains an empty file ID")
+			}
+			raw := tx.Bucket(fileCatalogBucket).Get(value)
+			if raw == nil {
+				return fmt.Errorf("SAC catalog index references missing file %q", value)
+			}
+			var stored storedCatalogFile
+			if err := json.Unmarshal(raw, &stored); err != nil {
+				return err
+			}
+			file := stored.File
+			file.Relative = stored.Relative
+			if (project == "" || file.Project == project) &&
+				(keyword == "" || strings.Contains(strings.ToLower(file.Name), keyword) || strings.Contains(strings.ToLower(file.Station), keyword)) {
+				items = append(items, file)
+				if len(items) >= limit {
+					break
+				}
+			}
+			key, value = cursor.Prev()
+		}
+		return nil
+	})
+	return items, err
+}
+
+func missingPoints(name string) int64 {
+	base := strings.TrimSuffix(filepath.Base(name), filepath.Ext(name))
+	parts := strings.Split(base, "_")
+	if len(parts) < 6 || !strings.HasSuffix(parts[len(parts)-3], "Hz") {
+		return -1
+	}
+	missing, err := strconv.ParseInt(parts[len(parts)-1], 10, 64)
+	if err != nil || missing < 0 {
+		return -1
+	}
+	return missing
+}
+
+func (s *Server) runFileCatalog(ctx context.Context) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := s.syncFileCatalog(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("SAC metadata catalog update failed: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Server) syncFileCatalog(ctx context.Context) error {
+	rows, err := s.readDB().QueryContext(ctx, `SELECT sequence,file_id FROM file_catalog_changes ORDER BY sequence LIMIT 256`)
+	if err != nil {
+		return err
+	}
+	ids := make(map[string]struct{}, 256)
+	var lastSequence int64
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&lastSequence, &id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids[id] = struct{}{}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+
+	var upserts []catalogFile
+	var deletes []string
+	// Queue rows can outlive a later update or recreation of the same file ID.
+	for id := range ids {
+		var file catalogFile
+		var missing sql.NullInt64
+		err := s.readDB().QueryRowContext(ctx, `SELECT f.id,f.project,f.name,f.relative,f.station,COALESCE(p.name,''),f.channel,f.start,f.delta,f.points,f.size,f.sha,f.received,
+			(SELECT w.missing FROM wave_hours w WHERE w.project=f.project AND w.relative=f.relative AND f.source='mqtt-direct' LIMIT 1)
+			FROM files f LEFT JOIN project_stations p ON p.project=f.project AND p.station=f.station WHERE f.id=?`, id).
+			Scan(&file.ID, &file.Project, &file.Name, &file.Relative, &file.Station, &file.StationName, &file.Channel, &file.Start, &file.Delta, &file.Points, &file.Size, &file.SHA, &file.Received, &missing)
+		if errors.Is(err, sql.ErrNoRows) {
+			deletes = append(deletes, id)
+		} else if err != nil {
+			return err
+		} else {
+			if missing.Valid {
+				file.Missing = missing.Int64
+			} else {
+				file.Missing = missingPoints(file.Name)
+			}
+			upserts = append(upserts, file)
+		}
+	}
+	if err := s.catalog.apply(upserts, deletes); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM file_catalog_changes WHERE sequence<=?`, lastSequence)
+	return err
+}

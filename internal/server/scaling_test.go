@@ -1,0 +1,169 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"testing/fstest"
+
+	"sacmanager/internal/config"
+	"sacmanager/internal/state"
+	"sacmanager/internal/wave"
+)
+
+func TestArchiveSummariesBackfillAndTrackChanges(t *testing.T) {
+	db, err := state.Open(filepath.Join(t.TempDir(), "manager.db"), schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	insert := `INSERT INTO files(id,project,station,channel,relative,size,received) VALUES(?,?,'111','EHZ',?,?,?)`
+	if _, err = db.Exec(insert, "first", "p1", "one.sac", 20, 64800); err != nil {
+		t.Fatal(err)
+	}
+	if err = initFileSummaries(db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(insert, "other", "p2", "one.sac", 20, 64800); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`UPDATE files SET relative='two.sac',size=30,received=64800+86400 WHERE id='first'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`DELETE FROM files WHERE id='other'`); err != nil {
+		t.Fatal(err)
+	}
+	if err = initFileSummaries(db); err != nil {
+		t.Fatal(err)
+	}
+	for sql, want := range map[string]int{
+		"SELECT bytes FROM file_storage":                                       30,
+		"SELECT files FROM file_storage":                                       1,
+		"SELECT bytes FROM file_days WHERE day=2":                              30,
+		"SELECT bytes FROM file_days WHERE day=1":                              0,
+		"SELECT files FROM file_projects WHERE project='p2'":                   0,
+		"SELECT files FROM file_stations WHERE project='p1' AND station='111'": 1,
+	} {
+		var got int
+		if err = db.QueryRow(sql).Scan(&got); err != nil || got != want {
+			t.Fatalf("%q = %d, want %d, err=%v", sql, got, want, err)
+		}
+	}
+}
+
+func TestFileCursorFiltersBeijingDateAndPaginatesTies(t *testing.T) {
+	database := filepath.Join(t.TempDir(), "manager.db")
+	db, err := state.Open(database, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err = initFileSummaries(db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wave.NewArchive(db, "field", t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err = initFileCatalogQueue(db); err != nil {
+		t.Fatal(err)
+	}
+	for n, stamp := range []string{"2026-11-10T15:59:59.9Z", "2026-11-10T16:00:00Z", "2026-11-10T16:00:00.1Z", "2026-11-10T16:00:00.1Z", "2026-11-11T16:00:00Z"} {
+		id := fmt.Sprintf("%064x", n)
+		name := fmt.Sprintf("%d.sac", n)
+		if _, err = db.Exec(`INSERT INTO files(id,project,name,relative,station,channel,start,delta,points,size,sha,received)
+			VALUES(?,'field',?,?,'111','EHZ',?,1,3600,50,'test-sha',1)`, id, name, name, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	catalog, err := openFileCatalog(filepath.Join(t.TempDir(), "files.bolt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer catalog.close()
+	rd, err := state.OpenReader(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rd.Close()
+	s := &Server{cfg: config.Server{Admin: config.AdminAuth{Username: "test", Password: "test"}}, db: db, reader: rd, catalog: catalog}
+	if err = s.syncFileCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	record, err := catalog.get(fmt.Sprintf("%064x", 3))
+	if err != nil || record.Relative != "3.sac" {
+		t.Fatalf("catalog file lookup relative=%q err=%v", record.Relative, err)
+	}
+	if _, err = db.Exec(`UPDATE files SET relative='moved/3.sac' WHERE id=?`, record.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.syncFileCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if record, err = catalog.get(record.ID); err != nil || record.Relative != "moved/3.sac" {
+		t.Fatalf("catalog retained the previous path: %q, error=%v", record.Relative, err)
+	}
+	handler := s.router(nil, fstest.MapFS{})
+	next := ""
+	for _, want := range []int{3, 2, 1} {
+		request := httptest.NewRequest(http.MethodGet, "/api/files?from=2026-11-11&to=2026-11-11&limit=1&cursor="+next, nil)
+		request.SetBasicAuth("test", "test")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != 200 {
+			t.Fatalf("list status %d: %s", response.Code, response.Body.String())
+		}
+		var page struct {
+			Items []struct{ ID string }
+			Next  string `json:"next_cursor"`
+		}
+		if err = json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) != 1 || page.Items[0].ID != fmt.Sprintf("%064x", want) {
+			t.Fatalf("expected row %d, got %v", want, page.Items)
+		}
+		next = page.Next
+	}
+	if next != "" {
+		t.Fatal("cursor unexpectedly includes files outside selected date")
+	}
+}
+
+func TestWALReaderDoesNotHoldWriterConnection(t *testing.T) {
+	database := filepath.Join(t.TempDir(), "manager.db")
+	db, err := state.Open(database, `CREATE TABLE test(id INTEGER)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	reader, err := state.OpenReader(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	tx, err := reader.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var count int
+	if err = tx.QueryRow("SELECT COUNT(*) FROM test").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("initial reader count=%d, err=%v", count, err)
+	}
+	if _, err = db.Exec("INSERT INTO test VALUES(1)"); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.QueryRow("SELECT COUNT(*) FROM test").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("snapshot count=%d, err=%v", count, err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err = reader.QueryRow("SELECT COUNT(*) FROM test").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("new read count=%d, err=%v", count, err)
+	}
+}

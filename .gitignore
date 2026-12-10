@@ -1,0 +1,6 @@
+/service/bin/
+/data/
+/storage/
+/configs/server.yaml
+/configs/server.docker.yaml
+/web/node_modules/

@@ -1,0 +1,50 @@
+package broker
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"testing"
+
+	"github.com/eclipse/paho.mqtt.golang/packets"
+	"sacmanager/internal/protocol"
+)
+
+func TestMQTTConnectionReadsPacketsAcrossBoundaries(t *testing.T) {
+	var stream bytes.Buffer
+	publish := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+	publish.Qos, publish.MessageID = 1, 17
+	publish.TopicName = "AA/11/22/U"
+	publish.Payload = bytes.Repeat([]byte{0x55}, protocol.MaxWavePayload)
+	for _, packet := range []packets.ControlPacket{packets.NewControlPacket(packets.Pingresp), publish, packets.NewControlPacket(packets.Pingresp)} {
+		if err := packet.Write(&stream); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conn := &limitedMQTTConn{reader: bufio.NewReaderSize(&stream, 16)}
+	if _, err := packets.ReadPacket(conn); err != nil {
+		t.Fatal(err)
+	}
+	packet, err := packets.ReadPacket(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	received, ok := packet.(*packets.PublishPacket)
+	if !ok || received.TopicName != publish.TopicName || received.MessageID != publish.MessageID || !bytes.Equal(received.Payload, publish.Payload) {
+		t.Fatal("MQTT publish changed in transit")
+	}
+	if packet, err := packets.ReadPacket(conn); err != nil {
+		t.Fatalf("trailing ping response: %v, %v", packet, err)
+	} else if _, ok := packet.(*packets.PingrespPacket); !ok {
+		t.Fatalf("trailing packet is %T", packet)
+	}
+}
+
+func TestMQTTConnectionRejectsOversizeBeforeReadingBody(t *testing.T) {
+	length := maxMQTTPacketBody + 1
+	header := []byte{0x30, byte(length&127) | 128, byte(length>>7&127) | 128, byte(length >> 14)}
+	conn := &limitedMQTTConn{reader: bufio.NewReader(bytes.NewReader(header))}
+	if _, err := packets.ReadPacket(conn); !errors.Is(err, errMQTTPacketTooLarge) {
+		t.Fatalf("oversize header error=%v, want %v", err, errMQTTPacketTooLarge)
+	}
+}

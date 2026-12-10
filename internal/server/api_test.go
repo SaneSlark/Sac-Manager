@@ -1,0 +1,467 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"sacmanager/internal/config"
+	"sacmanager/internal/state"
+	"sacmanager/internal/wave"
+)
+
+func TestLiveStationsUseRecentMQTTPacketsWithoutDatabase(t *testing.T) {
+	s := &Server{
+		cfg:      config.Server{Admin: config.AdminAuth{Username: "admin", Password: "test"}, OnlineFor: time.Minute},
+		activity: stationActivity{seen: make(map[wave.Station]int64)},
+	}
+	now := time.Now()
+	packet := make([]byte, 8+1164)
+	packet[0], packet[4], packet[5], packet[6] = 0x55, 0x8c, 0x04, 0x1a
+	s.activity.record("ide/F0/F0/AAA/U", packet, now)
+	s.activity.record("F0/F0/AAA/U", packet, now)
+	s.activity.record("0/0/BBB/U", packet, now.Add(-2*time.Minute))
+	s.activity.record("0/0/CCC/U", packet[:8], now)
+	s.activity.record("0/0/DDD/D", packet, now)
+	handler := s.router(nil, fstest.MapFS{})
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.SetBasicAuth("admin", "test")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res
+	}
+	res := get("/api/stations/live")
+	var result struct {
+		Online int
+		Items  []activeStation
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if res.Code != http.StatusOK || result.Online != 1 || len(result.Items) != 1 || result.Items[0].Station != "AAA" {
+		t.Fatalf("unexpected status %d, activity %+v", res.Code, result)
+	}
+	res = get("/api/overview")
+	var overview map[string]any
+	if err := json.Unmarshal(res.Body.Bytes(), &overview); err != nil {
+		t.Fatal(err)
+	}
+	if res.Code != http.StatusOK || overview["online_stations"] != float64(1) || overview["files"] != nil {
+		t.Fatalf("unexpected status %d, overview %+v", res.Code, overview)
+	}
+}
+
+func TestRouterAuthenticatesConfiguredAdminCredentials(t *testing.T) {
+	db, err := state.Open(filepath.Join(t.TempDir(), "manager.db"), schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := initFileSummaries(db); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{
+		cfg: config.Server{Admin: config.AdminAuth{Username: "web-admin", Password: "web-password"}},
+		db:  db,
+	}
+	handler := s.router(nil, fstest.MapFS{})
+	for _, test := range []struct {
+		name     string
+		username string
+		password string
+		want     int
+	}{
+		{name: "missing credentials", want: http.StatusUnauthorized},
+		{name: "wrong password", username: "web-admin", password: "wrong", want: http.StatusUnauthorized},
+		{name: "valid credentials", username: "web-admin", password: "web-password", want: http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/api/projects", nil)
+			if test.username != "" {
+				request.SetBasicAuth(test.username, test.password)
+			}
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != test.want {
+				t.Fatalf("status %d, want %d", response.Code, test.want)
+			}
+		})
+	}
+}
+
+func TestSystemSettingsPersistAndKeepMQTTPasswordWhenBlank(t *testing.T) {
+	dir := t.TempDir()
+	storage := filepath.Join(dir, "storage")
+	if err := os.Mkdir(storage, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(dir, "server.yaml")
+	data := []byte(`id: center
+database: manager.db
+storage: storage
+webadmin:
+  username: web-admin
+  password: web-password
+direct:
+  mqtt:
+    broker: tcp://127.0.0.1:1883
+    username: old-user
+    password: old-password
+  topics:
+    - old/topic
+`)
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadServer(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := state.Open(filepath.Join(dir, "manager.db"), schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	handler := (&Server{cfg: cfg, db: db}).router(nil, fstest.MapFS{})
+
+	body, err := json.Marshal(map[string]any{
+		"storage": filepath.Join(dir, "new-storage"), "mqtt_broker": "tcp://broker.example:1885",
+		"mqtt_username": "new-user", "mqtt_password": "", "topics": []string{"+/+/+/U"},
+		"archive_targets":     []config.ArchiveTarget{{ID: "nas-a", Path: filepath.Join(dir, "nas-a"), MinFreeGiB: 20}},
+		"archive_late_window": "24h",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader(body))
+	request.SetBasicAuth("web-admin", "web-password")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("PUT /api/settings returned %d: %s", response.Code, response.Body.String())
+	}
+
+	updated, err := config.LoadServer(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Storage != filepath.Join(dir, "new-storage") || updated.Direct.MQTT.Broker != "tcp://broker.example:1885" ||
+		updated.Direct.MQTT.Username != "new-user" || updated.Direct.MQTT.Password != "old-password" {
+		t.Fatalf("unexpected saved settings: storage=%q MQTT=%+v", updated.Storage, updated.Direct.MQTT)
+	}
+	if len(updated.Direct.Topics) != 1 || updated.Direct.Topics[0] != "+/+/+/U" {
+		t.Fatalf("unexpected saved topics: %#v", updated.Direct.Topics)
+	}
+	if updated.Direct.MaxPast != 24*time.Hour || len(updated.ArchiveTargets) != 1 ||
+		updated.ArchiveTargets[0] != (config.ArchiveTarget{ID: "nas-a", Path: filepath.Join(dir, "nas-a"), MinFreeGiB: 20}) {
+		t.Fatalf("unexpected saved archives: %+v, window=%s", updated.ArchiveTargets, updated.Direct.MaxPast)
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "/api/settings", nil)
+	request.SetBasicAuth("web-admin", "web-password")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET /api/settings returned %d: %s", response.Code, response.Body.String())
+	}
+	var result map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := result["mqtt_password"]; exists {
+		t.Fatal("GET /api/settings exposed the MQTT password")
+	}
+
+	for _, payload := range []string{`{"archive_late_window":"48h"}`, `{"mqtt_username":"other-user"}`} {
+		request := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(payload))
+		request.SetBasicAuth("web-admin", "web-password")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("partial PUT /api/settings returned %d: %s", response.Code, response.Body.String())
+		}
+	}
+	partial, err := config.LoadServer(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if partial.Direct.MaxPast != 48*time.Hour || partial.Direct.MQTT.Username != "other-user" ||
+		partial.Storage != updated.Storage || len(partial.ArchiveTargets) != 1 || partial.ArchiveTargets[0] != updated.ArchiveTargets[0] ||
+		partial.Direct.MQTT.Broker != updated.Direct.MQTT.Broker || partial.Direct.MQTT.Password != updated.Direct.MQTT.Password ||
+		len(partial.Direct.Topics) != 1 || partial.Direct.Topics[0] != updated.Direct.Topics[0] {
+		t.Fatal("saving one section lost the other settings")
+	}
+}
+
+func TestProjectStationsCanBeAddedAndListed(t *testing.T) {
+	db, err := state.Open(filepath.Join(t.TempDir(), "manager.db"), schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO projects(id,name) VALUES('field','Field')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wave.NewArchive(db, "field", t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := initFileSummaries(db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO wave_stations VALUES('field','ST001','AA','NORTH',0,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO wave_hours(project,hour,node,channel,rate) VALUES
+		('field',3600,'ST001','EHZ',100), ('field',7200,'ST001','EHZ',500),
+		('field',7200,'ST001','EHN',250), ('field',7200,'ST001','EHE',250),
+		('field',7200,'AA/SOUTH:ST001','EHZ',1000)`); err != nil {
+		t.Fatal(err)
+	}
+	handler := (&Server{
+		cfg: config.Server{Admin: config.AdminAuth{Username: "web-admin", Password: "web-password"}, Direct: &config.Direct{Project: "field"}},
+		db:  db,
+	}).router(nil, fstest.MapFS{})
+	request := httptest.NewRequest(http.MethodPut, "/api/projects/field/stations/ST001", bytes.NewBufferString(`{"name":"North Ridge"}`))
+	request.SetBasicAuth("web-admin", "web-password")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("PUT station returned %d: %s", response.Code, response.Body.String())
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "/api/projects/field/stations", nil)
+	request.SetBasicAuth("web-admin", "web-password")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET project stations returned %d: %s", response.Code, response.Body.String())
+	}
+	var stations []map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &stations); err != nil {
+		t.Fatal(err)
+	}
+	if len(stations) != 1 || stations[0]["station"] != "ST001" || stations[0]["name"] != "North Ridge" {
+		t.Fatalf("unexpected project stations: %#v", stations)
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "/api/stations", nil)
+	request.SetBasicAuth("web-admin", "web-password")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET /api/stations returned %d: %s", response.Code, response.Body.String())
+	}
+	var stationRows []map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &stationRows); err != nil {
+		t.Fatal(err)
+	}
+	if len(stationRows) != 1 || stationRows[0]["station_name"] != "North Ridge" {
+		t.Fatalf("station name was not joined to the station list: %#v", stationRows)
+	}
+	if stationRows[0]["sample_rates_hz"] != "250 / 500" {
+		t.Fatalf("unexpected latest station sample rates: %#v", stationRows[0]["sample_rates_hz"])
+	}
+
+	request = httptest.NewRequest(http.MethodPut, "/api/projects/field", bytes.NewBufferString(`{"name":"Renamed Field"}`))
+	request.SetBasicAuth("web-admin", "web-password")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("PUT project returned %d: %s", response.Code, response.Body.String())
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "/api/stations/projects", nil)
+	request.SetBasicAuth("web-admin", "web-password")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET station projects returned %d: %s", response.Code, response.Body.String())
+	}
+	var stationProjects struct {
+		DefaultProjectName string           `json:"default_project_name"`
+		Assignments        []map[string]any `json:"assignments"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &stationProjects); err != nil {
+		t.Fatal(err)
+	}
+	if stationProjects.DefaultProjectName != "Renamed Field" {
+		t.Fatalf("unexpected default project: %q", stationProjects.DefaultProjectName)
+	}
+	assignments := stationProjects.Assignments
+	if len(assignments) != 1 || assignments[0]["station"] != "ST001" || assignments[0]["project_name"] != "Renamed Field" {
+		t.Fatalf("unexpected station project assignments: %#v", assignments)
+	}
+}
+
+func TestDefaultProjectIncludesObservedStations(t *testing.T) {
+	db, err := state.Open(filepath.Join(t.TempDir(), "manager.db"), schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := wave.NewArchive(db, "field", t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := initFileSummaries(db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO wave_stations VALUES
+		('field','AA/N:ARCHIVED','AA','N',0,0,0), ('field','AA/N:MOVED','AA','N',0,0,0);
+		INSERT INTO file_stations VALUES ('field','ARCHIVED','Z',1), ('field','IMPORTED','Z',1);
+		INSERT INTO project_stations VALUES ('other','MOVED','Moved Station'), ('field','NAMED','Named Station')`); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{
+		cfg: config.Server{Admin: config.AdminAuth{Username: "admin", Password: "test"},
+			Direct: &config.Direct{Project: "field"}, OnlineFor: time.Minute},
+		db: db,
+		activity: stationActivity{seen: map[wave.Station]int64{
+			{Network: "AA", Group: "N", Node: "ABC"}: time.Now().Unix(),
+		}},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/projects/field/stations", nil)
+	req.SetBasicAuth("admin", "test")
+	res := httptest.NewRecorder()
+	s.router(nil, fstest.MapFS{}).ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("GET default project stations returned %d: %s", res.Code, res.Body.String())
+	}
+	var stations []struct{ Station, Name string }
+	if err := json.Unmarshal(res.Body.Bytes(), &stations); err != nil {
+		t.Fatal(err)
+	}
+	if len(stations) != 4 || stations[0].Station != "ABC" || stations[1].Station != "ARCHIVED" ||
+		stations[2].Station != "IMPORTED" || stations[3].Station != "NAMED" || stations[3].Name != "Named Station" {
+		t.Fatalf("unexpected default project stations: %+v", stations)
+	}
+}
+
+func TestStorageCountsClosedDirectAndLegacyBacklogs(t *testing.T) {
+	dir := t.TempDir()
+	database := filepath.Join(dir, "manager.db")
+	db, err := state.Open(database, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := wave.NewArchive(db, "field", dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := initFileSummaries(db); err != nil {
+		t.Fatal(err)
+	}
+	hour := time.Now().UTC().Truncate(time.Hour)
+	closedHour, legacyHour := hour.Add(-time.Hour).Unix(), hour.Add(-2*time.Hour).Unix()
+	if _, err := db.Exec(`INSERT INTO wave_direct_hours(project,hour,node,channel,rate,network,station_group,relative,finalized) VALUES
+		('field',?,'1','EHZ',1,'A','B','direct.sac',0),('field',?,'2','EHZ',1,'A','B','current.sac',0),
+		('field',?,'3','EHZ',1,'A','B','done.sac',1)`, closedHour, hour.Unix(), legacyHour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO wave_hours(project,hour,node,channel,rate,relative,pending_since) VALUES
+		('field',?,'1','EHZ',1,'direct.sac',1),('field',?,'2','EHZ',1,'legacy.sac',1)`, closedHour, legacyHour); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{db: db, cfg: config.Server{Database: database, Storage: dir, Direct: &config.Direct{Project: "field"},
+		Admin: config.AdminAuth{Username: "admin", Password: "test"}}}
+	request := httptest.NewRequest(http.MethodGet, "/api/storage", nil)
+	request.SetBasicAuth("admin", "test")
+	response := httptest.NewRecorder()
+	s.router(nil, fstest.MapFS{}).ServeHTTP(response, request)
+	var result struct {
+		Pending int   `json:"pending_archives"`
+		Oldest  int64 `json:"oldest_pending_hour"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK || result.Pending != 2 || result.Oldest != legacyHour {
+		t.Fatalf("storage status=%d, response=%s, error=%v", response.Code, response.Body, err)
+	}
+}
+
+func TestAdminShutdownEndpoint(t *testing.T) {
+	s := &Server{cfg: config.Server{Admin: config.AdminAuth{Username: "admin", Password: "test"}}}
+	handler := s.router(nil, fstest.MapFS{})
+	call := func(auth bool) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/api/admin/shutdown", nil)
+		if auth {
+			request.SetBasicAuth("admin", "test")
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	}
+	if response := call(false); response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated shutdown status=%d", response.Code)
+	}
+	if response := call(true); response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("shutdown without hook status=%d", response.Code)
+	}
+	var requested bool
+	s.requestShutdown = func() { requested = true }
+	if response := call(true); response.Code != http.StatusAccepted || !requested {
+		t.Fatalf("shutdown status=%d requested=%v", response.Code, requested)
+	}
+}
+
+func TestIngestHealthEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	database := filepath.Join(dir, "manager.db")
+	db, err := state.Open(database, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS wave_ingest_stats(minute INTEGER PRIMARY KEY,submitted INTEGER NOT NULL DEFAULT 0,
+		decoded INTEGER NOT NULL DEFAULT 0,written INTEGER NOT NULL DEFAULT 0,invalid INTEGER NOT NULL DEFAULT 0,
+		stale INTEGER NOT NULL DEFAULT 0,dropped INTEGER NOT NULL DEFAULT 0,acks_dropped INTEGER NOT NULL DEFAULT 0,
+		layout_deferred INTEGER NOT NULL DEFAULT 0,layout_overflow INTEGER NOT NULL DEFAULT 0,
+		queue_bytes INTEGER NOT NULL DEFAULT 0,push_max_ms INTEGER NOT NULL DEFAULT 0,push_wait_ms INTEGER NOT NULL DEFAULT 0);
+		CREATE TABLE IF NOT EXISTS wave_ingest_station_stats(minute INTEGER NOT NULL,station TEXT NOT NULL,
+		stale INTEGER NOT NULL DEFAULT 0,invalid INTEGER NOT NULL DEFAULT 0,
+		detail TEXT NOT NULL DEFAULT '',PRIMARY KEY(minute,station))`); err != nil {
+		t.Fatal(err)
+	}
+	minute := time.Now().Unix() / 60 * 60
+	if _, err := db.Exec(`INSERT INTO wave_ingest_stats(minute,submitted,decoded,written,invalid,stale,dropped,queue_bytes)
+		VALUES(?,100,100,90,0,0,0,1024)`, minute-60); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO wave_ingest_stats(minute,submitted,decoded,written,invalid,stale,dropped,queue_bytes,push_max_ms)
+		VALUES(?,50,50,40,0,0,1,2048,812)`, minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO wave_ingest_station_stats(minute,station,stale,invalid,detail) VALUES(?,?,7,1,'时间落后 1.0天')`, minute, "0/0/191B00AA"); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{db: db, reader: db, cfg: config.Server{Admin: config.AdminAuth{Username: "admin", Password: "test"}}}
+	request := httptest.NewRequest(http.MethodGet, "/api/ingest/health", nil)
+	request.SetBasicAuth("admin", "test")
+	response := httptest.NewRecorder()
+	s.router(nil, fstest.MapFS{}).ServeHTTP(response, request)
+	var payload struct {
+		Alert    bool             `json:"alert"`
+		Stall    bool             `json:"stall"`
+		Latest   map[string]any   `json:"latest"`
+		History  []map[string]any `json:"history"`
+		Stations []map[string]any `json:"stations"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode: %v (%s)", err, response.Body)
+	}
+	if response.Code != http.StatusOK || !payload.Alert || len(payload.History) != 2 {
+		t.Fatalf("status=%d alert=%v history=%d body=%s", response.Code, payload.Alert, len(payload.History), response.Body)
+	}
+	if !payload.Stall {
+		t.Fatalf("stall not reported for push_max_ms=812: %s", response.Body)
+	}
+	if len(payload.Stations) != 1 || payload.Stations[0]["station"] != "0/0/191B00AA" ||
+		payload.Stations[0]["detail"] != "时间落后 1.0天" {
+		t.Fatalf("stations=%v", payload.Stations)
+	}
+}

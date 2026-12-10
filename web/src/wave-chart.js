@@ -1,0 +1,86 @@
+import { init, use } from 'echarts/core'
+import { LineChart } from 'echarts/charts'
+import { GraphicComponent, GridComponent, TooltipComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+
+use([LineChart, GraphicComponent, GridComponent, TooltipComponent, CanvasRenderer])
+
+const clock = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+})
+const detailedClock = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hourCycle: 'h23',
+})
+
+export function createWaveChart(box) {
+  const chart = init(box)
+  return {
+    resize: () => chart.resize(),
+    dispose: () => chart.dispose(),
+    draw(traces, normalization, gain) {
+      const first = Math.min(...traces.map(({ header }) => Date.parse(header.start)))
+      const span = Math.max(1, ...traces.map(({ header }) =>
+        Math.round(Date.parse(header.start) - first + header.points * header.delta * 1000)))
+      const globalPeak = Math.max(...traces.map(({ trace }) => trace.peak))
+      const tick = span === 3600000 && box.clientWidth >= 750 ? 360000 : undefined
+      const grid = [], xAxis = [], yAxis = [], series = [], graphic = []
+      const height = Math.max(1, box.clientHeight - 36)
+      const rowHeight = height / traces.length
+
+      traces.forEach(({ header, trace, row }, index) => {
+        const top = 5 + index * rowHeight
+        const bottom = index === traces.length - 1
+        const offset = Date.parse(header.start) - first
+        const step = header.delta * 1000
+        const scale = gain / ((normalization === 'global' ? globalPeak : trace.peak) || 1)
+        const station = row.station || header.station
+        const channel = row.channel || header.channel
+        const label = traces.length === 1 ? station : [station, channel].filter(Boolean).join(' ')
+        let nextGap = 0
+        const data = trace.indices.map((sample, i) => {
+          const time = offset + sample * step
+          if (i === trace.gaps[nextGap]) {
+            nextGap++
+            return [time, null]
+          }
+          return [time, (trace.values[i] - trace.mean) * scale]
+        })
+
+        grid.push({ left: 37, right: traces.length > 1 ? 105 : 86, top, height: rowHeight - 7 })
+        xAxis.push({
+          gridIndex: index, type: 'value', min: 0, max: span, interval: tick,
+          splitNumber: box.clientWidth < 600 ? 4 : 10, splitLine: { show: false },
+          axisLine: { show: bottom, onZero: false, lineStyle: { color: '#334155' } },
+          axisTick: { show: bottom },
+          axisLabel: { show: bottom, showMinLabel: true, showMaxLabel: true, hideOverlap: true,
+            color: '#334155', fontSize: 10, formatter: value => clock.format(first + value) },
+        })
+        yAxis.push({
+          gridIndex: index, type: 'value', min: -1, max: 1, interval: 1,
+          axisLine: { show: true, lineStyle: { color: '#334155' } }, axisTick: { show: true, length: 3 },
+          axisLabel: { color: '#334155', fontSize: 10 },
+          splitLine: { lineStyle: { color: '#e1e8f2' } },
+        })
+        series.push({
+          type: 'line', name: label, xAxisIndex: index, yAxisIndex: index, data, clip: true,
+          showSymbol: false, connectNulls: false, lineStyle: { color: '#506ec6', width: 1.2 },
+          itemStyle: { color: '#506ec6' }, emphasis: { disabled: true },
+        })
+        const missingPercent = 100 * trace.missing_samples / header.points
+        graphic.push({
+          type: 'text', right: 5, top: top + (rowHeight - 7) / 2 - 6, silent: true,
+          style: { text: Number.isFinite(missingPercent) ? `${label}\n缺失 ${missingPercent.toFixed(2)}%` : label,
+            fill: '#334155', font: '11px sans-serif', lineHeight: 16, width: 77, overflow: 'truncate' },
+        })
+      })
+
+      chart.setOption({
+        animation: false, grid, xAxis, yAxis, graphic, series,
+        tooltip: { trigger: 'axis', renderMode: 'richText', confine: true,
+          formatter: params => params.length ? [detailedClock.format(first + params[0].value[0]),
+            ...params.map(({ seriesName, value }) => `${seriesName}  ${value[1] == null ? '缺失' : value[1].toFixed(3)}`)].join('\n') : '' },
+      }, { notMerge: true })
+    },
+  }
+}
