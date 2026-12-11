@@ -40,6 +40,12 @@ direct:
 	if got := cfg.Direct.SubscriptionQoS(); got != 1 {
 		t.Fatalf("default subscription QoS=%d, want 1", got)
 	}
+	if cfg.Direct.Project != "Default" {
+		t.Fatalf("default project = %q, want Default", cfg.Direct.Project)
+	}
+	if cfg.FrameCacheMiB != 1024 {
+		t.Fatalf("default frame cache = %d MiB, want 1024 MiB", cfg.FrameCacheMiB)
+	}
 	if cfg.Direct.MQTT.Username != "mqtt-user" || cfg.Direct.MQTT.Password != "mqtt-password" {
 		t.Fatalf("unexpected MQTT credentials: %+v", cfg.Direct.MQTT)
 	}
@@ -56,7 +62,7 @@ webadmin:
   username: web-admin
   password: web-password
 direct:
-  project: field
+  project: survey
   qos: 0
   mqtt:
     broker: tcp://127.0.0.1:1883
@@ -84,6 +90,9 @@ direct:
 	}
 	if got := updated.Direct.SubscriptionQoS(); got != 0 {
 		t.Fatalf("explicit subscription QoS=%d, want 0", got)
+	}
+	if updated.Direct.Project != "survey" {
+		t.Fatalf("explicit project changed: %q", updated.Direct.Project)
 	}
 	if updated.Storage != cfg.Storage || updated.Direct.MQTT != cfg.Direct.MQTT {
 		t.Fatalf("settings were not persisted: storage=%q MQTT=%+v", updated.Storage, updated.Direct.MQTT)

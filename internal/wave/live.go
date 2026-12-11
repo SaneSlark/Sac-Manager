@@ -11,7 +11,6 @@ import (
 	"os"
 	"path"
 	"runtime"
-	"strings"
 	"time"
 
 	"sacmanager/internal/sac"
@@ -29,21 +28,27 @@ var errLiveHeader = errors.New("unreadable live SAC header")
 func (a *Archive) syncLiveFile(file *os.File, name string) error {
 	a.liveSyncMu.Lock()
 	if a.liveSyncAt == nil {
-		a.liveSyncAt = make(map[string]int64)
+		a.liveSyncAt = make(map[string]time.Time)
 	}
-	now := time.Now().UnixNano()
-	if last, ok := a.liveSyncAt[name]; ok && now-last < int64(liveSyncInterval) {
+	now := time.Now()
+	if last, ok := a.liveSyncAt[name]; ok && now.Sub(last) < liveSyncInterval {
 		a.liveSyncMu.Unlock()
 		return nil
 	}
+	a.liveSyncMu.Unlock()
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	a.liveSyncMu.Lock()
+	now = time.Now()
 	a.liveSyncAt[name] = now
 	for entry, last := range a.liveSyncAt {
-		if now-last > int64(2*liveSyncInterval) {
+		if now.Sub(last) > 2*liveSyncInterval {
 			delete(a.liveSyncAt, entry)
 		}
 	}
 	a.liveSyncMu.Unlock()
-	return file.Sync()
+	return nil
 }
 
 func syncStorageDir(root *os.Root, dir string) error {
@@ -55,10 +60,6 @@ func syncStorageDir(root *os.Root, dir string) error {
 		return err
 	}
 	return errors.Join(f.Sync(), f.Close())
-}
-
-func legacyLiveName(key Key) string {
-	return strings.TrimSuffix(archiveName(key), ".sac") + "_live.sac"
 }
 
 type liveBatch struct {
@@ -89,19 +90,33 @@ func (a *Archive) livePathOwners(hour int64) map[Key]bool {
 	return a.liveOwners[hour]
 }
 
-func (a *Archive) reserveLivePaths(ctx context.Context, root *os.Root, hour int64, keys []Key) error {
+func (a *Archive) reserveLivePaths(ctx context.Context, root *os.Root, hour int64, keys []Key) (map[Key]error, error) {
 	a.liveOwnersMu.Lock()
 	defer a.liveOwnersMu.Unlock()
-	return a.prepareLivePaths(ctx, root, keys, a.livePathOwners(hour))
+	owners := a.livePathOwners(hour)
+	var rejected map[Key]error
+	err := retryDirectSQLite(ctx, "reserve SAC paths", func() error {
+		var err error
+		rejected, err = a.prepareLivePaths(ctx, root, keys, owners)
+		return err
+	})
+	return rejected, err
 }
 
-func (a *Archive) prepareLivePaths(ctx context.Context, root *os.Root, keys []Key, owners map[Key]bool) error {
+func (a *Archive) prepareLivePaths(ctx context.Context, root *os.Root, keys []Key, owners map[Key]bool) (map[Key]error, error) {
 	type candidate struct {
 		key      Key
 		name, id string
 		exists   bool
 	}
 	var pending []candidate
+	var rejected map[Key]error
+	reject := func(key Key, err error) {
+		if rejected == nil {
+			rejected = make(map[Key]error)
+		}
+		rejected[key] = err
+	}
 	for _, key := range keys {
 		if owners[key] {
 			continue
@@ -109,67 +124,70 @@ func (a *Archive) prepareLivePaths(ctx context.Context, root *os.Root, keys []Ke
 		name := archiveName(key)
 		info, err := root.Lstat(name)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			reject(key, err)
+			continue
 		}
 		if info != nil && !info.Mode().IsRegular() {
-			return fmt.Errorf("SAC path is not a regular file: %s", name)
+			reject(key, errors.New("SAC path is not a regular file"))
+			continue
 		}
 		pending = append(pending, candidate{key, name, a.directPathID(name), info != nil})
 	}
 	if len(pending) == 0 {
-		return nil
+		return rejected, nil
 	}
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	for _, entry := range pending {
 		var owner string
 		err := tx.QueryRowContext(ctx, `SELECT file_id FROM wave_live_paths WHERE relative=? COLLATE NOCASE`, entry.name).Scan(&owner)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+			return nil, err
 		}
 		var otherIndexed bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM files WHERE relative=? COLLATE NOCASE AND project<>?)`,
 			entry.name, a.project).Scan(&otherIndexed); err != nil {
-			return err
+			return nil, err
 		}
 		if owner == entry.id {
 			if otherIndexed {
-				return fmt.Errorf("SAC path is already occupied: %s", entry.name)
+				reject(entry.key, errors.New("SAC path is already occupied"))
 			}
 			continue
 		}
 		var indexed, knownHour bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM files WHERE relative=? COLLATE NOCASE AND project=? AND source='mqtt-direct')`,
 			entry.name, a.project).Scan(&indexed); err != nil {
-			return err
+			return nil, err
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM wave_hours WHERE project=? AND hour=? AND channel=? AND rate=?
 			AND (relative=? OR node=? OR substr(node,instr(node,':')+1)=?))`,
 			a.project, entry.key.Hour, entry.key.Channel, entry.key.Rate, entry.name, entry.key.Node, stationNode(entry.key.Node)).Scan(&knownHour); err != nil {
-			return err
+			return nil, err
 		}
 		if owner != "" {
-			legacyOwner := owner == a.traceID(entry.key)
-			if !entry.exists || otherIndexed || !(indexed || knownHour || legacyOwner) {
-				return fmt.Errorf("SAC path is already occupied: %s", entry.name)
+			if !entry.exists || otherIndexed || !(indexed || knownHour) {
+				reject(entry.key, errors.New("SAC path is already occupied"))
+				continue
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE wave_live_paths SET file_id=? WHERE relative=? COLLATE NOCASE`, entry.id, entry.name); err != nil {
-				return err
+				return nil, err
 			}
 			continue
 		}
 		if otherIndexed || (entry.exists && !indexed && !knownHour) {
-			return fmt.Errorf("SAC path is already occupied: %s", entry.name)
+			reject(entry.key, errors.New("SAC path is already occupied"))
+			continue
 		}
 		if indexed || knownHour {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO wave_live_paths(relative,file_id) VALUES(?,?)`, entry.name, entry.id); err != nil {
-				return err
+				return nil, err
 			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM wave_cleanup WHERE relative=?`, entry.name); err != nil {
-				return err
+				return nil, err
 			}
 			continue
 		}
@@ -177,33 +195,26 @@ func (a *Archive) prepareLivePaths(ctx context.Context, root *os.Root, keys []Ke
 		 WHERE NOT EXISTS (SELECT 1 FROM files WHERE relative=? COLLATE NOCASE)
 		 AND NOT EXISTS (SELECT 1 FROM wave_cleanup WHERE relative=? COLLATE NOCASE)`, entry.name, entry.id, entry.name, entry.name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		n, err := result.RowsAffected()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if n == 0 {
-			return fmt.Errorf("SAC path is already indexed or reserved: %s", entry.name)
+			reject(entry.key, errors.New("SAC path is already indexed or reserved"))
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return nil, err
 	}
 	for _, entry := range pending {
-		if !entry.exists {
-			old := legacyLiveName(entry.key)
-			if _, err := root.Lstat(old); err == nil {
-				if err := root.Rename(old, entry.name); err != nil {
-					return err
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
+		if rejected[entry.key] != nil {
+			continue
 		}
 		owners[entry.key] = true
 	}
-	return nil
+	return rejected, nil
 }
 
 func liveGrid(batch liveBatch) sac.Grid {
@@ -214,7 +225,7 @@ func (a *Archive) writeLiveTrace(root *os.Root, name string, batches []liveBatch
 	grid := liveGrid(batches[0])
 	file, err := root.OpenFile(name, os.O_RDWR, 0640)
 	if errors.Is(err, os.ErrNotExist) {
-		return createLiveTrace(root, name, grid, batches, readers)
+		return a.createLiveTrace(root, name, grid, batches, readers)
 	}
 	if err != nil {
 		return err
@@ -229,7 +240,7 @@ func (a *Archive) writeLiveTrace(root *os.Root, name string, batches []liveBatch
 		return fmt.Errorf("%s: %w", name, errLiveHeader)
 	}
 	points := existing.Points
-	if err := appendLiveData(root, file, grid.Rate, &points, batches, readers); err != nil {
+	if err := a.appendLiveData(root, file, grid.Rate, &points, batches, readers); err != nil {
 		return err
 	}
 	if points != existing.Points {
@@ -241,7 +252,7 @@ func (a *Archive) writeLiveTrace(root *os.Root, name string, batches []liveBatch
 	return a.syncLiveFile(file, name)
 }
 
-func createLiveTrace(root *os.Root, name string, grid sac.Grid, batches []liveBatch, readers map[string]*os.File) error {
+func (a *Archive) createLiveTrace(root *os.Root, name string, grid sac.Grid, batches []liveBatch, readers map[string]*os.File) error {
 	temp := path.Join(path.Dir(name), ".sac-"+rand.Text()+".tmp")
 	file, err := root.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0640)
 	if err != nil {
@@ -249,7 +260,7 @@ func createLiveTrace(root *os.Root, name string, grid sac.Grid, batches []liveBa
 	}
 	defer root.Remove(temp)
 	points := 0
-	if err = appendLiveData(root, file, grid.Rate, &points, batches, readers); err == nil && points > 0 {
+	if err = a.appendLiveData(root, file, grid.Rate, &points, batches, readers); err == nil && points > 0 {
 		err = updateLiveHeader(file, grid, points)
 	}
 	if err == nil && points > 0 {
@@ -273,15 +284,27 @@ func updateLiveHeader(file *os.File, grid sac.Grid, points int) error {
 	return err
 }
 
-func appendLiveData(root *os.Root, file *os.File, rate int, points *int, batches []liveBatch, readers map[string]*os.File) error {
+func (a *Archive) appendLiveData(root *os.Root, file *os.File, rate int, points *int, batches []liveBatch, readers map[string]*os.File) error {
 	start := 0
 	var values []byte
 	flush := func() error {
 		if len(values) == 0 {
 			return nil
 		}
+		previous := *points
 		if err := writeLiveRange(file, start, values, points); err != nil {
 			return err
+		}
+		if a.noteLiveWrite != nil {
+			a.noteLiveWrite(batches[0].key, start, start+len(values)/4)
+		}
+		if start > previous {
+			if a.noteCacheGap != nil {
+				a.noteCacheGap(batches[0].key, previous, start)
+			}
+			if a.noteLiveGap != nil && previous > 0 {
+				a.noteLiveGap(batches[0].key, previous, start)
+			}
 		}
 		values = values[:0]
 		return nil

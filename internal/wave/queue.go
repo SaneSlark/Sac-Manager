@@ -42,6 +42,7 @@ type Queue struct {
 	bytes    int64
 	maxBytes int64
 	seq      int64
+	rejected uint64
 	closed   bool
 
 	pushMax atomic.Int64
@@ -77,6 +78,7 @@ func (q *Queue) Push(topic string, payload []byte, received time.Time) (int64, b
 	q.mu.Lock()
 	noteMax(&q.waitMax, time.Since(start))
 	if q.closed || q.bytes+size > q.maxBytes {
+		q.rejected++
 		q.mu.Unlock()
 		noteMax(&q.pushMax, time.Since(start))
 		return 0, false
@@ -84,11 +86,18 @@ func (q *Queue) Push(topic string, payload []byte, received time.Time) (int64, b
 	body := make([]byte, len(payload))
 	copy(body, payload)
 	q.seq++
-	q.records = append(q.records, queueRecord{topic: topic, payload: body, received: received, seq: q.seq, size: size})
+	seq := q.seq
+	q.records = append(q.records, queueRecord{topic: topic, payload: body, received: received, seq: seq, size: size})
 	q.bytes += size
 	q.mu.Unlock()
 	noteMax(&q.pushMax, time.Since(start))
-	return q.seq, true
+	return seq, true
+}
+
+func (q *Queue) diagnosticCounts() (enqueued, dequeued, rejected uint64, bytes int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return uint64(q.seq), uint64(q.seq - int64(len(q.records)-q.head)), q.rejected, q.bytes
 }
 
 // Next pops the oldest packet. The returned zero value and false mean the queue

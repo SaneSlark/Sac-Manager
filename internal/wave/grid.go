@@ -21,9 +21,7 @@ type Part struct {
 // split rounds the first timestamp to the nearest UTC-hour sample tick. The
 // remaining samples are spaced by the rate, including across an hour boundary.
 func split(f Frame) []Part {
-	hour := f.Start.UTC().Truncate(time.Hour)
-	offset := f.Start.Sub(hour).Nanoseconds()
-	index := int((offset*int64(f.Rate) + int64(time.Second)/2) / int64(time.Second))
+	hour, index, offset := sampleGrid(f.Start, f.Rate)
 	correction := int64(index)*int64(time.Second)/int64(f.Rate) - offset
 	if correction < 0 {
 		correction = -correction
@@ -41,6 +39,13 @@ func split(f Frame) []Part {
 		index += count
 	}
 	return output
+}
+
+func sampleGrid(start time.Time, rate int) (time.Time, int, int64) {
+	hour := start.UTC().Truncate(time.Hour)
+	offset := start.Sub(hour).Nanoseconds()
+	index := int((offset*int64(rate) + int64(time.Second)/2) / int64(time.Second))
+	return hour, index, offset
 }
 
 type quality struct {

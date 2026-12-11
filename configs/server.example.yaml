@@ -2,12 +2,13 @@ id: SacManager
 listen: 127.0.0.1:8080
 database: ../data/manager-fresh.db
 storage: ../storage
-online: 90s
+online: 60s
+frame_cache_mib: 1024
 webadmin:
   username: admin
   password: ""
 direct:
-  project: field
+  project: Default
   # 多分量 RAW 可按网络号/台站组/设备号指定 blocked 或 interleaved。
   raw_layouts: {}
   mqtt:

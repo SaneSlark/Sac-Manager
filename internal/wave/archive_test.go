@@ -14,7 +14,7 @@ import (
 	"sacmanager/internal/state"
 )
 
-func TestLegacyHourStillAcceptsBackfillAndExpiredReceiptsArePruned(t *testing.T) {
+func TestStagedHourAcceptsBackfillAndExpiredReceiptsArePruned(t *testing.T) {
 	dir := t.TempDir()
 	db, err := state.Open(filepath.Join(dir, "manager.db"), archiveTestSchema)
 	if err != nil {
@@ -28,10 +28,10 @@ func TestLegacyHourStillAcceptsBackfillAndExpiredReceiptsArePruned(t *testing.T)
 	start := time.Now().UTC().Truncate(time.Hour).Add(-3 * time.Hour)
 	now := start.Add(2 * time.Hour)
 	if _, err = db.Exec(`INSERT INTO wave_hours(project,hour,node,channel,rate,network,station_group,total,missing,retain_history)
-  VALUES('field',?,'191B000A','EHZ',1,'0','0',3600,3600,1)`, start.Unix()); err != nil {
+  VALUES('field',?,'0/0:191B000A','EHZ',1,'0','0',3600,3600,1)`, start.Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.Exec(`INSERT INTO wave_segments(id,committed_at) VALUES('legacy',0)`); err != nil {
+	if _, err = db.Exec(`INSERT INTO wave_segments(id,committed_at) VALUES('expired',0)`); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
@@ -46,8 +46,8 @@ func TestLegacyHourStillAcceptsBackfillAndExpiredReceiptsArePruned(t *testing.T)
 	if err = db.QueryRow(`SELECT COUNT(*) FROM wave_hours`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("hour rows=%d, error=%v", count, err)
 	}
-	if err = db.QueryRow(`SELECT COUNT(*) FROM wave_batches WHERE node='191B000A'`).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("legacy batches=%d, error=%v", count, err)
+	if err = db.QueryRow(`SELECT COUNT(*) FROM wave_batches WHERE node='0/0:191B000A'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("backfill batches=%d, error=%v", count, err)
 	}
 	if err = archive.pruneSegments(ctx, now); err != nil {
 		t.Fatal(err)

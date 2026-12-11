@@ -12,6 +12,41 @@ import (
 const maxDeferredRawRows = 8192
 const rawReplayBatch = 8
 
+type rawReplay struct {
+	digest   string
+	station  Station
+	received time.Time
+	frames   []Frame
+	paths    []string
+}
+
+func (s *segment) addRawReplay(digest string, station Station, received time.Time, frames []Frame) {
+	replay := rawReplay{digest: digest, station: station, received: received, frames: frames}
+	for _, frame := range frames {
+		for _, part := range split(frame) {
+			s.addPart(station, part)
+			replay.paths = append(replay.paths, archiveName(part.Key))
+		}
+	}
+	s.rawReplay = append(s.rawReplay, replay)
+}
+
+func (s *segment) completeRawReplay(writtenPaths map[string]string) {
+	for _, replay := range s.rawReplay {
+		complete := len(replay.paths) > 0
+		for _, name := range replay.paths {
+			if writtenPaths[name] == "" {
+				complete = false
+				break
+			}
+		}
+		if complete {
+			s.noteReception(replay.station, replay.received, replay.frames)
+			s.AppliedRaw = append(s.AppliedRaw, replay.digest)
+		}
+	}
+}
+
 func persistDirectRaw(ctx context.Context, tx *sql.Tx, project string, data *segment) error {
 	data.deferredOverflow = 0
 	if len(data.Deferred) > 0 {
@@ -75,8 +110,7 @@ func (c *Collector) replayDeferredRaw(ctx context.Context, root *os.Root, cursor
 		if err != nil || len(frames) == 0 {
 			continue
 		}
-		data.add(station, item.received, frames)
-		data.AppliedRaw = append(data.AppliedRaw, digest)
+		data.addRawReplay(digest, station, item.received, frames)
 	}
 	if err := rows.Err(); err != nil {
 		return cursor, err
@@ -84,11 +118,11 @@ func (c *Collector) replayDeferredRaw(ctx context.Context, root *os.Root, cursor
 	if err := rows.Close(); err != nil {
 		return cursor, err
 	}
-	if len(data.AppliedRaw) > 0 {
-		if err := c.archive.applyDirect(ctx, root, data); err != nil {
+	if len(data.rawReplay) > 0 {
+		if err := c.applyDirect(ctx, root, data); err != nil {
 			return last, err
 		}
-		c.written.Add(uint64(len(data.AppliedRaw)))
+		c.recordWritten(uint64(len(data.AppliedRaw)))
 	}
 	return last, nil
 }

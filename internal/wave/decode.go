@@ -123,19 +123,32 @@ func decodeMiniSEED(station Station, b []byte, mapping string) (Frame, error) {
 	if uint64(b[42]) != network || uint64(little.Uint16(b[40:42])) != group {
 		return result, fmt.Errorf("MiniSEED SID 与 MQTT 主题不匹配")
 	}
+	stamp, rate, channel, err := miniSEEDPosition(b, mapping)
+	if err != nil {
+		return result, err
+	}
+	samples, err := steim2(b[offset:], count)
+	if err != nil {
+		return result, err
+	}
+	return Frame{station, channel, stamp, rate, b[3]&4 != 0, samples}, nil
+}
+
+// The caller has checked that the fixed header and channel identifier are present.
+func miniSEEDPosition(b []byte, mapping string) (time.Time, int, string, error) {
 	rate := math.Float64frombits(little.Uint64(b[16:24]))
 	integer := math.Round(rate)
 	if !(integer >= 1 && integer <= 4000 && math.Abs(rate-integer) <= 0.0001) {
-		return result, fmt.Errorf("采样率不支持：%v", rate)
+		return time.Time{}, 0, "", fmt.Errorf("采样率不支持：%v", rate)
 	}
 	year, day := int(little.Uint16(b[8:10])), int(little.Uint16(b[10:12]))
 	date := time.Date(year, 1, day, 0, 0, 0, 0, time.UTC)
 	if day < 1 || date.Year() != year {
-		return result, fmt.Errorf("MiniSEED 年积日无效")
+		return time.Time{}, 0, "", fmt.Errorf("MiniSEED 年积日无效")
 	}
 	stamp, err := utc(year, date.Month(), date.Day(), int(b[12]), int(b[13]), int(b[14]), int(little.Uint32(b[4:8])))
 	if err != nil {
-		return result, err
+		return time.Time{}, 0, "", err
 	}
 	channelCode := b[43] & 3
 	var channel string
@@ -144,41 +157,49 @@ func decodeMiniSEED(station Station, b []byte, mapping string) (Frame, error) {
 	} else {
 		channel = [4]string{"EHZ", "EHN", "EHE", ""}[channelCode]
 		if channel == "" {
-			return result, fmt.Errorf("MiniSEED 分量码无效")
+			return time.Time{}, 0, "", fmt.Errorf("MiniSEED 分量码无效")
 		}
 	}
-	samples, err := steim2(b[offset:], count)
-	if err != nil {
-		return result, err
-	}
-	return Frame{station, channel, stamp, int(integer), b[3]&4 != 0, samples}, nil
+	return stamp, int(integer), channel, nil
 }
 
-func decodeRaw(station Station, b []byte, mapping, layout string) ([]Frame, error) {
+func rawPosition(b []byte) (time.Time, int, error) {
 	year := int(little.Uint16(b[:2]) & 0xfff)
 	month := time.Month(b[1]>>4 | (b[2]&3)<<4)
 	day := int(b[2] >> 2)
 	hour, minute, second := int(b[3]&63), int(b[4]&63), int(b[4]>>6|(b[5]&15)<<2)
 	ms, us := int(b[5]>>4)|int(b[6]&63)<<4, int(b[6]>>6)|int(b[7])<<2
 	if ms > 999 || us > 999 {
-		return nil, fmt.Errorf("RAW 亚秒时间无效")
+		return time.Time{}, 0, fmt.Errorf("RAW 亚秒时间无效")
 	}
 	stamp, err := utc(year, month, day, hour, minute, second, ms*1_000_000+us*1_000)
 	if err != nil {
-		return nil, err
+		return time.Time{}, 0, err
 	}
 	code := int(b[8] >> 3 & 7)
 	if code > 4 || little.Uint16(b[10:12]) != 384 || b[8]&7 == 0 {
-		return nil, fmt.Errorf("RAW 采样率、样本数或通道掩码无效")
+		return time.Time{}, 0, fmt.Errorf("RAW 采样率、样本数或通道掩码无效")
 	}
+	return stamp, [5]int{250, 500, 1000, 2000, 4000}[code], nil
+}
+
+func rawChannels(mapping string) [3]string {
 	channels := [3]string{"EHZ", "EHN", "EHE"}
 	if mapping == "collector" {
 		channels[2] = "EHW"
 	}
+	return channels
+}
+
+func decodeRaw(station Station, b []byte, mapping, layout string) ([]Frame, error) {
+	stamp, rate, err := rawPosition(b)
+	if err != nil {
+		return nil, err
+	}
 	var frames []Frame
-	for bit, channel := range channels {
+	for bit, channel := range rawChannels(mapping) {
 		if b[8]&(1<<bit) != 0 {
-			frames = append(frames, Frame{station, channel, stamp, [5]int{250, 500, 1000, 2000, 4000}[code], b[3]>>6 == 1, nil})
+			frames = append(frames, Frame{station, channel, stamp, rate, b[3]>>6 == 1, nil})
 		}
 	}
 	if len(frames) > 1 && layout == "" {

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,8 +19,45 @@ import (
 
 type Session struct {
 	mqtt.Client
-	generation atomic.Uint64
-	ready      atomic.Uint64
+	generation       atomic.Uint64
+	ready            atomic.Uint64
+	transportBytes   atomic.Uint64
+	publishRead      atomic.Uint64
+	publishCallbacks atomic.Uint64
+	clockStart       time.Time
+	callbackStart    atomic.Int64
+	callbackPeak     atomic.Int64
+}
+
+type IngressStats struct {
+	TransportBytes uint64
+	Publishes      uint64
+	Callbacks      uint64
+	CallbackPeak   time.Duration
+	CallbackActive time.Duration
+}
+
+// SampleIngress takes the peak completed callback duration since the previous
+// sample and measures the elapsed time of a callback still in progress.
+func (s *Session) SampleIngress() IngressStats {
+	result := IngressStats{
+		TransportBytes: s.transportBytes.Load(), Publishes: s.publishRead.Load(),
+		Callbacks: s.publishCallbacks.Load(), CallbackPeak: time.Duration(s.callbackPeak.Swap(0)),
+	}
+	if start := s.callbackStart.Load(); start != 0 {
+		result.CallbackActive = max(0, time.Since(s.clockStart)-time.Duration(start)+1)
+	}
+	return result
+}
+
+func (s *Session) finishCallback(start int64) {
+	elapsed := time.Since(s.clockStart).Nanoseconds() - start + 1
+	for peak := s.callbackPeak.Load(); elapsed > peak; peak = s.callbackPeak.Load() {
+		if s.callbackPeak.CompareAndSwap(peak, elapsed) {
+			break
+		}
+	}
+	s.callbackStart.Store(0)
 }
 
 func (s *Session) Subscribed() bool {
@@ -44,10 +83,13 @@ func NewTransient(ctx context.Context, cfg config.MQTT, id string, subscriptions
 }
 
 func connect(ctx context.Context, cfg config.MQTT, id string, subscriptions map[string]byte, handler mqtt.MessageHandler, setSubscriptions func(context.Context, mqtt.Client) error, cleanSession bool) *Session {
-	session := &Session{}
+	session := &Session{clockStart: time.Now()}
 	var reconcileMu sync.Mutex
 	opts := mqtt.NewClientOptions().AddBroker(cfg.Broker).SetClientID(id).SetProtocolVersion(4)
-	opts.SetCustomOpenConnectionFn(openLimitedConnection)
+	opts.SetCustomOpenConnectionFn(func(uri *url.URL, options mqtt.ClientOptions) (net.Conn, error) {
+		return openLimitedConnection(uri, options, func() { session.publishRead.Add(1) },
+			func(bytes int) { session.transportBytes.Add(uint64(bytes)) })
+	})
 	// A fixed subscriber ID lets the broker redeliver outstanding QoS 1 data.
 	// The collector acknowledges valid messages after the SAC write is issued
 	// (the page cache is flushed at most liveSyncInterval later).
@@ -58,6 +100,10 @@ func connect(ctx context.Context, cfg config.MQTT, id string, subscriptions map[
 	opts.SetKeepAlive(30 * time.Second).SetPingTimeout(2 * time.Minute)
 	opts.SetWriteTimeout(10 * time.Second)
 	opts.SetDefaultPublishHandler(func(client mqtt.Client, message mqtt.Message) {
+		start := time.Since(session.clockStart).Nanoseconds() + 1
+		session.callbackStart.Store(start)
+		defer session.finishCallback(start)
+		session.publishCallbacks.Add(1)
 		for filter := range subscriptions {
 			if protocol.MatchesMQTTTopic(filter, message.Topic()) {
 				handler(client, message)

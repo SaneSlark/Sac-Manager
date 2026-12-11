@@ -29,15 +29,17 @@ type Archive struct {
 	db               *sql.DB
 	reader           *sql.DB
 	ingestBusy       func() bool
+	noteLiveGap      func(Key, int, int)
+	noteCacheGap     func(Key, int, int)
+	noteLiveWrite    func(Key, int, int)
 	filePayloads     bool
 	liveHour         int64
 	liveOwners       map[int64]map[Key]bool
 	liveOwnersMu     sync.Mutex
-	liveSyncAt       map[string]int64
+	liveSyncAt       map[string]time.Time
 	liveSyncMu       sync.Mutex
 	publishLocks     [24]sync.Mutex
 	finalizeCursor   directHourCursor
-	nameCursor       directHourCursor
 	reconcileCursor  directHourCursor
 	reconcileMissing []missingDirectFile
 	finalizeBoundary int64
@@ -68,15 +70,6 @@ func NewArchive(db *sql.DB, project, storage string) (*Archive, error) {
 		return nil, fmt.Errorf("invalid direct MQTT project")
 	}
 	if _, err := db.Exec(schema); err != nil {
-		return nil, err
-	}
-	if err := migrateHistory(db); err != nil {
-		return nil, err
-	}
-	if err := migrateDirectNames(db); err != nil {
-		return nil, err
-	}
-	if err := migrateIngestStats(db); err != nil {
 		return nil, err
 	}
 	return &Archive{db: db, reader: db, project: project, storage: storage, filePayloads: true}, nil
@@ -319,9 +312,6 @@ func (a *Archive) export(ctx context.Context, root *os.Root, state hourState, no
 				return err
 			}
 		}
-	}
-	if _, err = tx.Exec(`INSERT OR IGNORE INTO wave_cleanup VALUES(?)`, legacyLiveName(state.Key)); err != nil {
-		return err
 	}
 	if _, err = tx.Exec(`DELETE FROM wave_live_paths WHERE relative=? AND file_id=?`, filename, fileID); err != nil {
 		return err

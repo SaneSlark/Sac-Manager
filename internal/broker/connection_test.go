@@ -21,9 +21,16 @@ func TestMQTTConnectionReadsPacketsAcrossBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	conn := &limitedMQTTConn{reader: bufio.NewReaderSize(&stream, 16)}
+	wantTransportBytes := stream.Len()
+	transportBytes := 0
+	transport := mqttTransportReader{Reader: &stream, onBytes: func(n int) { transportBytes += n }}
+	publishes := 0
+	conn := &limitedMQTTConn{reader: bufio.NewReaderSize(transport, 16), onPublish: func() { publishes++ }}
 	if _, err := packets.ReadPacket(conn); err != nil {
 		t.Fatal(err)
+	}
+	if publishes != 0 {
+		t.Fatalf("ping was counted as a publish: %d", publishes)
 	}
 	packet, err := packets.ReadPacket(conn)
 	if err != nil {
@@ -37,6 +44,12 @@ func TestMQTTConnectionReadsPacketsAcrossBoundaries(t *testing.T) {
 		t.Fatalf("trailing ping response: %v, %v", packet, err)
 	} else if _, ok := packet.(*packets.PingrespPacket); !ok {
 		t.Fatalf("trailing packet is %T", packet)
+	}
+	if publishes != 1 {
+		t.Fatalf("publish count = %d, want 1", publishes)
+	}
+	if transportBytes != wantTransportBytes {
+		t.Fatalf("transport bytes read = %d, want %d", transportBytes, wantTransportBytes)
 	}
 }
 

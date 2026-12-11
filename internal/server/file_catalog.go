@@ -246,10 +246,18 @@ func (c *fileCatalog) get(id string) (catalogFile, error) {
 	return file, err
 }
 
-func (c *fileCatalog) list(ctx context.Context, from, to time.Time, project, keyword string, after time.Time, afterID string, limit int) ([]catalogFile, error) {
+func (c *fileCatalog) list(ctx context.Context, from, to time.Time, hour int, project, keyword string, after time.Time, afterID string, limit int, countTotal bool) ([]catalogFile, int, error) {
 	var items []catalogFile
-	lower := from.UTC().Format(catalogTimeLayout)
-	upper := to.UTC().Format(catalogTimeLayout)
+	total := 0
+	type timeRange struct{ start, end time.Time }
+	ranges := []timeRange{{from, to}}
+	if hour >= 0 {
+		ranges = nil
+		for day := to.AddDate(0, 0, -1); !day.Before(from); day = day.AddDate(0, 0, -1) {
+			start := day.Add(time.Duration(hour) * time.Hour)
+			ranges = append(ranges, timeRange{start, start.Add(time.Hour)})
+		}
+	}
 	keyword = strings.ToLower(keyword)
 	err := c.db.View(func(tx *bolt.Tx) error {
 		index := tx.Bucket(fileCatalogTimeBucket)
@@ -258,58 +266,70 @@ func (c *fileCatalog) list(ctx context.Context, from, to time.Time, project, key
 			index = tx.Bucket(fileCatalogProjectBucket)
 			prefix = project + "\x00"
 		}
-		startKey := []byte(prefix + lower + "\x00")
-		endKey := []byte(prefix + upper + "\x00")
+		files := tx.Bucket(fileCatalogBucket)
 		cursor := index.Cursor()
-		var key, value []byte
+		afterKey := ""
 		if !after.IsZero() {
-			cursorKey := []byte(prefix + after.UTC().Format(catalogTimeLayout) + "\x00" + afterID)
-			key, value = cursor.Seek(cursorKey)
-			if key == nil {
-				key, value = cursor.Last()
-			} else {
-				key, value = cursor.Prev()
-			}
-		} else {
-			key, value = cursor.Seek(endKey)
-			if key == nil {
-				key, value = cursor.Last()
-			} else {
-				key, value = cursor.Prev()
-			}
+			afterKey = prefix + after.UTC().Format(catalogTimeLayout) + "\x00" + afterID
 		}
-		for key != nil {
+		for _, window := range ranges {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if string(key) < string(startKey) {
-				break
-			}
-			if len(value) == 0 {
-				return errors.New("SAC catalog contains an empty file ID")
-			}
-			raw := tx.Bucket(fileCatalogBucket).Get(value)
-			if raw == nil {
-				return fmt.Errorf("SAC catalog index references missing file %q", value)
-			}
-			var stored storedCatalogFile
-			if err := json.Unmarshal(raw, &stored); err != nil {
-				return err
-			}
-			file := stored.File
-			file.Relative = stored.Relative
-			if (project == "" || file.Project == project) &&
-				(keyword == "" || strings.Contains(strings.ToLower(file.Name), keyword) || strings.Contains(strings.ToLower(file.Station), keyword)) {
-				items = append(items, file)
-				if len(items) >= limit {
-					break
+			startKey := prefix + window.start.UTC().Format(catalogTimeLayout) + "\x00"
+			endKey := prefix + window.end.UTC().Format(catalogTimeLayout) + "\x00"
+			if !countTotal && afterKey != "" {
+				if after.Before(window.start) {
+					continue
+				}
+				if after.Before(window.end) {
+					endKey = afterKey
 				}
 			}
-			key, value = cursor.Prev()
+			key, value := cursor.Seek([]byte(endKey))
+			if key == nil {
+				key, value = cursor.Last()
+			} else {
+				key, value = cursor.Prev()
+			}
+			for ; key != nil && string(key) >= startKey; key, value = cursor.Prev() {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				includeInPage := len(items) < limit && (afterKey == "" || string(key) < afterKey)
+				// The index already scopes the date, hour, and project.
+				if !includeInPage && keyword == "" {
+					total++
+					continue
+				}
+				if len(value) == 0 {
+					return errors.New("SAC catalog contains an empty file ID")
+				}
+				raw := files.Get(value)
+				if raw == nil {
+					return fmt.Errorf("SAC catalog index references missing file %q", value)
+				}
+				var stored storedCatalogFile
+				if err := json.Unmarshal(raw, &stored); err != nil {
+					return err
+				}
+				file := stored.File
+				if keyword == "" || strings.Contains(strings.ToLower(file.Name), keyword) || strings.Contains(strings.ToLower(file.Station), keyword) {
+					total++
+					if !includeInPage {
+						continue
+					}
+					file.Relative = stored.Relative
+					items = append(items, file)
+					if !countTotal && len(items) >= limit {
+						return nil
+					}
+				}
+			}
 		}
 		return nil
 	})
-	return items, err
+	return items, total, err
 }
 
 func missingPoints(name string) int64 {

@@ -3,7 +3,6 @@ package wave
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -30,14 +29,20 @@ CREATE INDEX IF NOT EXISTS wave_hours_due ON wave_hours(project,pending_since,ho
 CREATE INDEX IF NOT EXISTS wave_hours_filter ON wave_hours(project,hour DESC,node);
 CREATE INDEX IF NOT EXISTS wave_hours_station_rate ON wave_hours(project,node,hour DESC,rate);
 CREATE INDEX IF NOT EXISTS wave_hours_file ON wave_hours(project,relative);
-CREATE TABLE IF NOT EXISTS wave_batches(id INTEGER PRIMARY KEY AUTOINCREMENT,project TEXT,hour INTEGER,node TEXT,channel TEXT,rate INTEGER,payload BLOB);
+CREATE TABLE IF NOT EXISTS wave_batches(id INTEGER PRIMARY KEY AUTOINCREMENT,project TEXT,hour INTEGER,node TEXT,channel TEXT,rate INTEGER,payload BLOB,payload_file TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS wave_batches_trace ON wave_batches(project,hour,node,channel,rate,id);
 CREATE INDEX IF NOT EXISTS wave_batches_live ON wave_batches(project,hour,id);
+CREATE INDEX IF NOT EXISTS wave_batches_payload_file ON wave_batches(payload_file) WHERE payload_file<>'';
 CREATE TABLE IF NOT EXISTS wave_segments(id TEXT PRIMARY KEY,committed_at INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS wave_raw_pending(project TEXT NOT NULL,digest TEXT NOT NULL,topic TEXT NOT NULL,payload BLOB NOT NULL,received INTEGER NOT NULL,raw_offset INTEGER NOT NULL DEFAULT 0,raw_count INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project,digest));
+CREATE INDEX IF NOT EXISTS wave_segments_age ON wave_segments(committed_at);
+CREATE TABLE IF NOT EXISTS wave_raw_pending(project TEXT NOT NULL,digest TEXT NOT NULL,topic TEXT NOT NULL,payload BLOB NOT NULL,received INTEGER NOT NULL,raw_offset INTEGER NOT NULL DEFAULT 0,raw_count INTEGER NOT NULL DEFAULT 0,payload_file TEXT NOT NULL DEFAULT '',PRIMARY KEY(project,digest));
+CREATE INDEX IF NOT EXISTS wave_raw_pending_payload_file ON wave_raw_pending(payload_file) WHERE payload_file<>'';
 CREATE TABLE IF NOT EXISTS wave_cleanup(relative TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS wave_payload_files(relative TEXT PRIMARY KEY);
 ` + ingestStatsSchema + `
+CREATE TABLE IF NOT EXISTS wave_frame_cache_stats(minute INTEGER PRIMARY KEY,bytes INTEGER NOT NULL,
+ capacity_bytes INTEGER NOT NULL,packets INTEGER NOT NULL,span_seconds INTEGER NOT NULL,
+ evicted INTEGER NOT NULL,replayed_windows INTEGER NOT NULL,checked_windows INTEGER NOT NULL,gaps INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS wave_ingest_station_stats(minute INTEGER NOT NULL,station TEXT NOT NULL,
  stale INTEGER NOT NULL DEFAULT 0,invalid INTEGER NOT NULL DEFAULT 0,detail TEXT NOT NULL DEFAULT '',PRIMARY KEY(minute,station));
 CREATE TABLE IF NOT EXISTS wave_live_paths(relative TEXT COLLATE NOCASE PRIMARY KEY,file_id TEXT NOT NULL);
@@ -47,174 +52,13 @@ CREATE TABLE IF NOT EXISTS wave_direct_hours(project TEXT NOT NULL,hour INTEGER 
  archived_storage INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(project,relative));
 CREATE INDEX IF NOT EXISTS wave_direct_hours_due ON wave_direct_hours(project,finalized,hour);
+CREATE INDEX IF NOT EXISTS wave_direct_hours_storage_due ON wave_direct_hours(project,hour) WHERE finalized=1 AND rename_to='' AND archived_storage=0;
 CREATE TABLE IF NOT EXISTS sac_archive_moves(
  file_id TEXT PRIMARY KEY, project TEXT NOT NULL, base_relative TEXT NOT NULL, local_relative TEXT NOT NULL,
  hour INTEGER NOT NULL, target_id TEXT NOT NULL, target_root TEXT NOT NULL, target_relative TEXT NOT NULL,
  size INTEGER NOT NULL, source_mtime INTEGER NOT NULL, digest TEXT NOT NULL, local_removed INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS sac_archive_moves_target ON sac_archive_moves(target_id,local_removed);
 CREATE TABLE IF NOT EXISTS sac_archive_roots(root TEXT PRIMARY KEY, marker TEXT NOT NULL);`
-
-// migrateIngestStats drops the retired queue/spool tables and rebuilds the
-// health table when it still carries the old ingest columns.
-func migrateIngestStats(db *sql.DB) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, table := range []string{"wave_spool", "wave_live_cursor"} {
-		if _, err := tx.Exec("DROP TABLE IF EXISTS " + table); err != nil {
-			return err
-		}
-	}
-	var legacy bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('wave_ingest_stats') WHERE name='spool_bytes')`).Scan(&legacy); err != nil {
-		return err
-	}
-	var hasDetail bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('wave_ingest_station_stats') WHERE name='detail')`).Scan(&hasDetail); err != nil {
-		return err
-	}
-	if !hasDetail {
-		if _, err := tx.Exec(`ALTER TABLE wave_ingest_station_stats ADD COLUMN detail TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
-	}
-	if legacy {
-		if _, err := tx.Exec(`ALTER TABLE wave_ingest_stats RENAME TO wave_ingest_stats_legacy`); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ingestStatsSchema); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO wave_ingest_stats(minute,submitted,decoded,written,invalid,stale,dropped,
-			acks_dropped,layout_deferred,layout_overflow,queue_bytes,push_max_ms,push_wait_ms)
-			SELECT minute,submitted,decoded,written,invalid,stale,dropped,acks_dropped,layout_deferred,layout_overflow,
-			spool_bytes,append_max_ms,0 FROM wave_ingest_stats_legacy`); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`DROP TABLE wave_ingest_stats_legacy`); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-func migrateDirectNames(db *sql.DB) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, column := range []string{"archive_relative", "rename_to", "finalize_retry", "archived_storage"} {
-		var exists bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('wave_direct_hours') WHERE name=?)`, column).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			definition := ` TEXT NOT NULL DEFAULT ''`
-			if column == "finalize_retry" || column == "archived_storage" {
-				definition = ` INTEGER NOT NULL DEFAULT 0`
-			}
-			if _, err := tx.Exec(`ALTER TABLE wave_direct_hours ADD COLUMN ` + column + definition); err != nil {
-				return err
-			}
-		}
-	}
-	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS wave_direct_hours_names_due ON wave_direct_hours(project,hour)
-		WHERE finalized=0 OR archive_relative=''`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS wave_direct_hours_storage_due ON wave_direct_hours(project,hour)
-		WHERE finalized=1 AND rename_to='' AND archived_storage=0`); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func migrateHistory(db *sql.DB) error {
-	for _, table := range []string{"wave_batches", "wave_raw_pending"} {
-		var count int
-		if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name='payload_file'", table).Scan(&count); err != nil {
-			return err
-		}
-		if count == 0 {
-			if _, err := db.Exec("ALTER TABLE " + table + " ADD COLUMN payload_file TEXT NOT NULL DEFAULT ''"); err != nil {
-				return err
-			}
-		}
-		if _, err := db.Exec("CREATE INDEX IF NOT EXISTS " + table + "_payload_file ON " + table + "(payload_file) WHERE payload_file<>''"); err != nil {
-			return err
-		}
-		if table == "wave_raw_pending" {
-			for _, column := range []string{"raw_offset", "raw_count"} {
-				if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?", table, column).Scan(&count); err != nil {
-					return err
-				}
-				if count == 0 {
-					if _, err := db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " INTEGER NOT NULL DEFAULT 0"); err != nil {
-						return err
-					}
-				}
-			}
-		}
-	}
-
-	var timestampColumns int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('wave_segments') WHERE name='committed_at'`).Scan(&timestampColumns); err != nil {
-		return err
-	}
-	if timestampColumns == 0 {
-		if _, err := db.Exec(`ALTER TABLE wave_segments ADD COLUMN committed_at INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return err
-		}
-	}
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS wave_segments_age ON wave_segments(committed_at)`); err != nil {
-		return err
-	}
-	rows, err := db.Query(`SELECT name FROM pragma_table_info('wave_hours') WHERE name IN ('applied_batch','retain_history')`)
-	if err != nil {
-		return err
-	}
-	columns := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err = rows.Scan(&name); err != nil {
-			rows.Close()
-			return err
-		}
-		columns[name] = true
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	if columns["applied_batch"] && columns["retain_history"] {
-		return nil
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if !columns["applied_batch"] {
-		if _, err = tx.Exec(`ALTER TABLE wave_hours ADD COLUMN applied_batch INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return err
-		}
-	}
-	if !columns["retain_history"] {
-		if _, err = tx.Exec(`ALTER TABLE wave_hours ADD COLUMN retain_history INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return err
-		}
-		// An hour that was already exported by the old version may have lost
-		// its earlier raw batches. Its verified SAC is still the merge base.
-		if _, err = tx.Exec(`UPDATE wave_hours SET retain_history=1 WHERE relative=''`); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
 
 type batch struct {
 	Station    Station
@@ -234,6 +78,9 @@ type segment struct {
 	Deferred         []deferredRaw
 	rawDigests       map[string]int
 	AppliedRaw       []string
+	rawReplay        []rawReplay
+	failedWrites     map[string]map[string]struct{}
+	retryingWrites   bool
 	deferredReceipts int
 	deferredOverflow int
 }
@@ -267,6 +114,15 @@ func newSegment() *segment {
 }
 
 func (s *segment) add(station Station, received time.Time, frames []Frame) {
+	s.noteReception(station, received, frames)
+	for _, frame := range frames {
+		for _, p := range split(frame) {
+			s.addPart(station, p)
+		}
+	}
+}
+
+func (s *segment) noteReception(station Station, received time.Time, frames []Frame) {
 	identity := station.identity()
 	value := s.Nodes[identity]
 	if received.Unix() >= value.Seen {
@@ -277,9 +133,6 @@ func (s *segment) add(station Station, received time.Time, frames []Frame) {
 		value.Sample = max(value.Sample, frame.Start.Unix())
 		value.Frames++
 		s.Valid++
-		for _, p := range split(frame) {
-			s.addPart(station, p)
-		}
 	}
 	s.Nodes[identity] = value
 }
@@ -359,18 +212,9 @@ func (a *Archive) stage(ctx context.Context, id string, data *segment, now int64
 		return false, err
 	}
 	defer stations.Close()
-	legacyStation, err := tx.Prepare(`SELECT node FROM wave_stations WHERE project=? AND node=? AND network=? AND station_group=?`)
-	if err != nil {
-		return false, err
-	}
-	defer legacyStation.Close()
 	for identity, seen := range data.Nodes {
 		station := seen.Station
-		node, err := matchingLegacyNode(legacyStation, identity, a.project, station.Node, station.Network, station.Group)
-		if err != nil {
-			return false, err
-		}
-		if _, err = stations.Exec(a.project, node, station.Network, station.Group, seen.Seen, seen.Sample, seen.Frames); err != nil {
+		if _, err = stations.Exec(a.project, identity, station.Network, station.Group, seen.Seen, seen.Sample, seen.Frames); err != nil {
 			return false, err
 		}
 	}
@@ -382,11 +226,6 @@ func (a *Archive) stage(ctx context.Context, id string, data *segment, now int64
 		return false, err
 	}
 	defer hour.Close()
-	legacyHour, err := tx.Prepare(`SELECT node FROM wave_hours WHERE project=? AND hour=? AND node=? AND channel=? AND rate=? AND network=? AND station_group=?`)
-	if err != nil {
-		return false, err
-	}
-	defer legacyHour.Close()
 	batch, err := tx.Prepare(`INSERT INTO wave_batches(project,hour,node,channel,rate,payload,payload_file) VALUES(?,?,?,?,?,?,?)`)
 	if err != nil {
 		return false, err
@@ -395,18 +234,14 @@ func (a *Archive) stage(ctx context.Context, id string, data *segment, now int64
 	for k, v := range data.Groups {
 		n := 3600 * k.Rate
 		station := v.Station
-		node, err := matchingLegacyNode(legacyHour, k.Node, a.project, k.Hour, station.Node, k.Channel, k.Rate, station.Network, station.Group)
-		if err != nil {
-			return false, err
-		}
-		if _, err = hour.Exec(a.project, k.Hour, node, k.Channel, k.Rate, station.Network, station.Group, now, now, n, n, v.Correction); err != nil {
+		if _, err = hour.Exec(a.project, k.Hour, k.Node, k.Channel, k.Rate, station.Network, station.Group, now, now, n, n, v.Correction); err != nil {
 			return false, err
 		}
 		payload, name := v.Encoded, ""
 		if packed != nil {
 			payload, name = packed.groups[k], packed.relative
 		}
-		if _, err = batch.Exec(a.project, k.Hour, node, k.Channel, k.Rate, payload, name); err != nil {
+		if _, err = batch.Exec(a.project, k.Hour, k.Node, k.Channel, k.Rate, payload, name); err != nil {
 			return false, err
 		}
 	}
@@ -483,16 +318,6 @@ func (a *Archive) deferredAfter(ctx context.Context, lastRow int64) ([]deferredR
 		})
 	}
 	return records, nil
-}
-
-// Existing hours keep their original keys so their BLOBs can be repaired in place.
-func matchingLegacyNode(stmt *sql.Stmt, identity string, args ...any) (string, error) {
-	var node string
-	err := stmt.QueryRow(args...).Scan(&node)
-	if err == sql.ErrNoRows {
-		return identity, nil
-	}
-	return node, err
 }
 
 func (a *Archive) pruneSegments(ctx context.Context, now time.Time) error {

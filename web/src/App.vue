@@ -1,6 +1,6 @@
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
-import { Box, CircleCheck, Connection, Document, FolderOpened, Grid, Link, Monitor, Plus, RefreshRight, Setting, SwitchButton } from '@element-plus/icons-vue'
+import { ArrowRight, Box, CircleCheck, Connection, Delete, Document, EditPen, FolderOpened, Grid, Link, Monitor, Plus, RefreshRight, Search, Setting, SwitchButton } from '@element-plus/icons-vue'
 import ElButton from 'element-plus/es/components/button/index'
 import ElInput from 'element-plus/es/components/input/index'
 import ElSelect, { ElOption } from 'element-plus/es/components/select/index'
@@ -26,6 +26,7 @@ const authorization = ref(sessionStorage.getItem('sac-auth') || '')
 const usernameInput = ref('')
 const passwordInput = ref('')
 const error = ref('')
+const refreshError = ref('')
 const loginError = ref('')
 const loginPending = ref(false)
 const busy = ref(false)
@@ -34,9 +35,13 @@ const filter = ref('')
 const chinaDate = (daysAgo = 0) => new Date(Date.now() + 8 * 3600000 - daysAgo * 86400000).toISOString().slice(0, 10)
 const fileFrom = ref(chinaDate(6))
 const fileTo = ref(chinaDate())
-const fileQuery = ref({ q: '', from: fileFrom.value, to: fileTo.value })
+const fileHour = ref('')
+const fileHours = Array.from({ length: 24 }, (_, hour) => String(hour).padStart(2, '0'))
+const fileQuery = ref({ q: '', from: fileFrom.value, to: fileTo.value, hour: fileHour.value })
 const fileCursors = ref([''])
 const filePageSize = ref(200)
+const filePageCount = computed(() => state.files?.total == null ? null : Math.ceil(state.files.total / filePageSize.value))
+let fileTotalUpdatedAt = 0
 const dialog = ref('')
 const dialogMounted = ref(false)
 const waveRows = shallowRef([])
@@ -50,14 +55,22 @@ const waveSampling = ref('decimate')
 const waveError = ref('')
 const waveLoading = ref(false)
 const maxWaveRows = 4
-const refreshSeconds = 30
+const refreshSeconds = 20
+const statusTimeoutMs = 8000
 const waveChoiceIDs = computed(() => new Set(waveChoices.value.map(row => row.id)))
 const effectiveIntervals = computed(() => [...new Set(waveTraces.value.map(({ trace }) =>
   Number(trace.interval_ms.toFixed(2))))].sort((a, b) => a - b))
-const form = reactive({ id: '', name: '', editing: false })
+const form = reactive({ id: '', originalId: '', name: '', numberEditable: false })
 const projectFormError = ref('')
 const savingProject = ref(false)
 const selectedProjectId = ref('')
+const projectSearch = ref('')
+const projectNotice = ref('')
+const filteredProjects = computed(() => {
+  const term = projectSearch.value.trim().toLowerCase()
+  return (state.projects ?? []).filter(({ id, name }) =>
+    id.toLowerCase().includes(term) || name.toLowerCase().includes(term))
+})
 const activeProject = computed(() => {
   const projects = state.projects || []
   return projects.find(project => project.id === selectedProjectId.value) ?? projects[0]
@@ -82,7 +95,8 @@ const shownProjectStations = computed(() => {
   const start = (projectStationPage.value - 1) * projectStationPageSize
   return filteredProjectStations.value.slice(start, start + projectStationPageSize)
 })
-const settingsForm = reactive({ storage: '', archive_targets: [], archive_late_window: '', mqtt_broker: '', mqtt_username: '', mqtt_password: '', topics: '' })
+const emptySettingsForm = () => ({ storage: '', archive_targets: [], archive_late_window: '', frame_cache_mib: '', mqtt_broker: '', mqtt_username: '', mqtt_password: '', topics: '' })
+const settingsForm = reactive(emptySettingsForm())
 const settingsStatus = reactive({
   storage: { dirty: false, saving: false, message: '', error: '' },
   mqtt: { dirty: false, saving: false, message: '', error: '' },
@@ -91,6 +105,7 @@ const live = ref(null)
 const liveError = ref('')
 const liveLoading = ref(false)
 const ingestHealth = shallowRef(null)
+const ingestHealthUnavailable = ref(false)
 const mqtt = shallowRef(null)
 const mqttUnavailable = ref(false)
 const stationSearch = ref('')
@@ -98,6 +113,7 @@ const stationPage = ref(1)
 const pageSizes = [100, 200, 500, 1000]
 const stationPageSize = ref(200)
 let waveChart, waveChartBox, chartModule, waveRequest, timer, fileTimer, liveRequest, pageRequest, mqttRequest, projectStationsRequest
+let session = new AbortController()
 let fileTracksToday = true
 
 const cards = computed(() => {
@@ -172,14 +188,67 @@ watch(activeProjectId, id => {
 })
 watch(dialog, value => { if (value) dialogMounted.value = true })
 
-const ingestLatest = computed(() => ingestHealth.value?.latest ?? {})
-const ingestAlert = computed(() => Boolean(ingestHealth.value?.alert))
-const ingestStall = computed(() => Boolean(ingestHealth.value?.stall))
-const ingestHistory = computed(() => (ingestHealth.value?.history ?? []).slice(0, 60).reverse())
+const ingestHistory = computed(() => ingestHealth.value?.history ?? [])
+const ingestLatest = computed(() => {
+  const latest = ingestHealth.value?.latest
+  return latest && latest.minute === ingestHealth.value.window_end_minute ? latest : {}
+})
+const ingestMissing = computed(() => ingestHistory.value.length > 0 && ingestLatest.value.minute == null)
+const ingestAlert = computed(() => !ingestMissing.value && Boolean(ingestHealth.value?.alert))
+const ingestStall = computed(() => !ingestMissing.value && Boolean(ingestHealth.value?.stall))
 const ingestStations = computed(() => ingestHealth.value?.stations ?? [])
 const ingestPeak = computed(() => Math.max(1, ...ingestHistory.value.map(row => Number(row.submitted) || 0)))
 const ingestBar = row => `${Math.max(3, Math.round(100 * (Number(row.submitted) || 0) / ingestPeak.value))}%`
-const ingestDanger = row => (Number(row.dropped) || 0) > 0
+const ingestLabels = { good: '正常', warning: '异常或偏高', danger: '丢弃报文', idle: '无提交', missing: '统计缺失' }
+const ingestTypicalVolume = computed(() => {
+  const counts = ingestHistory.value.map(row => Number(row.submitted)).filter(count => count > 0).sort((a, b) => a - b)
+  if (counts.length < 5) return 0
+  return (counts[Math.floor((counts.length - 1) / 2)] + counts[Math.floor(counts.length / 2)]) / 2
+})
+function ingestStatus(row) {
+  const submitted = Number(row.submitted) || 0
+  const typical = ingestTypicalVolume.value
+  const queueLimit = ingestHealth.value?.queue_warn_bytes ?? 64 * 1024 ** 2
+  const waitLimit = ingestHealth.value?.push_warn_ms ?? 500
+  if (row.dropped > 0 || row.layout_overflow > 0) return { color: 'danger', label: '丢弃报文' }
+  const warnings = []
+  if (row.queue_bytes >= queueLimit) warnings.push('写入队列积压')
+  if (row.push_max_ms >= waitLimit) warnings.push('入队等待偏高')
+  if (row.invalid > 0) warnings.push('解码失败')
+  if (submitted > 0 && row.stale >= submitted * 0.05) warnings.push('时间越界偏多')
+  if (typical > 0 && submitted >= typical * 1.5) warnings.push('提交量偏高')
+  if (warnings.length) return { color: 'warning', label: warnings.join('、') }
+  const color = submitted > 0 ? 'good' : 'idle'
+  return { color, label: ingestLabels[color] }
+}
+function minuteTimeline(history) {
+  const end = ingestHealth.value?.window_end_minute
+  if (!history.length || end == null) return []
+  const byMinute = new Map(history.map(row => [row.minute, row]))
+  const count = ingestHealth.value?.window_minutes ?? 60
+  return Array.from({ length: count }, (_, i) => {
+    const minute = end - (count - 1 - i) * 60
+    return { minute, sample: byMinute.get(minute) }
+  })
+}
+const ingestBars = computed(() => minuteTimeline(ingestHistory.value).map(({ minute, sample }) => (
+  sample ? { ...sample, ...ingestStatus(sample) } : { minute, color: 'missing', label: ingestLabels.missing }
+)))
+const cacheCurrent = computed(() => ingestHealth.value?.frame_cache?.current)
+const cacheHistory = computed(() => ingestHealth.value?.frame_cache?.history ?? [])
+const cacheMinute = computed(() => {
+  const row = cacheHistory.value[0]
+  const minute = Math.floor((cacheCurrent.value?.updated_at ?? 0) / 60) * 60
+  return row && row.minute >= minute - 60 ? row : undefined
+})
+const cacheUsage = computed(() => cacheCurrent.value?.capacity_bytes
+  ? Math.min(100, 100 * cacheCurrent.value.bytes / cacheCurrent.value.capacity_bytes)
+  : 0)
+const cacheTimeline = computed(() => minuteTimeline(cacheHistory.value))
+const cacheCharts = computed(() => [
+  { key: 'bytes', title: '缓存占用', ceiling: Math.max(1, cacheCurrent.value?.capacity_bytes ?? 0, ...cacheHistory.value.map(row => Math.max(row.capacity_bytes, row.bytes))), format: size },
+  { key: 'span_seconds', title: '留存时长', ceiling: Math.max(60, Math.ceil(Math.max(cacheCurrent.value?.span_seconds ?? 0, ...cacheHistory.value.map(row => row.span_seconds)) / 60) * 60), format: cacheDuration },
+])
 
 const mqttIndicator = computed(() => {
   if (mqttUnavailable.value) return { text: '不可用', tone: 'neutral' }
@@ -194,7 +263,16 @@ function size(n) {
   const index = n > 0 ? Math.min(4, Math.floor(Math.log(n) / Math.log(1024))) : 0
   return `${(n / 1024 ** index).toFixed(index ? 1 : 0)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][index]}`
 }
-const minuteLabel = value => new Date(Number(value) * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+const minuteFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' })
+const minuteLabel = value => minuteFormat.format(new Date(Number(value) * 1000))
+const cacheUpdateFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+const cacheCount = value => value == null ? '—' : value.toLocaleString('zh-CN')
+function cacheDuration(value) {
+  if (value == null) return '—'
+  const minutes = Math.floor(value / 60)
+  const seconds = value % 60
+  return minutes ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`
+}
 
 function show(value, key) {
   if (key === 'missing') return value == null || value < 0 ? '—' : value
@@ -220,15 +298,22 @@ function showCell(row, key) {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(`/api/${path}`, { ...options, headers: { Authorization: authorization.value, ...options.headers } })
+  const signal = options.signal ? AbortSignal.any([session.signal, options.signal]) : session.signal
+  const response = await fetch(`/api/${path}`, { ...options, signal, headers: { Authorization: authorization.value, ...options.headers } })
+  signal.throwIfAborted()
   if (!response.ok) {
     const data = await response.json().catch(() => ({}))
-    if (response.status === 401) { authorization.value = ''; sessionStorage.removeItem('sac-auth') }
-    throw new Error(data.error || `请求失败 (${response.status})`)
+    signal.throwIfAborted()
+    const message = data.error || `请求失败 (${response.status})`
+    if (response.status === 401) {
+      logout()
+      loginError.value = message
+    }
+    throw new Error(message)
   }
   return response
 }
-async function load(refreshLive = true, background = false) {
+async function load(refreshLive = true, background = false, cursors = fileCursors.value) {
   if (!authorization.value) return
   const target = page.value
   if (refreshLive && (target === 'overview' || target === 'stations')) loadLive()
@@ -236,18 +321,24 @@ async function load(refreshLive = true, background = false) {
   const request = new AbortController()
   pageRequest = request
   const options = { signal: request.signal }
-  if (!background) busy.value = true
+  if (!background) {
+    busy.value = true
+    error.value = ''
+    refreshError.value = ''
+  }
   try {
     if (target === 'overview') {
-      const [overview, stations, health] = await Promise.all([
+      const [overview, stations, health] = await Promise.allSettled([
         api('overview', options).then(response => response.json()),
-        api('stations', options).then(response => response.json()).catch(() => null),
-        api('ingest/health', options).then(response => response.json()).catch(() => null),
+        api('stations', options).then(response => response.json()),
+        api('ingest/health', { signal: AbortSignal.any([request.signal, AbortSignal.timeout(statusTimeoutMs)]) }).then(response => response.json()),
       ])
       if (!request.signal.aborted) {
-        state.overview = overview
-        if (stations) state.stations = stations
-        if (health) ingestHealth.value = health
+        if (overview.status === 'fulfilled') state.overview = overview.value
+        if (stations.status === 'fulfilled') state.stations = stations.value
+        ingestHealthUnavailable.value = health.status === 'rejected'
+        ingestHealth.value = health.status === 'fulfilled' ? health.value : null
+        if (overview.status === 'rejected') throw overview.reason
       }
     } else if (target === 'stations') {
       const [stations, stationProjects] = await Promise.all([
@@ -268,6 +359,7 @@ async function load(refreshLive = true, background = false) {
           storage: settings.storage,
           archive_targets: settings.archive_targets ?? [],
           archive_late_window: settings.archive_late_window,
+          frame_cache_mib: settings.frame_cache_mib,
         })
       }
       if (!settingsStatus.mqtt.dirty) {
@@ -279,15 +371,28 @@ async function load(refreshLive = true, background = false) {
         })
       }
     } else {
+      const refreshFileTotal = target === 'files' && (state.files?.total == null || Date.now() - fileTotalUpdatedAt >= 60_000)
       const query = target === 'files' ? `?${new URLSearchParams({
-        ...fileQuery.value, limit: filePageSize.value, cursor: fileCursors.value.at(-1),
+        ...fileQuery.value, limit: filePageSize.value, cursor: cursors.at(-1),
+        include_total: refreshFileTotal ? '1' : '0',
       })}` : ''
-      state[target] = await (await api(target + query, options)).json()
+      const result = await (await api(target + query, options)).json()
+      if (request.signal.aborted) return
+      if (target === 'files') {
+        if (result.total == null) result.total = state.files?.total
+        else fileTotalUpdatedAt = Date.now()
+        fileCursors.value = cursors
+      }
+      state[target] = result
     }
-    if (pageRequest === request) error.value = ''
+    if (pageRequest === request) refreshError.value = ''
   } catch (err) {
     if (request.signal.aborted) return
-    error.value = target === 'overview' && authorization.value ? '归档统计暂时无法读取，请稍后刷新。' : err.message
+    if (background && state[target]) {
+      refreshError.value = `自动刷新失败：${err.message}`
+      return
+    }
+    refreshError.value = target === 'overview' ? '归档统计暂时无法读取，请稍后刷新。' : err.message
     if (!authorization.value) loginError.value = err.message
   } finally {
     if (pageRequest === request) {
@@ -304,12 +409,13 @@ async function loadLive() {
   liveLoading.value = true
   const preview = page.value === 'overview'
   try {
-    const data = await (await api(preview ? 'stations/live?preview=1' : 'stations/live', { signal: request.signal })).json()
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(statusTimeoutMs)])
+    const data = await (await api(preview ? 'stations/live?preview=1' : 'stations/live', { signal })).json()
     if (!request.signal.aborted) { live.value = { ...data, preview }; liveError.value = '' }
   } catch (err) {
     if (request.signal.aborted) return
     live.value = null
-    liveError.value = err.message
+    liveError.value = err.name === 'TimeoutError' ? '读取台站在线状态超时' : err.message
     if (!authorization.value) loginError.value = err.message
   } finally {
     if (liveRequest === request) liveLoading.value = false
@@ -345,20 +451,26 @@ function refreshPage() {
 }
 
 function searchFiles() {
+  if (!fileFrom.value || !fileTo.value || fileFrom.value > fileTo.value ||
+      Date.parse(fileTo.value) - Date.parse(fileFrom.value) > 30 * 86_400_000) {
+    error.value = '请选择有效的日期范围，单次最多 31 天。'
+    return
+  }
   waveChoices.value = []
-  fileQuery.value = { ...fileQuery.value, q: filter.value, from: fileFrom.value, to: fileTo.value }
+  fileQuery.value = { ...fileQuery.value, q: filter.value, from: fileFrom.value, to: fileTo.value, hour: fileHour.value }
   fileTracksToday = fileFrom.value === chinaDate(6) && fileTo.value === chinaDate()
   fileCursors.value = ['']
+  state.files = null
   load()
 }
 
 function nextFiles() {
   const cursor = state.files?.next_cursor
-  if (cursor) { fileCursors.value.push(cursor); load() }
+  if (cursor && !busy.value) load(false, false, [...fileCursors.value, cursor])
 }
 
 function previousFiles() {
-  if (fileCursors.value.length > 1) { fileCursors.value.pop(); load() }
+  if (fileCursors.value.length > 1 && !busy.value) load(false, false, fileCursors.value.slice(0, -1))
 }
 
 function setPageSize(count) {
@@ -416,17 +528,34 @@ function cancelLoading() {
   liveRequest?.abort()
   busy.value = false
   error.value = ''
+  refreshError.value = ''
 }
 function logout() {
+  session.abort()
+  session = new AbortController()
   cancelLoading()
+  projectStationsRequest?.abort()
+  waveRequest?.abort()
   mqttRequest?.abort()
   mqttRequest = null
   mqtt.value = null
   mqttUnavailable.value = false
   live.value = null
+  liveError.value = ''
+  ingestHealth.value = null
+  ingestHealthUnavailable.value = false
+  for (const status of Object.values(settingsStatus)) Object.assign(status, { dirty: false, saving: false, message: '', error: '' })
+  Object.assign(settingsForm, emptySettingsForm())
+  savingProject.value = false
+  savingProjectStation.value = false
   waveChoices.value = []
+  waveRows.value = []
+  fileCursors.value = ['']
   for (const key of Object.keys(state)) delete state[key]
   authorization.value = ''
+  selectedProjectId.value = ''
+  projectSearch.value = ''
+  projectNotice.value = ''
   sessionStorage.removeItem('sac-auth')
   dialog.value = ''
 }
@@ -434,27 +563,56 @@ function navigate(name) { if (name !== page.value) page.value = name }
 watch(page, name => {
   cancelLoading()
   history.replaceState(null, '', `#${name}`)
-  fileCursors.value = ['']
+  if (name === 'files') {
+    fileCursors.value = ['']
+    state.files = null
+  }
   if (name === 'stations') stationPage.value = 1
   load()
 })
 async function save() {
+  if (savingProject.value) return
+  const requestSession = session
   const id = form.id.trim()
   projectFormError.value = ''
-  if (!form.editing && state.projects?.some(project => project.id === id)) {
+  if (id !== form.originalId && state.projects?.some(project => project.id === id)) {
     projectFormError.value = '项目编号已存在，请使用其他编号。'
     return
   }
   savingProject.value = true
   try {
-    await api(`projects/${encodeURIComponent(id)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: form.name }) })
+    const body = form.originalId
+      ? { name: form.name, new_id: id }
+      : { name: form.name, create_only: true }
+    await api(`projects/${encodeURIComponent(form.originalId || id)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    if (requestSession.signal.aborted) return
+    projectNotice.value = form.originalId ? '项目已更新' : '项目已创建'
+    projectSearch.value = ''
     selectedProjectId.value = id
     dialog.value = ''
     load()
   } catch (err) {
-    projectFormError.value = err.message
+    if (!requestSession.signal.aborted) projectFormError.value = err.message
   } finally {
-    savingProject.value = false
+    if (!requestSession.signal.aborted) savingProject.value = false
+  }
+}
+async function deleteProject() {
+  if (savingProject.value) return
+  const requestSession = session
+  projectFormError.value = ''
+  savingProject.value = true
+  try {
+    await api(`projects/${encodeURIComponent(form.originalId)}`, { method: 'DELETE' })
+    if (requestSession.signal.aborted) return
+    projectNotice.value = '项目已删除，已有 SAC 文件仍可查看和下载'
+    selectedProjectId.value = ''
+    dialog.value = ''
+    load()
+  } catch (err) {
+    if (!requestSession.signal.aborted) projectFormError.value = err.message
+  } finally {
+    if (!requestSession.signal.aborted) savingProject.value = false
   }
 }
 async function loadProjectStations() {
@@ -486,6 +644,7 @@ async function editProjectStation(station) {
 async function saveStation() {
   const id = activeProjectId.value
   if (!id || savingProjectStation.value) return
+  const requestSession = session
   savingProjectStation.value = true
   stationForm.error = ''
   try {
@@ -494,14 +653,14 @@ async function saveStation() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: stationForm.name }),
     })
-    if (id === activeProjectId.value) {
+    if (!requestSession.signal.aborted && id === activeProjectId.value) {
       stationForm.mode = ''
       await loadProjectStations()
     }
   } catch (err) {
-    if (id === activeProjectId.value) stationForm.error = err.message
+    if (!requestSession.signal.aborted && id === activeProjectId.value) stationForm.error = err.message
   } finally {
-    savingProjectStation.value = false
+    if (!requestSession.signal.aborted) savingProjectStation.value = false
   }
 }
 function markSettingsDirty(section) {
@@ -510,11 +669,13 @@ function markSettingsDirty(section) {
 async function saveSettings(section) {
   const status = settingsStatus[section]
   if (!status.dirty || status.saving) return
+  const requestSession = session
   Object.assign(status, { saving: true, message: '', error: '' })
   const values = section === 'storage' ? {
     storage: settingsForm.storage,
     archive_targets: settingsForm.archive_targets.map(target => ({ ...target, min_free_gib: Number(target.min_free_gib) || 0 })),
     archive_late_window: settingsForm.archive_late_window,
+    frame_cache_mib: Number(settingsForm.frame_cache_mib),
   } : {
     mqtt_broker: settingsForm.mqtt_broker,
     mqtt_username: settingsForm.mqtt_username,
@@ -522,18 +683,21 @@ async function saveSettings(section) {
     topics: settingsForm.topics.split(/\r?\n/).map(topic => topic.trim()).filter(Boolean),
   }
   try {
-    await api('settings', {
+    const result = await (await api('settings', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(values),
-    })
+    })).json()
+    if (requestSession.signal.aborted) return
     if (section === 'mqtt') settingsForm.mqtt_password = ''
-    Object.assign(status, { dirty: false, message: '已保存，服务重启后生效。' })
+    const cacheMessage = result.frame_cache_pending ? '波形缓存容量正在更新。' : result.frame_cache_applied ? '波形缓存容量已生效。' : ''
+    const restartMessage = result.restart_required ? `${cacheMessage ? '其他设置' : '设置'}在服务重启后生效。` : ''
+    Object.assign(status, { dirty: false, message: `已保存。${cacheMessage}${restartMessage}` })
     if (page.value === 'storage') await load()
   } catch (err) {
-    status.error = err.message
+    if (!requestSession.signal.aborted) status.error = err.message
   } finally {
-    status.saving = false
+    if (!requestSession.signal.aborted) status.saving = false
   }
 }
 function addArchiveTarget() {
@@ -544,10 +708,11 @@ function removeArchiveTarget(index) {
   settingsForm.archive_targets.splice(index, 1)
   markSettingsDirty('storage')
 }
-function openProject(row) {
-  Object.assign(form, { id: row?.id ?? '', name: row?.name ?? '', editing: Boolean(row) })
+function openProject(row, mode = 'project') {
+  Object.assign(form, { id: row?.id ?? '', originalId: row?.id ?? '', name: row?.name ?? '', numberEditable: !!row?.number_editable })
   projectFormError.value = ''
-  dialog.value = 'project'
+  projectNotice.value = ''
+  dialog.value = mode
 }
 function toggleWaveChoice(row) {
   if (waveChoiceIDs.value.has(row.id)) {
@@ -604,7 +769,7 @@ async function drawWave() {
     waveChart.draw(waveTraces.value, waveNormalization.value, waveGain.value)
   } catch {
     chartModule = null
-    waveError.value = '波形图加载失败，请重试。'
+    if (waveBox.value === box && dialog.value === 'wave') waveError.value = '波形图加载失败，请重试。'
   }
 }
 
@@ -624,10 +789,13 @@ watch([waveInterval, waveSampling], () => {
 })
 watch([waveTraces, waveNormalization, waveGain], drawWave, { flush: 'post' })
 async function download(row) {
+  const requestSession = session
   try {
-    const url = URL.createObjectURL(await (await api(`files/${row.id}/download`)).blob())
+    const file = await (await api(`files/${row.id}/download`)).blob()
+    if (requestSession.signal.aborted) return
+    const url = URL.createObjectURL(file)
     const link = document.createElement('a'); link.href=url; link.download=row.name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 30_000)
-  } catch (err) { error.value=err.message }
+  } catch (err) { if (!requestSession.signal.aborted && page.value === 'files') error.value = err.message }
 }
 const resize = () => { if (waveChart) drawWave() }
 onMounted(() => {
@@ -636,7 +804,7 @@ onMounted(() => {
     if (!authorization.value) return
     loadMQTT()
     if ((page.value === 'overview' || page.value === 'stations') && !liveLoading.value) loadLive()
-    if (page.value !== 'files' && !busy.value) load(false)
+    if (page.value !== 'files' && !busy.value && !pageRequest) load(false, true)
   }, refreshSeconds * 1000)
   fileTimer = setInterval(() => {
     if (!authorization.value || page.value !== 'files' || busy.value || pageRequest) return
@@ -645,12 +813,13 @@ onMounted(() => {
       if (fileFrom.value === from) fileFrom.value = chinaDate(6)
       if (fileTo.value === to) fileTo.value = chinaDate()
       fileQuery.value = { ...fileQuery.value, from: chinaDate(6), to: chinaDate() }
+      state.files = null
     }
     load(false, true)
   }, 5000)
   window.addEventListener('resize', resize)
 })
-onBeforeUnmount(() => { cancelLoading(); projectStationsRequest?.abort(); mqttRequest?.abort(); waveRequest?.abort(); clearInterval(timer); clearInterval(fileTimer); window.removeEventListener('resize', resize); disposeWaveChart() })
+onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest?.abort(); mqttRequest?.abort(); waveRequest?.abort(); clearInterval(timer); clearInterval(fileTimer); window.removeEventListener('resize', resize); disposeWaveChart() })
 </script>
 
 <template>
@@ -697,7 +866,7 @@ onBeforeUnmount(() => { cancelLoading(); projectStationsRequest?.abort(); mqttRe
       </header>
       <section class="page">
         <div class="page-title"><h1>{{ title }}</h1><ElButton v-if="page==='projects'" :icon="Plus" type="primary" @click="openProject(null)">新增项目</ElButton></div>
-        <div class="failure" role="alert" v-if="error">{{ error }}</div>
+        <div class="failure" role="alert" v-if="error || refreshError">{{ error || refreshError }}</div>
         <template v-if="page === 'overview'">
           <p v-if="ingestAlert" class="failure ingest-banner" role="alert">
             采集告警：上一分钟丢弃 {{ ingestLatest.dropped ?? 0 }} 条报文（队列满/写入失败），请查看下方「采集健康」。
@@ -723,8 +892,8 @@ onBeforeUnmount(() => { cancelLoading(); projectStationsRequest?.abort(); mqttRe
           <article class="panel ingest-panel" :class="{ 'ingest-alert': ingestAlert }" aria-labelledby="ingest-health-title">
             <div class="panel-heading">
               <h2 id="ingest-health-title">采集健康 <span class="config-path">每分钟统计 · 最近 {{ ingestHealth?.window_minutes ?? 60 }} 分钟</span></h2>
-              <span class="badge" :class="ingestAlert ? 'offline' : ingestStall ? 'warning' : 'good'" role="status">
-                {{ ingestAlert ? '告警：正在丢弃数据' : ingestStall ? '注意：归档落后' : ingestLatest.submitted ? '正常' : '等待统计' }}
+              <span class="badge" :class="ingestAlert ? 'offline' : ingestStall || ingestMissing || ingestHealthUnavailable ? 'warning' : ingestLatest.submitted ? 'good' : 'neutral'" role="status">
+                {{ ingestHealthUnavailable ? '统计暂不可用' : ingestAlert ? '告警：正在丢弃数据' : ingestStall ? '注意：归档落后' : ingestMissing ? '统计缺失' : ingestLatest.submitted ? '正常' : ingestLatest.minute != null ? '无提交' : '等待统计' }}
               </span>
             </div>
             <div class="settings-runtime ingest-metrics">
@@ -734,31 +903,83 @@ onBeforeUnmount(() => { cancelLoading(); projectStationsRequest?.abort(); mqttRe
               </div>
               <div>
                 <div class="metric-label">丢弃报文</div>
-                <p :class="{ danger: ingestAlert }">{{ ingestLatest.dropped ?? 0 }}</p>
+                <p :class="{ danger: ingestAlert }">{{ ingestLatest.dropped ?? '—' }}</p>
               </div>
               <div>
-                <div class="metric-label">缓存积压</div>
+                <div class="metric-label">写入队列积压</div>
                 <p>{{ size(ingestLatest.queue_bytes) }}</p>
               </div>
               <div>
                 <div class="metric-label">入队等待（最大）</div>
-                <p :class="{ danger: ingestStall }">{{ ingestLatest.push_max_ms ?? 0 }} ms</p>
+                <p :class="{ danger: ingestStall }">{{ ingestLatest.push_max_ms == null ? '—' : `${ingestLatest.push_max_ms} ms` }}</p>
               </div>
               <div>
                 <div class="metric-label">解码失败 / 时间越界</div>
-                <p>{{ ingestLatest.invalid ?? 0 }} / {{ ingestLatest.stale ?? 0 }}</p>
+                <p>{{ ingestLatest.invalid ?? '—' }} / {{ ingestLatest.stale ?? '—' }}</p>
               </div>
             </div>
-            <div v-if="ingestHistory.length" class="ingest-chart" role="img" aria-label="每分钟提交量趋势">
-              <span v-for="row in ingestHistory" :key="row.minute"
-                :class="{ danger: ingestDanger(row) }"
-                :style="{ height: ingestBar(row) }"
-                :title="`${minuteLabel(row.minute)} 提交 ${row.submitted} · 写入 ${row.written} · 丢弃 ${row.dropped} · 入队 ${row.push_max_ms ?? 0}ms`"></span>
-            </div>
-            <p v-else class="panel-empty" role="status">等待采集统计写入…</p>
+            <template v-if="ingestBars.length">
+              <div class="ingest-chart" role="img" aria-label="每分钟提交量趋势，颜色对应采集状态">
+                <span v-for="row in ingestBars" :key="row.minute"
+                  :class="row.color"
+                  :style="{ height: row.color === 'missing' ? '100%' : ingestBar(row) }"
+                  :title="`${minuteLabel(row.minute)} · ${row.label}${row.color === 'missing' ? '' : ` · 提交 ${row.submitted} · 写入 ${row.written} · 丢弃 ${row.dropped} · 入队 ${row.push_max_ms ?? 0} ms`}`"></span>
+              </div>
+              <ul class="ingest-legend" aria-label="采集状态图例">
+                <li v-for="(label, color) in ingestLabels" :key="color"><i :class="color" aria-hidden="true"></i>{{ label }}</li>
+              </ul>
+            </template>
+            <p v-else class="panel-empty" role="status">{{ ingestHealthUnavailable ? '暂时无法读取采集统计' : '等待采集统计写入…' }}</p>
+            <section class="cache-health" aria-labelledby="cache-health-title">
+              <div class="cache-health-heading">
+                <h3 id="cache-health-title">波形缓存</h3>
+                <span v-if="cacheCurrent" class="config-path">北京时间 {{ cacheUpdateFormat.format(cacheCurrent.updated_at * 1000) }} 更新</span>
+              </div>
+              <template v-if="cacheCurrent">
+                <dl class="cache-metrics">
+                  <div>
+                    <dt class="cache-usage-label">当前占用 <span>{{ cacheUsage.toFixed(1) }}%</span></dt>
+                    <dd>{{ size(cacheCurrent.bytes) }} <small>/ {{ size(cacheCurrent.capacity_bytes) }}</small></dd>
+                    <progress :value="cacheUsage" max="100" :aria-label="`波形缓存占用 ${cacheUsage.toFixed(1)}%`"></progress>
+                    <small v-if="cacheCurrent.bytes > cacheCurrent.capacity_bytes">正在清除最早的缓存</small>
+                  </div>
+                  <div>
+                    <dt>实际留存</dt>
+                    <dd>{{ cacheDuration(cacheCurrent.span_seconds) }}</dd>
+                  </div>
+                  <div>
+                    <dt>缓存报文</dt>
+                    <dd>{{ cacheCount(cacheCurrent.packets) }} <small>条</small></dd>
+                    <small v-if="cacheMinute">最近一分钟清理 {{ cacheCount(cacheMinute.evicted) }} 条</small>
+                  </div>
+                  <div>
+                    <dt>数据回补</dt>
+                    <dd>{{ cacheCount(cacheMinute?.replayed_windows) }} <small>个区间</small></dd>
+                    <small v-if="cacheMinute">已巡检 {{ cacheCount(cacheMinute.checked_windows) }} 个区间</small>
+                  </div>
+                </dl>
+              </template>
+              <p v-else class="cache-empty" role="status">{{ ingestHealthUnavailable ? '暂时无法读取波形缓存状态' : '等待波形缓存数据…' }}</p>
+              <div v-if="cacheTimeline.length" class="cache-trends">
+                <figure v-for="chart in cacheCharts" :key="chart.key" class="cache-trend" :class="`cache-trend-${chart.key}`">
+                  <figcaption>{{ chart.title }}趋势 <span>刻度 {{ chart.format(chart.ceiling) }}</span></figcaption>
+                  <div class="cache-bars" role="img" :aria-label="`最近 ${cacheTimeline.length} 分钟${chart.title}趋势，当前 ${chart.format(cacheCurrent?.[chart.key] ?? cacheMinute?.[chart.key])}`">
+                    <span v-for="{ minute, sample } in cacheTimeline" :key="minute"
+                      :class="{ 'missing': !sample }"
+                      :style="{ '--cache-bar-height': sample ? `${100 * sample[chart.key] / chart.ceiling}%` : '0%' }"
+                      :title="`${minuteLabel(minute)} · ${sample ? chart.format(sample[chart.key]) : '统计缺失'}`"></span>
+                  </div>
+                  <div class="cache-trend-axis">
+                    <span>{{ minuteLabel(cacheTimeline[0].minute) }}</span>
+                    <span>{{ minuteLabel(cacheTimeline.at(-1).minute) }}</span>
+                  </div>
+                </figure>
+              </div>
+              <p v-else-if="cacheCurrent" class="cache-empty" role="status">等待首分钟趋势数据…</p>
+            </section>
             <section v-if="ingestStations.length" class="table-panel ingest-stations" aria-labelledby="ingest-stations-title">
               <div class="panel-heading">
-                <h3 id="ingest-stations-title">被丢弃帧的台站</h3>
+                <h3 id="ingest-stations-title">丢帧台站</h3>
                 <span class="config-path">最近 10 分钟 · 详情为最近一次丢弃原因</span>
               </div>
               <div class="table-scroll"><table>
@@ -802,7 +1023,7 @@ onBeforeUnmount(() => { cancelLoading(); projectStationsRequest?.abort(); mqttRe
               <span>{{ size(bytes) }}</span>
             </li>
           </ul>
-          <p v-else class="panel-empty" role="status">{{ error ? '归档统计暂不可用' : '等待归档统计更新…' }}</p>
+          <p v-else class="panel-empty" role="status">{{ refreshError ? '归档统计暂不可用' : '等待归档统计更新…' }}</p>
           <p v-if="state.overview?.archive_updated" class="online-window">统计更新于 {{ show(state.overview.archive_updated, 'latest') }}</p>
         </article>
         <template v-else-if="page === 'storage'">
@@ -843,6 +1064,7 @@ onBeforeUnmount(() => { cancelLoading(); projectStationsRequest?.abort(); mqttRe
               <form class="interactive-form settings-form" @submit.prevent="saveSettings('storage')">
                 <fieldset class="settings-edit-fields" :disabled="settingsStatus.storage.saving">
                   <label>本地缓冲路径<ElInput v-model="settingsForm.storage" aria-label="本地缓冲路径" @input="markSettingsDirty('storage')" /></label>
+                  <label>波形缓存容量（MiB）<ElInput v-model="settingsForm.frame_cache_mib" aria-label="波形缓存容量（MiB）" type="number" min="1" step="1" required @input="markSettingsDirty('storage')" /></label>
                   <fieldset class="archive-target-settings">
                     <legend>归档位置</legend>
                     <p class="settings-note">添加服务器可访问的本地目录或 NAS 路径。超过迟到补写窗口后，封存的 MQTT SAC 才会转存。移除位置会停止向该路径转存，已有记录仍从原路径读取。</p>
@@ -909,91 +1131,125 @@ onBeforeUnmount(() => { cancelLoading(); projectStationsRequest?.abort(); mqttRe
             </article>
           </div>
         </template>
-        <div v-else-if="page === 'projects'" class="project-layout">
-          <section class="panel project-list" aria-labelledby="project-list-heading">
-            <div class="panel-heading"><h2 id="project-list-heading">项目列表</h2></div>
-            <ul v-if="state.projects?.length">
-              <li v-for="project in state.projects" :key="project.id">
-                <button type="button" class="project-picker" :aria-pressed="project.id === activeProjectId"
-                  @click="selectedProjectId = project.id">
-                  <strong>{{ project.name }}</strong>
-                  <small v-if="project.name !== project.id">{{ project.id }}</small>
-                </button>
-              </li>
-            </ul>
-            <p v-else class="panel-empty">{{ busy ? '正在读取项目…' : error ? '项目列表暂不可用' : '暂无项目' }}</p>
-          </section>
-
-          <div v-if="activeProject" class="project-detail" :key="activeProject.id">
-            <section class="panel project-summary" aria-labelledby="active-project-heading">
-              <div class="project-summary-header">
-                <div>
-                  <h2 id="active-project-heading">{{ activeProject.name }}</h2>
-                  <p>项目编号 {{ activeProject.id }}</p>
+        <template v-else-if="page === 'projects'">
+          <p v-if="projectNotice" class="project-notice" role="status"><CircleCheck aria-hidden="true" />{{ projectNotice }}</p>
+          <div class="panel project-layout">
+            <section class="project-list" aria-labelledby="project-list-heading" :aria-busy="busy">
+              <div class="project-list-header">
+                <div class="project-list-title">
+                  <h2 id="project-list-heading">项目列表</h2>
+                  <span v-if="state.projects" class="project-count">
+                    {{ projectSearch.trim() ? `${filteredProjects.length} / ${state.projects.length}` : `共 ${state.projects.length} 个` }}
+                  </span>
                 </div>
-                <div class="project-buttons">
-                  <ElButton @click="openProject(activeProject)">编辑项目名称</ElButton>
-                  <ElButton type="primary" @click="showProjectFiles(activeProject.id)">查看 SAC 文件</ElButton>
-                </div>
+                <ElInput v-model="projectSearch" :prefix-icon="Search" aria-label="搜索项目" placeholder="搜索项目名称或编号" clearable />
               </div>
-              <dl class="project-summary-metrics">
-                <div><dt>台站</dt><dd>{{ projectStations?.length ?? '—' }}</dd></div>
-                <div><dt>SAC 文件</dt><dd>{{ activeProject.files.toLocaleString('zh-CN') }}</dd></div>
-                <div><dt>归档数据量</dt><dd>{{ size(activeProject.bytes) }}</dd></div>
-              </dl>
+              <ul v-if="filteredProjects.length">
+                <li v-for="project in filteredProjects" :key="project.id">
+                  <button type="button" class="project-picker" :aria-pressed="project.id === activeProjectId"
+                    @click="selectedProjectId = project.id; projectNotice = ''">
+                    <span class="project-picker-icon"><FolderOpened aria-hidden="true" /></span>
+                    <span class="project-picker-label">
+                      <strong>{{ project.name }}</strong>
+                      <small>{{ project.id }}</small>
+                    </span>
+                    <ArrowRight class="project-picker-arrow" aria-hidden="true" />
+                  </button>
+                </li>
+              </ul>
+              <div v-else class="project-list-empty" role="status">
+                <p>{{ busy ? '正在读取项目…' : refreshError ? '项目列表暂不可用' : projectSearch.trim() && state.projects?.length ? '没有匹配的项目' : '暂无项目' }}</p>
+                <button v-if="!busy && !refreshError && projectSearch.trim() && state.projects?.length" class="link" @click="projectSearch = ''">清除搜索</button>
+              </div>
             </section>
 
-            <section class="panel table-panel" aria-labelledby="project-stations-heading">
-              <div class="panel-heading project-station-tools">
-                <h2 id="project-stations-heading">项目台站</h2>
-                <div class="project-buttons">
-                  <ElInput v-model="projectStationSearch" class="station-search" aria-label="搜索项目台站" placeholder="按编号或名称搜索" clearable />
-                  <ElButton type="primary" plain :disabled="savingProjectStation" @click="editProjectStation()">登记台站</ElButton>
+            <div v-if="activeProject" class="project-detail" :key="activeProject.id">
+              <section class="project-summary" aria-labelledby="active-project-heading">
+                <div class="project-summary-header">
+                  <div class="project-identity">
+                    <span class="project-identity-icon"><FolderOpened aria-hidden="true" /></span>
+                    <div>
+                      <h2 id="active-project-heading">{{ activeProject.name }}</h2>
+                      <p class="project-identity-meta">
+                        <span>项目编号 {{ activeProject.id }}</span>
+                        <span v-if="!activeProject.number_editable" class="project-default">默认采集</span>
+                      </p>
+                    </div>
+                  </div>
+                  <div class="project-buttons">
+                    <ElButton :icon="EditPen" @click="openProject(activeProject)">编辑项目</ElButton>
+                    <ElButton :icon="Document" type="primary" @click="showProjectFiles(activeProject.id)">查看 SAC 文件</ElButton>
+                  </div>
                 </div>
-              </div>
-              <form v-if="stationForm.mode" ref="stationEditor" class="interactive-form station-form project-station-editor" @submit.prevent="saveStation">
-                <label>台站编号<ElInput v-model.trim="stationForm.station" :disabled="stationForm.mode === 'edit' || savingProjectStation" required /></label>
-                <label>台站名称<ElInput v-model.trim="stationForm.name" :disabled="savingProjectStation" required /></label>
-                <p v-if="stationForm.error" class="failure" role="alert">{{ stationForm.error }}</p>
-                <div class="project-buttons">
-                  <ElButton :disabled="savingProjectStation" @click="stationForm.mode = ''">取消</ElButton>
-                  <ElButton type="primary" native-type="submit" :loading="savingProjectStation" :disabled="!stationForm.station.trim() || !stationForm.name.trim()">保存台站</ElButton>
+                <dl class="project-summary-metrics">
+                  <div><dt><Connection aria-hidden="true" />台站</dt><dd>{{ projectStations?.length.toLocaleString('zh-CN') ?? '—' }}</dd></div>
+                  <div><dt><Document aria-hidden="true" />SAC 文件</dt><dd>{{ activeProject.files.toLocaleString('zh-CN') }}</dd></div>
+                  <div><dt><Box aria-hidden="true" />归档数据量</dt><dd>{{ size(activeProject.bytes) }}</dd></div>
+                </dl>
+              </section>
+
+              <section class="table-panel project-stations" aria-labelledby="project-stations-heading">
+                <div class="panel-heading project-station-tools">
+                  <h2 id="project-stations-heading">项目台站</h2>
+                  <div class="project-buttons">
+                    <ElInput v-model="projectStationSearch" :prefix-icon="Search" class="station-search" aria-label="搜索项目台站" placeholder="搜索台站编号或名称" clearable />
+                    <ElButton :icon="Plus" plain :disabled="savingProjectStation" @click="editProjectStation()">登记台站</ElButton>
+                  </div>
                 </div>
-              </form>
-              <div v-if="projectStationError" class="project-station-error">
-                <p role="alert">{{ projectStationError }}</p>
-                <button class="link" @click="loadProjectStations">重试</button>
-              </div>
-              <div class="table-scroll" :aria-busy="projectStationsLoading">
-                <table>
-                  <thead><tr><th scope="col">台站编号</th><th scope="col">台站名称</th><th scope="col">操作</th></tr></thead>
-                  <tbody>
-                    <tr v-for="station in shownProjectStations" :key="station.station">
-                      <td>{{ station.station }}</td><td>{{ station.name || '—' }}</td>
-                      <td><button class="link" :disabled="savingProjectStation" @click="editProjectStation(station)">编辑名称</button></td>
-                    </tr>
-                    <tr v-if="!shownProjectStations.length">
-                      <td colspan="3" class="empty">{{ projectStationsLoading ? '正在读取台站…' : projectStationError ? '台站列表暂不可用' : projectStationSearch.trim() ? '没有匹配的台站' : '暂无台站' }}</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <footer v-if="projectStations?.length" class="pagination project-pagination">
-                <span>{{ projectStationSearch.trim() ? `匹配 ${filteredProjectStations.length} 台` : `共 ${projectStations.length} 台` }}</span>
-                <template v-if="projectStationPageCount > 1">
-                  <span>第 {{ projectStationPage }} / {{ projectStationPageCount }} 页</span>
-                  <ElButton :disabled="projectStationPage === 1" @click="projectStationPage--">上一页</ElButton>
-                  <ElButton :disabled="projectStationPage === projectStationPageCount" @click="projectStationPage++">下一页</ElButton>
-                </template>
+                <form v-if="stationForm.mode" ref="stationEditor" class="interactive-form station-form project-station-editor" @submit.prevent="saveStation">
+                  <label>台站编号<ElInput v-model.trim="stationForm.station" :disabled="stationForm.mode === 'edit' || savingProjectStation" required /></label>
+                  <label>台站名称<ElInput v-model.trim="stationForm.name" :disabled="savingProjectStation" required /></label>
+                  <p v-if="stationForm.error" class="failure" role="alert">{{ stationForm.error }}</p>
+                  <div class="project-buttons">
+                    <ElButton :disabled="savingProjectStation" @click="stationForm.mode = ''">取消</ElButton>
+                    <ElButton type="primary" native-type="submit" :loading="savingProjectStation" :disabled="!stationForm.station.trim() || !stationForm.name.trim()">保存台站</ElButton>
+                  </div>
+                </form>
+                <div v-if="projectStationError" class="project-station-error">
+                  <p role="alert">{{ projectStationError }}</p>
+                  <button class="link" @click="loadProjectStations">重试</button>
+                </div>
+                <div class="table-scroll" :aria-busy="projectStationsLoading">
+                  <table>
+                    <thead><tr><th scope="col">台站编号</th><th scope="col">台站名称</th><th scope="col">操作</th></tr></thead>
+                    <tbody>
+                      <tr v-for="station in shownProjectStations" :key="station.station">
+                        <td>{{ station.station }}</td><td>{{ station.name || '—' }}</td>
+                        <td><button class="link" :aria-label="`编辑台站 ${station.station} 的名称`" :disabled="savingProjectStation" @click="editProjectStation(station)">编辑名称</button></td>
+                      </tr>
+                      <tr v-if="!shownProjectStations.length">
+                        <td colspan="3" class="empty">
+                          <p>{{ projectStationsLoading ? '正在读取台站…' : projectStationError ? '台站列表暂不可用' : projectStationSearch.trim() ? '没有匹配的台站' : '暂无台站' }}</p>
+                          <button v-if="!projectStationsLoading && !projectStationError && projectStationSearch.trim()" class="link" @click="projectStationSearch = ''">清除搜索</button>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <footer v-if="projectStations?.length" class="pagination project-pagination">
+                  <span>{{ projectStationSearch.trim() ? `匹配 ${filteredProjectStations.length} 台` : `共 ${projectStations.length} 台` }}</span>
+                  <template v-if="projectStationPageCount > 1">
+                    <span>第 {{ projectStationPage }} / {{ projectStationPageCount }} 页</span>
+                    <ElButton :disabled="projectStationPage === 1" @click="projectStationPage--">上一页</ElButton>
+                    <ElButton :disabled="projectStationPage === projectStationPageCount" @click="projectStationPage++">下一页</ElButton>
+                  </template>
+                </footer>
+              </section>
+
+              <footer class="project-detail-footer">
+                <details class="project-import">
+                  <summary>外部 SAC 导入</summary>
+                  <p>将外部 SAC 放入归档目录下的 <code>_import</code>，系统会按文件头中的台站编号归入登记的项目。</p>
+                </details>
+                <button v-if="activeProject.number_editable" class="link project-delete" @click="openProject(activeProject, 'project-delete')"><Delete aria-hidden="true" />删除项目</button>
               </footer>
-            </section>
-
-            <details class="project-import">
-              <summary>外部 SAC 导入</summary>
-              <p>将外部 SAC 放入归档目录下的 <code>_import</code>，系统会按文件头中的台站编号归入登记的项目。</p>
-            </details>
+            </div>
+            <div v-else class="project-detail-empty">
+              <FolderOpened aria-hidden="true" />
+              <p>{{ busy ? '正在读取项目…' : refreshError ? '项目详情暂不可用' : '新建项目后可登记台站并查看 SAC 文件' }}</p>
+            </div>
           </div>
-        </div>
+        </template>
         <article v-else class="panel table-panel">
           <template v-if="page === 'stations'">
             <div class="panel-heading station-heading">
@@ -1003,7 +1259,19 @@ onBeforeUnmount(() => { cancelLoading(); projectStationsRequest?.abort(); mqttRe
             <p v-if="liveError" class="online-window" role="status">台站在线状态暂不可用</p>
             <p v-else-if="stationLive" class="online-window">最近 {{ stationLive.window_seconds }} 秒收到波形包为在线 · 每 {{ refreshSeconds }} 秒刷新</p>
           </template>
-          <form v-if="page==='files'" class="panel-heading search archive-search" @submit.prevent="searchFiles"><label>起始日期 <input v-model="fileFrom" type="date" required /></label><label>结束日期 <input v-model="fileTo" type="date" required /></label><ElInput v-model="filter" aria-label="搜索文件" placeholder="按文件名或台站搜索" clearable /><ElButton type="primary" native-type="submit" :disabled="busy">搜索</ElButton><ElButton native-type="button" :disabled="waveChoices.length < 2" @click="preview(waveChoices)">对比波形<span v-if="waveChoices.length">（{{ waveChoices.length }}/{{ maxWaveRows }}）</span></ElButton></form>
+          <form v-if="page==='files'" class="panel-heading search archive-search" @submit.prevent="searchFiles">
+            <label>起始日期 <input v-model="fileFrom" type="date" required /></label>
+            <label>结束日期 <input v-model="fileTo" type="date" required /></label>
+            <label>小时（北京时间）
+              <select v-model="fileHour">
+                <option value="">全部小时</option>
+                <option v-for="hour in fileHours" :key="hour" :value="hour">{{ hour }}:00–{{ hour }}:59</option>
+              </select>
+            </label>
+            <ElInput v-model="filter" aria-label="搜索文件" placeholder="按文件名或台站搜索" clearable />
+            <ElButton type="primary" native-type="submit" :disabled="busy">搜索</ElButton>
+            <ElButton native-type="button" :disabled="waveChoices.length < 2" @click="preview(waveChoices)">对比波形<span v-if="waveChoices.length">（{{ waveChoices.length }}/{{ maxWaveRows }}）</span></ElButton>
+          </form>
           <div v-if="page === 'files' && fileQuery.project" class="project-file-filter">
             <span class="badge">项目 {{ fileQuery.project }}</span>
             <button class="link" @click="showProjectFiles('')">查看全部项目</button>
@@ -1026,7 +1294,8 @@ onBeforeUnmount(() => { cancelLoading(); projectStationsRequest?.abort(); mqttRe
               </ElSelect>
             </div>
             <template v-if="page === 'files'">
-              <span>第 {{ fileCursors.length }} 页</span>
+              <span v-if="filePageCount === 0">共 0 页</span>
+              <span v-else>第 {{ fileCursors.length }} / {{ filePageCount ?? '—' }} 页</span>
               <ElButton :disabled="busy || fileCursors.length === 1" @click="previousFiles">上一页</ElButton>
               <ElButton :disabled="busy || !state.files?.next_cursor" @click="nextFiles">下一页</ElButton>
             </template>
@@ -1039,7 +1308,11 @@ onBeforeUnmount(() => { cancelLoading(); projectStationsRequest?.abort(); mqttRe
         </article>
       </section>
     </main>
-    <ElDialog v-if="dialogMounted" class="console-dialog" :model-value="!!dialog" :title="dialog==='wave'?'SAC 波形（北京时间）':form.editing?'编辑项目名称':'新增项目'" :width="dialog==='wave'?'min(96vw, 1500px)':'min(480px, 94vw)'" :top="dialog==='wave'?'4vh':'15vh'" @update:model-value="dialog=''" @opened="drawWave">
+    <ElDialog v-if="dialogMounted" class="console-dialog" :class="{ 'wave-dialog': dialog === 'wave' }"
+      :model-value="!!dialog" :title="dialog==='wave'?'SAC 波形（北京时间）':dialog==='project-delete'?'删除项目':form.originalId?'编辑项目':'新增项目'"
+      :width="dialog==='wave'?'min(96vw, 1500px)':'min(480px, 94vw)'" :align-center="dialog === 'wave'" append-to-body
+      :show-close="!savingProject" :close-on-click-modal="!savingProject" :close-on-press-escape="!savingProject"
+      @update:model-value="value => { if (!value && !savingProject) dialog = '' }" @opened="drawWave">
       <template v-if="dialog==='wave'">
         <div class="wave-controls">
           <div class="wave-control-group" role="group" aria-label="归一化">
@@ -1059,11 +1332,20 @@ onBeforeUnmount(() => { cancelLoading(); projectStationsRequest?.abort(); mqttRe
           <div v-else-if="waveError" class="wave-status" role="alert"><p>{{ waveError }}</p><button class="link" @click="loadWave">重试</button></div>
         </div>
       </template>
+      <div v-else-if="dialog==='project-delete'" class="interactive-form">
+        <p>删除项目「{{ form.name }}」（{{ form.originalId }}）？已有 SAC 文件仍可在 SAC 文件页面查看和下载。</p>
+        <p v-if="projectFormError" class="failure" role="alert">{{ projectFormError }}</p>
+        <div class="project-buttons">
+          <ElButton :disabled="savingProject" @click="dialog=''">取消</ElButton>
+          <ElButton type="danger" :loading="savingProject" @click="deleteProject">确认删除</ElButton>
+        </div>
+      </div>
       <form v-else class="interactive-form" @submit.prevent="save">
-        <label>项目编号<ElInput v-model="form.id" :disabled="form.editing || savingProject" required /></label>
+        <label>项目编号<ElInput v-model="form.id" :disabled="savingProject || (!!form.originalId && !form.numberEditable)" required /></label>
+        <small v-if="form.originalId && !form.numberEditable">默认采集项目编号固定</small>
         <label>项目名称<ElInput v-model="form.name" :disabled="savingProject" required /></label>
         <p v-if="projectFormError" class="failure" role="alert">{{ projectFormError }}</p>
-        <ElButton type="primary" native-type="submit" :loading="savingProject" :disabled="!form.id.trim() || !form.name.trim()">{{ form.editing ? '保存名称' : '创建项目' }}</ElButton>
+        <ElButton type="primary" native-type="submit" :loading="savingProject" :disabled="!form.id.trim() || !form.name.trim()">{{ form.originalId ? '保存' : '创建项目' }}</ElButton>
       </form>
     </ElDialog>
   </div>

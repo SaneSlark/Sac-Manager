@@ -1,7 +1,6 @@
 package wave
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -281,7 +280,7 @@ func TestDirectWriterFinalizesClosedHourAndBackfillsLateSamples(t *testing.T) {
 	if !math.IsNaN(float64(first[0])) || !math.IsNaN(float64(first[1])) || first[2] != 10 || first[3] != 20 {
 		t.Fatalf("first live SAC %v", first)
 	}
-	if err := archive.finalizeClosed(ctx, start.Add(time.Hour+archiveGrace), true); err != nil {
+	if err := archive.finalizeClosed(ctx, start.Add(time.Hour+archiveGrace)); err != nil {
 		t.Fatal(err)
 	}
 	relative = directNameWithMissing(base, 3598)
@@ -301,26 +300,9 @@ func TestDirectWriterFinalizesClosedHourAndBackfillsLateSamples(t *testing.T) {
 	if indexedPoints != 3600 || indexedSize != 632+4*3600 || indexedSHA != "" || indexedName != relative {
 		t.Fatalf("final SAC index points=%d size=%d sha-set=%t", indexedPoints, indexedSize, indexedSHA != "")
 	}
-	contents, err := root.ReadFile(relative)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var missing int
 	if err := db.QueryRow(`SELECT missing FROM wave_hours WHERE relative=?`, relative).Scan(&missing); err != nil || missing != 3598 {
 		t.Fatalf("final SAC missing samples=%d, error=%v; want 3598", missing, err)
-	}
-	// Simulate a finalized archive from the version that used the live name.
-	if err := root.Rename(relative, base); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE wave_direct_hours SET archive_relative=''; UPDATE wave_hours SET relative=?; UPDATE files SET relative=?`, base, base); err != nil {
-		t.Fatal(err)
-	}
-	if err := archive.finalizeClosed(ctx, start.Add(time.Hour+archiveGrace), true); err != nil {
-		t.Fatal(err)
-	}
-	if restored, err := root.ReadFile(relative); err != nil || !bytes.Equal(restored, contents) {
-		t.Fatalf("migration did not preserve the finalized waveform: %v", err)
 	}
 	add(0, 1, 2, 99)
 	add(4, 30)
@@ -329,7 +311,7 @@ func TestDirectWriterFinalizesClosedHourAndBackfillsLateSamples(t *testing.T) {
 		t.Fatalf("late samples did not preserve existing values: %v", latest)
 	}
 	previous := relative
-	if err := archive.finalizeClosed(ctx, start.Add(time.Hour+archiveGrace), true); err != nil {
+	if err := archive.finalizeClosed(ctx, start.Add(time.Hour+archiveGrace)); err != nil {
 		t.Fatal(err)
 	}
 	relative = directNameWithMissing(base, 3595)
@@ -402,11 +384,11 @@ func TestFinalizeClosedAdvancesPastFailedBatch(t *testing.T) {
 	if err := archive.applyDirect(ctx, root, data); err != nil {
 		t.Fatal(err)
 	}
-	if err := archive.finalizeClosed(ctx, start.Add(time.Hour+archiveGrace), true); err == nil {
+	if err := archive.finalizeClosed(ctx, start.Add(time.Hour+archiveGrace)); err == nil {
 		t.Fatal("expected the missing SAC files to be reported")
 	}
 	for range 32 {
-		_ = archive.finalizeClosed(ctx, start.Add(time.Hour+archiveGrace), true)
+		_ = archive.finalizeClosed(ctx, start.Add(time.Hour+archiveGrace))
 		var finalized int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM wave_direct_hours WHERE finalized=1`).Scan(&finalized); err != nil {
 			t.Fatal(err)
@@ -417,7 +399,7 @@ func TestFinalizeClosedAdvancesPastFailedBatch(t *testing.T) {
 	t.Fatal("missing files blocked the healthy SAC")
 }
 
-func TestFinalizeClosedPublishesPreviousHourBeforeLegacyRenames(t *testing.T) {
+func TestFinalizeClosedRespectsHourRolloverGrace(t *testing.T) {
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -435,10 +417,6 @@ func TestFinalizeClosedPublishesPreviousHourBeforeLegacyRenames(t *testing.T) {
 	}
 	ctx := context.Background()
 	boundary := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
-	if _, err := db.Exec(`INSERT INTO wave_direct_hours(project,hour,node,channel,rate,network,station_group,relative,finalized)
-		VALUES('field',?,'0001','EHZ',1,'A','B','missing-legacy.sac',1)`, boundary.Add(-2*time.Hour).Unix()); err != nil {
-		t.Fatal(err)
-	}
 	station := Station{"A", "B", "0002"}
 	for _, hour := range []time.Time{boundary.Add(-time.Hour), boundary} {
 		data := newSegment()
@@ -447,15 +425,15 @@ func TestFinalizeClosedPublishesPreviousHourBeforeLegacyRenames(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := archive.finalizeClosed(ctx, boundary.Add(time.Minute), false); err != nil {
+	if err := archive.finalizeClosed(ctx, boundary.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	var early int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM files`).Scan(&early); err != nil || early != 0 {
 		t.Fatalf("files were finalized during the rollover grace period: count=%d error=%v", early, err)
 	}
-	if err := archive.finalizeClosed(ctx, boundary.Add(archiveGrace+time.Second), true); err != nil {
-		t.Fatalf("previous hour was blocked by legacy rename: %v", err)
+	if err := archive.finalizeClosed(ctx, boundary.Add(archiveGrace+time.Second)); err != nil {
+		t.Fatalf("previous hour was not finalized: %v", err)
 	}
 	var total, missing, open int
 	if err := db.QueryRow(`SELECT (SELECT points FROM files), (SELECT missing FROM wave_hours WHERE hour=?),
@@ -464,12 +442,6 @@ func TestFinalizeClosedPublishesPreviousHourBeforeLegacyRenames(t *testing.T) {
 	}
 	if total != 3600 || missing != 3598 || open != 0 {
 		t.Fatalf("hour boundary metadata: total=%d missing=%d current hour finalized=%d", total, missing, open)
-	}
-	if err := archive.finalizeClosed(ctx, boundary.Add(archiveGrace+time.Second), true); err == nil {
-		t.Fatal("missing historical file was not reported")
-	}
-	if err := archive.finalizeClosed(ctx, boundary.Add(archiveGrace+30*time.Second), true); err != nil {
-		t.Fatalf("missing historical file was retried too soon: %v", err)
 	}
 }
 
@@ -506,20 +478,20 @@ func TestFinalizeClosedYieldsToIngestAndAnActiveHourWriter(t *testing.T) {
 			t.Fatalf("indexed files=%d, want %d, error=%v", got, want, err)
 		}
 	}
-	if err := archive.finalizeClosed(ctx, hour.Add(time.Hour+archiveGrace), false); err != nil {
+	if err := archive.finalizeClosed(ctx, hour.Add(time.Hour+archiveGrace)); err != nil {
 		t.Fatal(err)
 	}
 	assertCount(0)
 	busy = false
 	guard := archive.publishLock(hour.Unix())
 	guard.Lock()
-	err = archive.finalizeClosed(ctx, hour.Add(time.Hour+archiveGrace), false)
+	err = archive.finalizeClosed(ctx, hour.Add(time.Hour+archiveGrace))
 	guard.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertCount(0)
-	if err := archive.finalizeClosed(ctx, hour.Add(time.Hour+archiveGrace), false); err != nil {
+	if err := archive.finalizeClosed(ctx, hour.Add(time.Hour+archiveGrace)); err != nil {
 		t.Fatal(err)
 	}
 	assertCount(1)
@@ -555,6 +527,22 @@ func TestFillMissingPreservesSamplesAlreadyOnDisk(t *testing.T) {
 	for i := 10; i < 20; i++ {
 		if value := math.Float32frombits(little.Uint32(got[4*i:])); !math.IsNaN(float64(value)) {
 			t.Fatalf("sample %d is %v, want NaN", i, value)
+		}
+	}
+}
+
+func TestFailedLiveSyncIsNeverThrottledAsASuccess(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "sac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archive := &Archive{}
+	for range 2 {
+		if err := archive.syncLiveFile(file, file.Name()); err == nil {
+			t.Fatal("sync on a closed file reported success")
 		}
 	}
 }

@@ -19,7 +19,7 @@ func TestMovedSACRehydratesForLateSamples(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", buffer, "collector", "", nil, time.Hour, time.Minute)
+	collector, err := NewCollector(db, "field", buffer, "collector", "", nil, time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestMovedSACRehydratesForLateSamples(t *testing.T) {
 	if err := archive.applyDirect(ctx, root, segment); err != nil {
 		t.Fatal(err)
 	}
-	if err := archive.finalizeClosed(ctx, now, true); err != nil {
+	if err := archive.finalizeClosed(ctx, now); err != nil {
 		t.Fatal(err)
 	}
 	if moved, err := collector.ArchiveTo(ctx, "test", "target", destination, 0, 1, 1<<20); moved != 1 || err != nil {

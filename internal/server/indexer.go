@@ -286,7 +286,8 @@ func (s *Server) indexSACFile(ctx context.Context, root *os.Root, relative strin
 			return nil
 		}
 		var needsProject bool
-		if err := s.readDB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_stations p WHERE p.station=? AND NOT EXISTS
+		if err := s.readDB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_stations p WHERE p.station=?
+		 AND NOT EXISTS (SELECT 1 FROM project_numbers n WHERE n.project=p.project AND n.deleted=1) AND NOT EXISTS
 		 (SELECT 1 FROM files f WHERE f.project=p.project AND f.source='sac-file' AND f.relative=?))`, previous.station, relative).Scan(&needsProject); err != nil {
 			return err
 		}
@@ -331,11 +332,13 @@ func (s *Server) indexSACFile(ctx context.Context, root *os.Root, relative strin
 	for _, project := range projects {
 		id := protocol.FileID(project, "sac-file", relative, "")
 		if _, err := tx.ExecContext(ctx, `INSERT INTO files(id,project,source,name,relative,station,channel,start,delta,points,size,sha,received)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+			SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS(
+				SELECT 1 FROM project_numbers WHERE project=? AND deleted=1)
+			ON CONFLICT(id) DO UPDATE SET
 			name=excluded.name,relative=excluded.relative,station=excluded.station,channel=excluded.channel,start=excluded.start,
 			delta=excluded.delta,points=excluded.points,size=excluded.size,sha=excluded.sha,received=excluded.received`,
 			id, project, "sac-file", filepath.Base(relative), relative, header.Station, header.Channel,
-			header.Start.UTC().Format(time.RFC3339Nano), header.Delta, header.Points, size, digest, time.Now().Unix()); err != nil {
+			header.Start.UTC().Format(time.RFC3339Nano), header.Delta, header.Points, size, digest, time.Now().Unix(), project); err != nil {
 			return err
 		}
 	}
@@ -346,7 +349,9 @@ func (s *Server) indexSACFile(ctx context.Context, root *os.Root, relative strin
 }
 
 func (s *Server) stationProjects(ctx context.Context, station string) ([]string, error) {
-	rows, err := s.readDB().QueryContext(ctx, `SELECT project FROM project_stations WHERE station=? ORDER BY project`, station)
+	rows, err := s.readDB().QueryContext(ctx, `SELECT p.project FROM project_stations p
+		LEFT JOIN project_numbers n ON n.project=p.project
+		WHERE p.station=? AND COALESCE(n.deleted,0)=0 ORDER BY p.project`, station)
 	if err != nil {
 		return nil, err
 	}

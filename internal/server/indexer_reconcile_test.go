@@ -92,7 +92,7 @@ func TestRemovedDirectSACDisappearsFromWebCatalogAndTotals(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer catalog.close()
-	collector, err := wave.NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute)
+	collector, err := wave.NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -29,7 +29,7 @@ func TestCollectorAcknowledgesDurablePacketAndWritesDirectSAC(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", storage, "collector", "", nil, 24*time.Hour, time.Minute)
+	collector, err := NewCollector(db, "field", storage, "collector", "", nil, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestUnknownRawLayoutContinuesLiveWritesAndReplaysAfterConfiguration(t *test
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute)
+	collector, err := NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestUnknownRawLayoutContinuesLiveWritesAndReplaysAfterConfiguration(t *test
 		}
 	}
 	check(1, 1)
-	configured, err := NewCollector(db, "field", dir, "collector", "", map[string]string{"AA/F00A/180101AB": "blocked"}, 24*time.Hour, time.Minute)
+	configured, err := NewCollector(db, "field", dir, "collector", "", map[string]string{"AA/F00A/180101AB": "blocked"}, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestFailedSACWriteKeepsTheCollectorRunningAndUnacknowledged(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute)
+	collector, err := NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +250,7 @@ func TestCollectorWritesRealtimeBeforeQueuedBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute)
+	collector, err := NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -485,7 +485,7 @@ func TestQueueDrainsAfterArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", storage, "collector", "", nil, 24*time.Hour, time.Minute)
+	collector, err := NewCollector(db, "field", storage, "collector", "", nil, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -586,7 +586,7 @@ func TestReportPersistsIngestStats(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", storage, "collector", "", nil, 24*time.Hour, time.Minute)
+	collector, err := NewCollector(db, "field", storage, "collector", "", nil, 24*time.Hour, time.Minute, 512<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -601,7 +601,26 @@ func TestReportPersistsIngestStats(t *testing.T) {
 	collector.queue.waitMax.Store(int64(37 * time.Millisecond))
 	collector.noteDrop(Station{"0", "0", "191B00AA"}, "stale", "时间落后 1.0天")
 	collector.noteDrop(Station{"0", "0", "191B00AA"}, "invalid", "解码失败：bad")
-	collector.report(7)
+	collector.recentFrames.bytes = 8192
+	collector.recentFrames.packets = 8
+	collector.recentFrames.evicted = 3
+	collector.cacheReplayed.Store(2)
+	collector.recentAudit.checked.Store(8)
+	collector.recentAudit.gaps.Store(2)
+	scheduledAt := time.Now().Truncate(time.Minute).Add(-2*time.Second - time.Minute)
+	collector.report(scheduledAt, 7)
+	wantMinute := scheduledAt.Truncate(time.Minute).Unix()
+
+	var cacheBytes, cacheLimit, packets, evicted, replayed, checked, gaps int64
+	if err := db.QueryRow(`SELECT bytes,capacity_bytes,packets,evicted,replayed_windows,checked_windows,gaps FROM wave_frame_cache_stats WHERE minute=?`, wantMinute).
+		Scan(&cacheBytes, &cacheLimit, &packets, &evicted, &replayed, &checked, &gaps); err != nil ||
+		cacheBytes != 8192 || cacheLimit != 512<<20 || packets != 8 || evicted != 3 || replayed != 2 || checked != 8 || gaps != 2 {
+		t.Fatalf("cache stats=%d/%d packets=%d evicted=%d replayed=%d checked=%d gaps=%d err=%v",
+			cacheBytes, cacheLimit, packets, evicted, replayed, checked, gaps, err)
+	}
+	if current := collector.FrameCacheStatus(); current == nil || current.Bytes != cacheBytes {
+		t.Fatalf("current cache snapshot = %+v", current)
+	}
 
 	var submitted, written, invalid, stale, dropped, queueBytes, pushMaxMS int64
 	var minute int64
@@ -615,8 +634,8 @@ func TestReportPersistsIngestStats(t *testing.T) {
 	if pushMaxMS != 742 {
 		t.Fatalf("queue push latency=%d", pushMaxMS)
 	}
-	if minute%60 != 0 {
-		t.Fatalf("minute %d is not aligned", minute)
+	if minute != wantMinute {
+		t.Fatalf("minute = %d, want scheduled minute %d", minute, wantMinute)
 	}
 	var stationStale, stationInvalid int64
 	var stationDetail string
@@ -632,5 +651,13 @@ func TestReportPersistsIngestStats(t *testing.T) {
 	}
 	if collector.submitted.Load() != 0 || collector.stale.Load() != 0 {
 		t.Fatal("report did not reset the counters")
+	}
+	collector.submitted.Store(91)
+	collector.report(scheduledAt.Add(time.Minute), 0)
+	for i, want := range []int64{120, 91} {
+		var got int64
+		if err := db.QueryRow(`SELECT submitted FROM wave_ingest_stats WHERE minute=?`, wantMinute+int64(i)*60).Scan(&got); err != nil || got != want {
+			t.Fatalf("window %d submitted=%d, want %d, err=%v", i, got, want, err)
+		}
 	}
 }

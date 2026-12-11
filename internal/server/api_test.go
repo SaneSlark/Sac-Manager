@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,44 @@ import (
 	"sacmanager/internal/state"
 	"sacmanager/internal/wave"
 )
+
+func TestStationActivityQueueDoesNotBlockWhenFull(t *testing.T) {
+	activity := stationActivity{seen: make(map[wave.Station]int64), pending: make(chan activityPacket, 1)}
+	received := time.Now().Add(-time.Minute)
+	packet := make([]byte, 8+1164)
+	packet[0], packet[4], packet[5], packet[6] = 0x55, 0x8c, 0x04, 0x1a
+	enqueued := make(chan struct{})
+	go func() {
+		activity.enqueue(activityPacket{"0/0/AAA/U", packet, received})
+		activity.enqueue(activityPacket{"0/0/BBB/U", packet, time.Now()})
+		close(enqueued)
+	}()
+	select {
+	case <-enqueued:
+	case <-time.After(time.Second):
+		t.Fatal("a full activity queue blocked the sender")
+	}
+	if skipped := activity.skipped.Load(); skipped != 1 {
+		t.Fatalf("skipped activity updates = %d, want 1", skipped)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go activity.run(ctx, 2*time.Minute)
+	deadline := time.Now().Add(time.Second)
+	for {
+		rows := activity.online(received.Add(-time.Second))
+		if len(rows) > 0 {
+			if len(rows) != 1 || rows[0].Station != "AAA" || rows[0].Seen != received.Unix() {
+				t.Fatalf("activity did not use the accepted packet's original receive time: %+v", rows)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("activity worker did not process the observation")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
 
 func TestLiveStationsUseRecentMQTTPacketsWithoutDatabase(t *testing.T) {
 	s := &Server{
@@ -130,13 +169,32 @@ direct:
 		t.Fatal(err)
 	}
 	defer db.Close()
-	handler := (&Server{cfg: cfg, db: db}).router(nil, fstest.MapFS{})
+	cacheBytes := int64(cfg.FrameCacheMiB) << 20
+	handler := (&Server{cfg: cfg, db: db,
+		frameCacheStatus: func() *wave.FrameCacheSnapshot { return &wave.FrameCacheSnapshot{CapacityBytes: cacheBytes} },
+		resizeFrameCache: func(bytes int64) <-chan struct{} {
+			cacheBytes = bytes
+			applied := make(chan struct{})
+			close(applied)
+			return applied
+		},
+	}).router(nil, fstest.MapFS{})
+	cacheRequest := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"frame_cache_mib":512}`))
+	cacheRequest.SetBasicAuth("web-admin", "web-password")
+	cacheResponse := httptest.NewRecorder()
+	handler.ServeHTTP(cacheResponse, cacheRequest)
+	var cacheResult map[string]bool
+	if err := json.Unmarshal(cacheResponse.Body.Bytes(), &cacheResult); err != nil || cacheResponse.Code != http.StatusOK ||
+		!cacheResult["frame_cache_applied"] || cacheResult["restart_required"] || cacheBytes != 512<<20 {
+		t.Fatalf("cache-only save status=%d bytes=%d response=%s err=%v", cacheResponse.Code, cacheBytes, cacheResponse.Body, err)
+	}
 
 	body, err := json.Marshal(map[string]any{
 		"storage": filepath.Join(dir, "new-storage"), "mqtt_broker": "tcp://broker.example:1885",
 		"mqtt_username": "new-user", "mqtt_password": "", "topics": []string{"+/+/+/U"},
 		"archive_targets":     []config.ArchiveTarget{{ID: "nas-a", Path: filepath.Join(dir, "nas-a"), MinFreeGiB: 20}},
 		"archive_late_window": "24h",
+		"frame_cache_mib":     1536,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -147,6 +205,11 @@ direct:
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
 		t.Fatalf("PUT /api/settings returned %d: %s", response.Code, response.Body.String())
+	}
+	var updateResult map[string]bool
+	if err := json.Unmarshal(response.Body.Bytes(), &updateResult); err != nil || !updateResult["frame_cache_applied"] ||
+		!updateResult["restart_required"] || cacheBytes != 1536<<20 {
+		t.Fatalf("mixed save bytes=%d response=%s err=%v", cacheBytes, response.Body, err)
 	}
 
 	updated, err := config.LoadServer(configPath)
@@ -159,6 +222,9 @@ direct:
 	}
 	if len(updated.Direct.Topics) != 1 || updated.Direct.Topics[0] != "+/+/+/U" {
 		t.Fatalf("unexpected saved topics: %#v", updated.Direct.Topics)
+	}
+	if updated.FrameCacheMiB != 1536 {
+		t.Fatalf("saved frame cache=%d MiB, want 1536 MiB", updated.FrameCacheMiB)
 	}
 	if updated.Direct.MaxPast != 24*time.Hour || len(updated.ArchiveTargets) != 1 ||
 		updated.ArchiveTargets[0] != (config.ArchiveTarget{ID: "nas-a", Path: filepath.Join(dir, "nas-a"), MinFreeGiB: 20}) {
@@ -179,6 +245,18 @@ direct:
 	if _, exists := result["mqtt_password"]; exists {
 		t.Fatal("GET /api/settings exposed the MQTT password")
 	}
+	if result["frame_cache_mib"] != float64(1536) {
+		t.Fatalf("settings response frame cache = %v", result["frame_cache_mib"])
+	}
+	for _, value := range []string{"0", "1.5", "8796093022208"} {
+		request := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"frame_cache_mib":`+value+`}`))
+		request.SetBasicAuth("web-admin", "web-password")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("invalid frame cache %s returned %d: %s", value, response.Code, response.Body.String())
+		}
+	}
 
 	for _, payload := range []string{`{"archive_late_window":"48h"}`, `{"mqtt_username":"other-user"}`} {
 		request := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(payload))
@@ -194,7 +272,7 @@ direct:
 		t.Fatal(err)
 	}
 	if partial.Direct.MaxPast != 48*time.Hour || partial.Direct.MQTT.Username != "other-user" ||
-		partial.Storage != updated.Storage || len(partial.ArchiveTargets) != 1 || partial.ArchiveTargets[0] != updated.ArchiveTargets[0] ||
+		partial.Storage != updated.Storage || partial.FrameCacheMiB != updated.FrameCacheMiB || len(partial.ArchiveTargets) != 1 || partial.ArchiveTargets[0] != updated.ArchiveTargets[0] ||
 		partial.Direct.MQTT.Broker != updated.Direct.MQTT.Broker || partial.Direct.MQTT.Password != updated.Direct.MQTT.Password ||
 		len(partial.Direct.Topics) != 1 || partial.Direct.Topics[0] != updated.Direct.Topics[0] {
 		t.Fatal("saving one section lost the other settings")
@@ -307,27 +385,27 @@ func TestDefaultProjectIncludesObservedStations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := wave.NewArchive(db, "field", t.TempDir()); err != nil {
+	if _, err := wave.NewArchive(db, "Default", t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
 	if err := initFileSummaries(db); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO wave_stations VALUES
-		('field','AA/N:ARCHIVED','AA','N',0,0,0), ('field','AA/N:MOVED','AA','N',0,0,0);
-		INSERT INTO file_stations VALUES ('field','ARCHIVED','Z',1), ('field','IMPORTED','Z',1);
-		INSERT INTO project_stations VALUES ('other','MOVED','Moved Station'), ('field','NAMED','Named Station')`); err != nil {
+		('Default','AA/N:ARCHIVED','AA','N',0,0,0), ('Default','AA/N:MOVED','AA','N',0,0,0);
+		INSERT INTO file_stations VALUES ('Default','ARCHIVED','Z',1), ('Default','IMPORTED','Z',1);
+		INSERT INTO project_stations VALUES ('other','MOVED','Moved Station'), ('Default','NAMED','Named Station')`); err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{
 		cfg: config.Server{Admin: config.AdminAuth{Username: "admin", Password: "test"},
-			Direct: &config.Direct{Project: "field"}, OnlineFor: time.Minute},
+			Direct: &config.Direct{Project: "Default"}, OnlineFor: time.Minute},
 		db: db,
 		activity: stationActivity{seen: map[wave.Station]int64{
 			{Network: "AA", Group: "N", Node: "ABC"}: time.Now().Unix(),
 		}},
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/projects/field/stations", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/projects/Default/stations", nil)
 	req.SetBasicAuth("admin", "test")
 	res := httptest.NewRecorder()
 	s.router(nil, fstest.MapFS{}).ServeHTTP(res, req)
@@ -417,19 +495,12 @@ func TestIngestHealthEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS wave_ingest_stats(minute INTEGER PRIMARY KEY,submitted INTEGER NOT NULL DEFAULT 0,
-		decoded INTEGER NOT NULL DEFAULT 0,written INTEGER NOT NULL DEFAULT 0,invalid INTEGER NOT NULL DEFAULT 0,
-		stale INTEGER NOT NULL DEFAULT 0,dropped INTEGER NOT NULL DEFAULT 0,acks_dropped INTEGER NOT NULL DEFAULT 0,
-		layout_deferred INTEGER NOT NULL DEFAULT 0,layout_overflow INTEGER NOT NULL DEFAULT 0,
-		queue_bytes INTEGER NOT NULL DEFAULT 0,push_max_ms INTEGER NOT NULL DEFAULT 0,push_wait_ms INTEGER NOT NULL DEFAULT 0);
-		CREATE TABLE IF NOT EXISTS wave_ingest_station_stats(minute INTEGER NOT NULL,station TEXT NOT NULL,
-		stale INTEGER NOT NULL DEFAULT 0,invalid INTEGER NOT NULL DEFAULT 0,
-		detail TEXT NOT NULL DEFAULT '',PRIMARY KEY(minute,station))`); err != nil {
+	if _, err := wave.NewArchive(db, "field", dir); err != nil {
 		t.Fatal(err)
 	}
 	minute := time.Now().Unix() / 60 * 60
 	if _, err := db.Exec(`INSERT INTO wave_ingest_stats(minute,submitted,decoded,written,invalid,stale,dropped,queue_bytes)
-		VALUES(?,100,100,90,0,0,0,1024)`, minute-60); err != nil {
+		VALUES(?,0,0,0,0,0,0,0),(?,100,100,90,0,0,0,1024)`, minute-120, minute-61*60); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO wave_ingest_stats(minute,submitted,decoded,written,invalid,stale,dropped,queue_bytes,push_max_ms)
@@ -439,17 +510,33 @@ func TestIngestHealthEndpoint(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO wave_ingest_station_stats(minute,station,stale,invalid,detail) VALUES(?,?,7,1,'时间落后 1.0天')`, minute, "0/0/191B00AA"); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{db: db, reader: db, cfg: config.Server{Admin: config.AdminAuth{Username: "admin", Password: "test"}}}
+	if _, err := db.Exec(`INSERT INTO wave_frame_cache_stats VALUES(?,512,1024,7,32,3,1,4,2),(?,192,1024,4,12,0,0,1,0)`, minute, minute-3600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO wave_ingest_station_stats(minute,station,stale,invalid,detail)
+		VALUES(?,?,80,10,'older'),(?,?,70,11,'older'),(?,?,1000,0,'outside')`,
+		minute-60, "0/0/191B00AA", minute-9*60, "0/0/191B00BB", minute-10*60, "0/0/191B00CC"); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{db: db, reader: db, cfg: config.Server{Admin: config.AdminAuth{Username: "admin", Password: "test"}},
+		frameCacheStatus: func() *wave.FrameCacheSnapshot {
+			return &wave.FrameCacheSnapshot{Bytes: 768, CapacityBytes: 1024, Packets: 9, SpanSeconds: 40, UpdatedAt: minute + 3}
+		}}
 	request := httptest.NewRequest(http.MethodGet, "/api/ingest/health", nil)
 	request.SetBasicAuth("admin", "test")
 	response := httptest.NewRecorder()
 	s.router(nil, fstest.MapFS{}).ServeHTTP(response, request)
 	var payload struct {
-		Alert    bool             `json:"alert"`
-		Stall    bool             `json:"stall"`
-		Latest   map[string]any   `json:"latest"`
-		History  []map[string]any `json:"history"`
-		Stations []map[string]any `json:"stations"`
+		Alert      bool             `json:"alert"`
+		Stall      bool             `json:"stall"`
+		Latest     map[string]any   `json:"latest"`
+		History    []map[string]any `json:"history"`
+		WindowEnd  int64            `json:"window_end_minute"`
+		Stations   []map[string]any `json:"stations"`
+		FrameCache struct {
+			Current *wave.FrameCacheSnapshot `json:"current"`
+			History []map[string]any         `json:"history"`
+		} `json:"frame_cache"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode: %v (%s)", err, response.Body)
@@ -460,8 +547,17 @@ func TestIngestHealthEndpoint(t *testing.T) {
 	if !payload.Stall {
 		t.Fatalf("stall not reported for push_max_ms=812: %s", response.Body)
 	}
-	if len(payload.Stations) != 1 || payload.Stations[0]["station"] != "0/0/191B00AA" ||
-		payload.Stations[0]["detail"] != "时间落后 1.0天" {
+	if payload.WindowEnd != minute || payload.History[1]["minute"] != float64(minute-120) || payload.History[1]["submitted"] != float64(0) {
+		t.Fatalf("window end=%d, history=%v", payload.WindowEnd, payload.History)
+	}
+	if len(payload.Stations) != 2 || payload.Stations[0]["station"] != "0/0/191B00AA" || payload.Stations[0]["total"] != float64(98) ||
+		payload.Stations[0]["detail"] != "时间落后 1.0天" || payload.Stations[1]["station"] != "0/0/191B00BB" ||
+		payload.Stations[1]["total"] != float64(81) {
 		t.Fatalf("stations=%v", payload.Stations)
+	}
+	if payload.FrameCache.Current == nil || payload.FrameCache.Current.Bytes != 768 || payload.FrameCache.Current.SpanSeconds != 40 ||
+		len(payload.FrameCache.History) != 1 || payload.FrameCache.History[0]["bytes"] != float64(512) ||
+		payload.FrameCache.History[0]["evicted"] != float64(3) || payload.FrameCache.History[0]["replayed_windows"] != float64(1) {
+		t.Fatalf("frame cache stats = %+v", payload.FrameCache)
 	}
 }

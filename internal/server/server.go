@@ -29,6 +29,8 @@ CREATE INDEX IF NOT EXISTS files_relative_source ON files(relative,source);
 CREATE INDEX IF NOT EXISTS files_relative_nocase ON files(relative COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS files_external_relative ON files(relative) WHERE source='sac-file';
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS project_numbers(project TEXT PRIMARY KEY,number TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX IF NOT EXISTS project_active_number ON project_numbers(number) WHERE deleted=0;
 CREATE TABLE IF NOT EXISTS project_stations(project TEXT NOT NULL,station TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(project,station));
 CREATE INDEX IF NOT EXISTS project_stations_station ON project_stations(station,project);
 CREATE TABLE IF NOT EXISTS sac_file_watch(relative TEXT PRIMARY KEY,size INTEGER NOT NULL,modified_ns INTEGER NOT NULL,station TEXT NOT NULL DEFAULT '',indexed INTEGER NOT NULL DEFAULT 0);
@@ -43,6 +45,8 @@ type Server struct {
 	catalog             *fileCatalog
 	settingsMu          sync.Mutex
 	requestShutdown     func()
+	frameCacheStatus    func() *wave.FrameCacheSnapshot
+	resizeFrameCache    func(int64) <-chan struct{}
 	activity            stationActivity
 	overview            atomic.Pointer[archiveOverview]
 	archiveTargetHealth sync.Map
@@ -103,32 +107,47 @@ func Run(ctx context.Context, cfg config.Server, web fs.FS) (runErr error) {
 		direct.RawLayouts,
 		direct.MaxPast,
 		direct.MaxFuture,
+		int64(cfg.FrameCacheMiB)<<20,
 	)
 	if err != nil {
 		return err
 	}
 	collector.SetArchiveReader(reader)
-	s := &Server{cfg: cfg, db: db, reader: reader, mqttBroker: direct.MQTT.Broker, catalog: catalog}
+	s := &Server{cfg: cfg, db: db, reader: reader, mqttBroker: direct.MQTT.Broker, catalog: catalog,
+		frameCacheStatus: collector.FrameCacheStatus, resizeFrameCache: collector.ResizeFrameCache}
 	s.activity.seen = make(map[wave.Station]int64)
+	s.activity.pending = make(chan activityPacket, 256)
 	stop, cancel := context.WithCancel(ctx)
 	defer cancel()
 	subscriptions := make(map[string]byte, len(direct.Topics))
 	for _, topic := range direct.Topics {
 		subscriptions[topic] = direct.SubscriptionQoS()
 	}
-	client, err := broker.New(stop, db, direct.MQTT, "sac-direct-"+cfg.ID, subscriptions, func(_ mqtt.Client, m mqtt.Message) {
-		if !m.Retained() {
-			s.activity.record(m.Topic(), m.Payload(), time.Now())
+	var ingressClient atomic.Pointer[broker.Session]
+	collector.EnableDiagnostics(func() broker.IngressStats {
+		if client := ingressClient.Load(); client != nil {
+			return client.SampleIngress()
 		}
+		return broker.IngressStats{}
+	})
+	client, err := broker.New(stop, db, direct.MQTT, "sac-direct-"+cfg.ID, subscriptions, func(_ mqtt.Client, m mqtt.Message) {
+		received := time.Now()
+		topic, payload := m.Topic(), m.Payload()
 		var ack func()
 		if m.Qos() > 0 {
 			ack = m.Ack
 		}
-		collector.Submit(stop, m.Topic(), m.Payload(), ack)
+		collector.Submit(stop, topic, payload, ack)
+		if !m.Retained() {
+			// Paho allocates a fresh, immutable payload for each incoming PUBLISH.
+			// Activity observations are best effort and never delay waveform intake.
+			s.activity.enqueue(activityPacket{topic, payload, received})
+		}
 	})
 	if err != nil {
 		return err
 	}
+	ingressClient.Store(client)
 	collectorErrors := make(chan error, 1)
 	var collectorWorker sync.WaitGroup
 	collectorWorker.Go(func() { collectorErrors <- collector.Run(stop) })
@@ -137,18 +156,7 @@ func Run(ctx context.Context, cfg config.Server, web fs.FS) (runErr error) {
 	var checkpointWorker sync.WaitGroup
 	checkpointWorker.Go(func() { runCheckpointer(stop, db, checkpoint, cfg.Database+"-wal") })
 	var activityWorker sync.WaitGroup
-	activityWorker.Go(func() {
-		ticker := time.NewTicker(time.Minute)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop.Done():
-				return
-			case now := <-ticker.C:
-				s.activity.online(now.Add(-cfg.OnlineFor))
-			}
-		}
-	})
+	activityWorker.Go(func() { s.activity.run(stop, cfg.OnlineFor) })
 	var overviewWorker sync.WaitGroup
 	overviewWorker.Go(func() { s.refreshOverview(stop) })
 	var catalogWorker sync.WaitGroup

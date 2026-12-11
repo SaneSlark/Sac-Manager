@@ -158,6 +158,24 @@ func TestSessionRetriesRejectedSubscriptionOnSameConnection(t *testing.T) {
 	}
 }
 
+func TestIngressSampleTracksActiveAndCompletedCallback(t *testing.T) {
+	session := &Session{clockStart: time.Now().Add(-time.Second)}
+	start := (time.Since(session.clockStart) - 50*time.Millisecond).Nanoseconds() + 1
+	session.callbackStart.Store(start)
+	running := session.SampleIngress()
+	if running.CallbackActive < 50*time.Millisecond || running.CallbackPeak != 0 {
+		t.Fatalf("active callback reading: %+v", running)
+	}
+	session.finishCallback(start)
+	completed := session.SampleIngress()
+	if completed.CallbackPeak < running.CallbackActive || completed.CallbackActive != 0 {
+		t.Fatalf("completed callback reading: %+v", completed)
+	}
+	if reading := session.SampleIngress(); reading.CallbackPeak != 0 {
+		t.Fatalf("callback peak was not reset: %+v", reading)
+	}
+}
+
 func serveRetryTest(ctx context.Context, listener net.Listener) error {
 	conn, err := listener.Accept()
 	if err != nil {

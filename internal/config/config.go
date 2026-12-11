@@ -25,6 +25,29 @@ type AdminAuth struct {
 	Password string `yaml:"password"`
 }
 
+const (
+	DefaultFrameCacheMiB = 1024
+	maxFrameCacheMiB     = (1<<63 - 1) >> 20
+)
+
+type FrameCacheMiB int64
+
+func (size FrameCacheMiB) Valid() bool {
+	return size >= 1 && size <= maxFrameCacheMiB
+}
+
+func (size *FrameCacheMiB) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.ScalarNode || node.ShortTag() != "!!int" {
+		return errors.New("frame_cache_mib must be an integer")
+	}
+	var value int64
+	if err := node.Decode(&value); err != nil {
+		return err
+	}
+	*size = FrameCacheMiB(value)
+	return nil
+}
+
 type Server struct {
 	ID             string          `yaml:"id"`
 	Listen         string          `yaml:"listen"`
@@ -33,6 +56,7 @@ type Server struct {
 	ArchiveTargets []ArchiveTarget `yaml:"archive_targets,omitempty"`
 	ConfigPath     string          `yaml:"-"`
 	OnlineFor      time.Duration   `yaml:"online"`
+	FrameCacheMiB  FrameCacheMiB   `yaml:"frame_cache_mib"`
 	Admin          AdminAuth       `yaml:"webadmin"`
 	Direct         *Direct         `yaml:"direct"`
 }
@@ -124,7 +148,7 @@ func read(path string, dest any) (func(string) string, error) {
 }
 
 func LoadServer(path string) (Server, error) {
-	cfg := Server{ID: "center", Listen: "127.0.0.1:8080", OnlineFor: 90 * time.Second}
+	cfg := Server{ID: "center", Listen: "127.0.0.1:8080", OnlineFor: time.Minute, FrameCacheMiB: DefaultFrameCacheMiB}
 	configPath, err := filepath.Abs(path)
 	if err != nil {
 		return cfg, err
@@ -136,6 +160,9 @@ func LoadServer(path string) (Server, error) {
 	cfg.ConfigPath = configPath
 	if cfg.Database == "" || cfg.Storage == "" || cfg.OnlineFor <= 0 || cfg.Direct == nil {
 		return cfg, errors.New("database, storage, positive online and direct MQTT collection are required")
+	}
+	if !cfg.FrameCacheMiB.Valid() {
+		return cfg, fmt.Errorf("frame_cache_mib must be an integer from 1 to %d", maxFrameCacheMiB)
 	}
 	if cfg.Admin.Username == "" || cfg.Admin.Password == "" {
 		return cfg, errors.New("webadmin.username and webadmin.password are required")
@@ -156,7 +183,7 @@ func LoadServer(path string) (Server, error) {
 		return cfg, errors.New("direct.mqtt.broker is required")
 	}
 	if direct.Project == "" {
-		direct.Project = "field"
+		direct.Project = "Default"
 	}
 	if len(direct.Topics) == 0 {
 		direct.Topics = []string{"+/+/+/U"}
@@ -206,6 +233,9 @@ func SaveSystemSettings(cfg Server) error {
 	if cfg.ConfigPath == "" || cfg.Direct == nil {
 		return errors.New("server config path and direct MQTT settings are required")
 	}
+	if !cfg.FrameCacheMiB.Valid() {
+		return fmt.Errorf("frame_cache_mib must be an integer from 1 to %d", maxFrameCacheMiB)
+	}
 	data, err := os.ReadFile(cfg.ConfigPath)
 	if err != nil {
 		return err
@@ -220,6 +250,11 @@ func SaveSystemSettings(cfg Server) error {
 	root := document.Content[0]
 	if err := setScalar(root, "storage", cfg.Storage); err != nil {
 		return err
+	}
+	if cfg.FrameCacheMiB != DefaultFrameCacheMiB || mappingValue(root, "frame_cache_mib") != nil {
+		if err := setScalar(root, "frame_cache_mib", cfg.FrameCacheMiB); err != nil {
+			return err
+		}
 	}
 	if len(cfg.ArchiveTargets) != 0 || mappingValue(root, "archive_targets") != nil {
 		var targets yaml.Node
@@ -314,18 +349,25 @@ func ensureMapping(node *yaml.Node, key string) (*yaml.Node, error) {
 	return value, nil
 }
 
-func setScalar(node *yaml.Node, key, value string) error {
+func setScalar(node *yaml.Node, key string, value any) error {
 	if node.Kind != yaml.MappingNode {
 		return fmt.Errorf("server config field %q must be a mapping", key)
 	}
+	var scalar yaml.Node
+	if err := scalar.Encode(value); err != nil {
+		return err
+	}
 	if existing := mappingValue(node, key); existing != nil {
-		existing.Kind, existing.Tag, existing.Value = yaml.ScalarNode, "!!str", value
+		if existing.Tag != scalar.Tag {
+			existing.Style = 0
+		}
+		existing.Kind, existing.Tag, existing.Value = scalar.Kind, scalar.Tag, scalar.Value
 		existing.Content = nil
 		return nil
 	}
 	node.Content = append(node.Content,
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
-		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value},
+		&scalar,
 	)
 	return nil
 }

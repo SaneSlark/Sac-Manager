@@ -32,50 +32,59 @@ const maxPendingAcks = 1 << 18
 const backlogBusyBytes = 32 * 1024 * 1024
 
 type Collector struct {
-	archive        *Archive
-	channelMapping string
-	rawLayout      string
-	rawLayouts     map[string]string
-	maxPast        time.Duration
-	maxFuture      time.Duration
-	queue          *Queue
-	acks           *ackQueue
-	notify         chan struct{}
-	submitMu       sync.Mutex
-	submitCond     *sync.Cond
-	submitters     int
-	closed         bool
-	submitted      atomic.Uint64
-	decoded        atomic.Uint64
-	invalid        atomic.Uint64
-	stale          atomic.Uint64
-	written        atomic.Uint64
-	qos0           atomic.Uint64
-	dropped        atomic.Uint64
-	layoutDeferred atomic.Uint64
-	layoutOverflow atomic.Uint64
-	liveWriting    atomic.Bool
-	dropMu         sync.Mutex
-	dropStats      map[string]*stationDrops
-	arrivalMu      sync.Mutex
-	arrivals       map[string]arrivalState
-	arrivalLast    time.Time
-	readerMax      atomic.Int64
-	arrivalGaps    atomic.Uint64
-	arrivalMax     atomic.Int64
+	archive          *Archive
+	channelMapping   string
+	rawLayout        string
+	rawLayouts       map[string]string
+	maxPast          time.Duration
+	maxFuture        time.Duration
+	queue            *Queue
+	writeRecovery    *Queue
+	recentFrames     *recentFrames
+	frameCacheView   atomic.Pointer[FrameCacheSnapshot]
+	frameCacheResize atomic.Pointer[frameCacheResize]
+	frameCacheWake   chan struct{}
+	recentAudit      *recentAudit
+	cachedGaps       chan cachedGap
+	diagnostics      *ingestDiagnostics
+	acks             *ackQueue
+	notify           chan struct{}
+	submitMu         sync.Mutex
+	submitCond       *sync.Cond
+	submitters       int
+	closed           bool
+	submitted        atomic.Uint64
+	decoded          atomic.Uint64
+	invalid          atomic.Uint64
+	stale            atomic.Uint64
+	written          atomic.Uint64
+	qos0             atomic.Uint64
+	dropped          atomic.Uint64
+	layoutDeferred   atomic.Uint64
+	layoutOverflow   atomic.Uint64
+	writeRecovered   atomic.Uint64
+	recoveryLost     atomic.Uint64
+	cacheReplayed    atomic.Uint64
+	cacheGapDrops    atomic.Uint64
+	liveWriting      atomic.Bool
+	dropMu           sync.Mutex
+	dropStats        map[string]*stationDrops
+	arrivalMu        sync.Mutex
+	arrivals         map[string]arrivalState
+	arrivalLast      time.Time
+	readerMax        atomic.Int64
+	arrivalGaps      atomic.Uint64
+	arrivalMax       atomic.Int64
 }
 
-// arrivalState tracks the delivery cadence of one topic so a burst of missing
-// packets can be attributed to the broker (arrival hole) or to the writer.
+// arrivalState tracks the delivery cadence of one topic at Submit.
 type arrivalState struct {
 	at   time.Time
 	step time.Duration
 }
 
-// noteArrival counts delivery holes: a gap clearly longer than the previous
-// inter-arrival time means a packet never reached this process, which points at
-// the broker or the publisher. The counters only feed the per-minute log line —
-// publisher bursts make per-event logging far too noisy to be useful.
+// noteArrival counts unusual delivery intervals. Bursts and callback delays
+// can both affect the interval, so these counters are not packet loss counts.
 func (c *Collector) noteArrival(topic string, now time.Time) {
 	c.arrivalMu.Lock()
 	if c.arrivals == nil {
@@ -92,7 +101,6 @@ func (c *Collector) noteArrival(topic string, now time.Time) {
 	}
 	c.arrivalMu.Unlock()
 	if !last.IsZero() {
-		// A hole between any two messages means this process stopped reading.
 		noteMax(&c.readerMax, now.Sub(last))
 	}
 	if !seen || prev.step == 0 || prev.step >= 2*time.Second {
@@ -111,12 +119,15 @@ type stationDrops struct {
 	staleDetail, invalidDetail string
 }
 
-func NewCollector(db *sql.DB, project, storage, channelMapping, rawLayout string, rawLayouts map[string]string, maxPast, maxFuture time.Duration) (*Collector, error) {
+func NewCollector(db *sql.DB, project, storage, channelMapping, rawLayout string, rawLayouts map[string]string, maxPast, maxFuture time.Duration, frameCacheBytes int64) (*Collector, error) {
+	if frameCacheBytes <= 0 {
+		return nil, errors.New("frame cache capacity must be positive")
+	}
 	archive, err := NewArchive(db, project, storage)
 	if err != nil {
 		return nil, err
 	}
-	return &Collector{
+	collector := &Collector{
 		archive:        archive,
 		channelMapping: channelMapping,
 		rawLayout:      rawLayout,
@@ -124,10 +135,17 @@ func NewCollector(db *sql.DB, project, storage, channelMapping, rawLayout string
 		maxPast:        maxPast,
 		maxFuture:      maxFuture,
 		queue:          NewQueue(QueueCapacityBytes),
+		writeRecovery:  NewQueue(writeRecoveryBytes),
+		recentFrames:   newRecentFrames(frameCacheBytes),
+		frameCacheWake: make(chan struct{}, 1),
+		recentAudit:    newRecentAudit(),
+		cachedGaps:     make(chan cachedGap, recentGapQueueSize),
 		acks:           &ackQueue{},
 		notify:         make(chan struct{}, 1),
 		arrivals:       make(map[string]arrivalState),
-	}, nil
+	}
+	archive.noteCacheGap = collector.requestCachedGap
+	return collector, nil
 }
 
 func (c *Collector) layout(station Station) string {
@@ -172,6 +190,9 @@ func (c *Collector) Submit(ctx context.Context, topic string, payload []byte, ac
 	received := time.Now()
 	c.noteArrival(topic, received)
 	seq, ok := c.queue.Push(topic, payload, received)
+	if c.diagnostics != nil {
+		c.diagnostics.notePacket(topic, payload, ok)
+	}
 	if !ok {
 		c.dropped.Add(1)
 		return
@@ -210,18 +231,20 @@ func (c *Collector) Run(ctx context.Context) error {
 		return err
 	}
 	defer root.Close()
+	log.Printf("SAC recent frame cache enabled: capacity_bytes=%d, periodic_audit=%s", c.recentFrames.cap, recentAuditPeriod)
 	c.archive.ingestBusy = func() bool {
 		return c.liveWriting.Load() || c.BacklogBytes() >= backlogBusyBytes
 	}
 	finalizeCtx, stopFinalizer := context.WithCancel(ctx)
-	finalizerDone := make(chan struct{})
-	go func() {
-		defer close(finalizerDone)
-		c.runFinalization(finalizeCtx, root)
-	}()
+	var workers sync.WaitGroup
+	workers.Go(func() { c.runFinalization(finalizeCtx, root) })
+	workers.Go(func() { c.runRecentAudit(finalizeCtx, root) })
+	if c.diagnostics != nil {
+		workers.Go(func() { c.diagnostics.run(finalizeCtx, c) })
+	}
 	err = c.runLive(ctx, root)
 	stopFinalizer()
-	<-finalizerDone
+	workers.Wait()
 	return err
 }
 
@@ -237,7 +260,7 @@ func (c *Collector) runFinalization(ctx context.Context, root *os.Root) {
 			if c.archive.ingestBusy() {
 				continue
 			}
-			if err := c.archive.finalizeClosed(ctx, now, true); err != nil && ctx.Err() == nil {
+			if err := c.archive.finalizeClosed(ctx, now); err != nil && ctx.Err() == nil {
 				log.Printf("closed SAC hour finalization failed: %v", err)
 			}
 			if !now.Before(nextReconcile) && !c.archive.ingestBusy() {
@@ -429,10 +452,11 @@ type IngestStats struct {
 	PushWaitMS     int64 `json:"push_wait_ms"`
 }
 
-func (c *Collector) report(queueDepth int) {
+func (c *Collector) report(scheduledAt time.Time, queueDepth int) {
 	latency := c.queue.TakeLatency()
 	stats := IngestStats{
-		Minute:         time.Now().Unix() / 60 * 60,
+		// A write can delay handling the tick past a minute boundary.
+		Minute:         scheduledAt.Truncate(time.Minute).Unix(),
 		Submitted:      int64(c.submitted.Swap(0)),
 		Decoded:        int64(c.decoded.Swap(0)),
 		Written:        int64(c.written.Swap(0)),
@@ -447,17 +471,28 @@ func (c *Collector) report(queueDepth int) {
 		PushWaitMS:     latency.WaitMS,
 	}
 	qos0 := c.qos0.Swap(0)
-	log.Printf("direct MQTT submitted=%d qos0=%d decoded=%d written=%d invalid=%d stale=%d dropped=%d acks_pending=%d acks_dropped=%d push_max_ms=%d push_wait_ms=%d queue_len=%d queue_bytes=%d queue_capacity=%d sac_write_failures=%d read_gap_max_ms=%d arrival_gaps=%d arrival_max_ms=%d raw_layout_deferred=%d raw_layout_overflow=%d",
+	snapshot := c.publishFrameCache(time.Now())
+	evicted := c.recentFrames.evicted
+	c.recentFrames.evicted = 0
+	replayed := c.cacheReplayed.Swap(0)
+	checked, gaps := c.recentAudit.checked.Swap(0), c.recentAudit.gaps.Swap(0)
+	log.Printf("direct MQTT submitted=%d qos0=%d decoded=%d written=%d invalid=%d stale=%d dropped=%d acks_pending=%d acks_dropped=%d push_max_ms=%d push_wait_ms=%d queue_len=%d queue_bytes=%d queue_capacity=%d sac_write_failures=%d read_gap_max_ms=%d arrival_gaps=%d arrival_max_ms=%d raw_layout_deferred=%d raw_layout_overflow=%d sac_retry_pending=%d sac_retry_bytes=%d sac_retry_recovered=%d sac_retry_dropped=%d frame_cache_bytes=%d frame_cache_packets=%d frame_cache_replayed_windows=%d frame_cache_gap_dropped=%d",
 		stats.Submitted, qos0, stats.Decoded, stats.Written, stats.Invalid, stats.Stale, stats.Dropped, queueDepth,
 		stats.AcksDropped, stats.PushMaxMS, stats.PushWaitMS, c.queue.Len(), stats.QueueBytes,
 		c.queue.Capacity(), c.archive.writeFailures.Swap(0), c.readerMax.Swap(0)/int64(time.Millisecond),
 		c.arrivalGaps.Swap(0), c.arrivalMax.Swap(0)/int64(time.Millisecond),
-		stats.LayoutDeferred, stats.LayoutOverflow)
+		stats.LayoutDeferred, stats.LayoutOverflow, c.writeRecovery.Len(), c.writeRecovery.Bytes(),
+		c.writeRecovered.Swap(0), c.recoveryLost.Swap(0),
+		snapshot.Bytes, snapshot.Packets, replayed, c.cacheGapDrops.Swap(0))
+	log.Printf("SAC periodic cache audit frame_cache_span_seconds=%d checked_windows=%d gaps=%d dropped_windows=%d read_failures=%d",
+		snapshot.SpanSeconds, checked, gaps,
+		c.recentAudit.dropped.Swap(0), c.recentAudit.failures.Swap(0))
 	drops := c.takeDrops()
 	if summary := formatDrops(drops); summary != "" {
 		log.Print(summary)
 	}
 	c.persistStats(stats, drops)
+	c.persistFrameCacheStats(stats.Minute, snapshot, evicted, replayed, checked, gaps)
 }
 
 // persistStats writes the minute counters for the web health panel. Storage

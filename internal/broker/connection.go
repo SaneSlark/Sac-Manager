@@ -10,6 +10,7 @@ import (
 	"os"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/eclipse/paho.mqtt.golang/packets"
 	"golang.org/x/net/proxy"
 	"sacmanager/internal/protocol"
 )
@@ -28,7 +29,7 @@ type socketBufferSetter interface {
 
 var errMQTTPacketTooLarge = errors.New("MQTT packet exceeds receive limit")
 
-func openLimitedConnection(uri *url.URL, opts mqtt.ClientOptions) (net.Conn, error) {
+func openLimitedConnection(uri *url.URL, opts mqtt.ClientOptions, onPublish func(), onBytes func(int)) (net.Conn, error) {
 	dialer := opts.Dialer
 	if dialer == nil {
 		dialer = &net.Dialer{Timeout: opts.ConnectTimeout}
@@ -77,7 +78,21 @@ func openLimitedConnection(uri *url.URL, opts mqtt.ClientOptions) (net.Conn, err
 		return nil, err
 	}
 	setReadBuffer(conn)
-	return &limitedMQTTConn{Conn: conn, reader: bufio.NewReaderSize(conn, 64*1024)}, nil
+	reader := mqttTransportReader{Reader: conn, onBytes: onBytes}
+	return &limitedMQTTConn{Conn: conn, reader: bufio.NewReaderSize(reader, 64*1024), onPublish: onPublish}, nil
+}
+
+type mqttTransportReader struct {
+	io.Reader
+	onBytes func(int)
+}
+
+func (r mqttTransportReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.onBytes(n)
+	}
+	return n, err
 }
 
 // setReadBuffer enlarges the socket receive window so a briefly busy process
@@ -105,6 +120,7 @@ type limitedMQTTConn struct {
 	headerLen     int
 	bodyRemaining int
 	readErr       error
+	onPublish     func()
 }
 
 func (c *limitedMQTTConn) Read(p []byte) (int, error) {
@@ -127,6 +143,9 @@ func (c *limitedMQTTConn) Read(p []byte) (int, error) {
 	}
 	n, err := c.reader.Read(p[:min(len(p), c.bodyRemaining)])
 	c.bodyRemaining -= n
+	if n > 0 && c.bodyRemaining == 0 && c.header[0]>>4 == packets.Publish && c.onPublish != nil {
+		c.onPublish()
+	}
 	return n, err
 }
 

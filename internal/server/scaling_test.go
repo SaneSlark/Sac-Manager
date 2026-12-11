@@ -71,7 +71,7 @@ func TestFileCursorFiltersBeijingDateAndPaginatesTies(t *testing.T) {
 	if err = initFileCatalogQueue(db); err != nil {
 		t.Fatal(err)
 	}
-	for n, stamp := range []string{"2026-11-10T15:59:59.9Z", "2026-11-10T16:00:00Z", "2026-11-10T16:00:00.1Z", "2026-11-10T16:00:00.1Z", "2026-11-11T16:00:00Z"} {
+	for n, stamp := range []string{"2026-11-10T15:59:59.9Z", "2026-11-10T16:00:00Z", "2026-11-10T16:00:00.1Z", "2026-11-10T16:00:00.1Z", "2026-11-11T16:00:00Z", "2026-11-11T17:00:00Z"} {
 		id := fmt.Sprintf("%064x", n)
 		name := fmt.Sprintf("%d.sac", n)
 		if _, err = db.Exec(`INSERT INTO files(id,project,name,relative,station,channel,start,delta,points,size,sha,received)
@@ -107,29 +107,66 @@ func TestFileCursorFiltersBeijingDateAndPaginatesTies(t *testing.T) {
 		t.Fatalf("catalog retained the previous path: %q, error=%v", record.Relative, err)
 	}
 	handler := s.router(nil, fstest.MapFS{})
-	next := ""
-	for _, want := range []int{3, 2, 1} {
-		request := httptest.NewRequest(http.MethodGet, "/api/files?from=2026-11-11&to=2026-11-11&limit=1&cursor="+next, nil)
+	get := func(query string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, "/api/files?"+query, nil)
 		request.SetBasicAuth("test", "test")
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request)
-		if response.Code != 200 {
-			t.Fatalf("list status %d: %s", response.Code, response.Body.String())
-		}
-		var page struct {
-			Items []struct{ ID string }
-			Next  string `json:"next_cursor"`
-		}
-		if err = json.Unmarshal(response.Body.Bytes(), &page); err != nil {
-			t.Fatal(err)
-		}
-		if len(page.Items) != 1 || page.Items[0].ID != fmt.Sprintf("%064x", want) {
-			t.Fatalf("expected row %d, got %v", want, page.Items)
-		}
-		next = page.Next
+		return response
 	}
-	if next != "" {
-		t.Fatal("cursor unexpectedly includes files outside selected date")
+	for _, tc := range []struct {
+		name, query string
+		want        []int
+		skipTotal   bool
+	}{
+		{"all hours", "from=2026-11-11&to=2026-11-11", []int{3, 2, 1}, false},
+		{"midnight across dates", "from=2026-11-11&to=2026-11-12&hour=00&project=field&q=111", []int{4, 3, 2, 1}, false},
+		{"end of Beijing day", "from=2026-11-10&to=2026-11-12&hour=23", []int{0}, false},
+		{"keyword restricts total", "from=2026-11-11&to=2026-11-12&hour=00&project=field&q=3.sac", []int{3}, false},
+		{"page refresh without recount", "from=2026-11-11&to=2026-11-12&hour=00&include_total=0", []int{4, 3, 2, 1}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := ""
+			for _, want := range tc.want {
+				response := get(tc.query + "&limit=1&cursor=" + next)
+				if response.Code != 200 {
+					t.Fatalf("list status %d: %s", response.Code, response.Body.String())
+				}
+				var page struct {
+					Items []struct{ ID string }
+					Next  string `json:"next_cursor"`
+					Total *int   `json:"total"`
+				}
+				if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+					t.Fatal(err)
+				}
+				if len(page.Items) != 1 || page.Items[0].ID != fmt.Sprintf("%064x", want) {
+					t.Fatalf("expected row %d, got %v", want, page.Items)
+				}
+				if tc.skipTotal {
+					if page.Total != nil {
+						t.Fatalf("unrequested total = %d", *page.Total)
+					}
+				} else if page.Total == nil || *page.Total != len(tc.want) {
+					t.Fatalf("total should be %d on every page: %s", len(tc.want), response.Body.String())
+				}
+				next = page.Next
+			}
+			if next != "" {
+				t.Fatal("cursor unexpectedly includes files outside the selected window")
+			}
+		})
+	}
+	if response := get("from=2026-11-11&to=2026-11-12&hour=24"); response.Code != http.StatusBadRequest {
+		t.Fatalf("invalid hour status %d: %s", response.Code, response.Body.String())
+	}
+	if response := get("from=2026-11-11&to=2026-11-12&project=missing"); response.Code != http.StatusOK {
+		t.Fatalf("empty list status %d: %s", response.Code, response.Body.String())
+	} else {
+		var page struct{ Total *int }
+		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || page.Total == nil || *page.Total != 0 {
+			t.Fatalf("expected a zero total: %s, %v", response.Body.String(), err)
+		}
 	}
 }
 

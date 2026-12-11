@@ -3,6 +3,7 @@ name: SacManager
 on:
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
 
 permissions:
@@ -27,3 +28,45 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       - run: go test ./...
+      - name: Build release binaries
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p release
+          GOOS=windows GOARCH=amd64 go build -trimpath -o release/SacManager-windows-amd64.exe ./service/cmd/SacManager
+          for arch in amd64 arm64; do
+            output="build/linux-$arch"
+            mkdir -p "$output"
+            GOOS=linux GOARCH="$arch" go build -trimpath -o "$output/SacManager" ./service/cmd/SacManager
+            tar -czf "release/SacManager-linux-$arch.tar.gz" -C "$output" SacManager
+          done
+          (cd release && sha256sum SacManager-* > SHA256SUMS)
+      - name: Upload release binaries
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries
+          path: release/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-binaries
+          path: release/
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          (cd release && sha256sum -c SHA256SUMS)
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes --title "$RELEASE_TAG" release/*

@@ -19,17 +19,8 @@ const (
 	archiveGrace      = 2 * time.Minute
 )
 
-type writeReceipt struct {
-	ack func()
-}
-
-func (c *Collector) acknowledge(receipt writeReceipt) {
-	if receipt.ack != nil {
-		receipt.ack()
-	}
-}
-
 func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
+	c.publishFrameCache(time.Now())
 	flushTicker := time.NewTicker(liveFlushInterval)
 	defer flushTicker.Stop()
 	reportTicker := time.NewTicker(time.Minute)
@@ -40,28 +31,17 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 	backfill := make([]message, 0, backfillQueueSize)
 	var rawCursor int64
 	var nextRawReplay time.Time
+	var nextWriteRetry time.Time
 	flushRealtime := func(writeCtx context.Context) error {
 		if len(receipts) == 0 {
 			return nil
 		}
 		c.liveWriting.Store(true)
 		defer c.liveWriting.Store(false)
-		failures := c.archive.writeFailures.Load()
-		if err := c.archive.applyDirect(writeCtx, root, realtime); err != nil {
+		if err := c.applyDirect(writeCtx, root, realtime); err != nil {
 			return err
 		}
-		written := uint64(len(receipts) - realtime.deferredReceipts)
-		if c.archive.writeFailures.Load() != failures {
-			// The SAC file was skipped after retries: leave QoS 1
-			// unacknowledged so the broker redelivers, and count the batch as
-			// lost for QoS 0 instead of reporting it as written.
-			c.dropped.Add(written)
-		} else {
-			c.written.Add(written)
-			for _, receipt := range receipts {
-				c.acknowledge(receipt)
-			}
-		}
+		c.finishSACBatch(realtime, receipts)
 		c.layoutDeferred.Add(uint64(realtime.deferredReceipts - realtime.deferredOverflow))
 		c.layoutOverflow.Add(uint64(realtime.deferredOverflow))
 		c.dropped.Add(uint64(realtime.deferredOverflow))
@@ -76,25 +56,19 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 			return nil
 		}
 		data := newSegment()
-		for _, item := range backfill[:count] {
+		receipts := make([]writeReceipt, count)
+		for i, item := range backfill[:count] {
 			station, frames, err := c.decodeMessage(item, false)
 			if err != nil {
 				return err
 			}
 			data.add(station, item.received, frames)
+			receipts[i] = writeReceipt{item: item}
 		}
-		failures := c.archive.writeFailures.Load()
-		if err := c.archive.applyDirect(writeCtx, root, data); err != nil {
+		if err := c.applyDirect(writeCtx, root, data); err != nil {
 			return err
 		}
-		if c.archive.writeFailures.Load() != failures {
-			c.dropped.Add(uint64(count))
-		} else {
-			c.written.Add(uint64(count))
-			for _, item := range backfill[:count] {
-				c.acknowledge(writeReceipt{item.ack})
-			}
-		}
+		c.finishSACBatch(data, receipts)
 		copy(backfill, backfill[count:])
 		clear(backfill[len(backfill)-count:])
 		backfill = backfill[:len(backfill)-count]
@@ -102,10 +76,11 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 	}
 	consume := func(item message, writeCtx context.Context) error {
 		station, frames, err := c.decodeMessage(item, true)
-		receipt := writeReceipt{item.ack}
+		receipt := writeReceipt{item: item}
 		if errors.Is(err, errRawLayout) {
 			realtime.deferRaw(item, station, item.received)
 			realtime.deferredReceipts++
+			receipt.deferred = true
 			receipts = append(receipts, receipt)
 			if len(receipts) >= realtimeBatchSize || realtime.bytes >= maxLiveSamples {
 				return flushRealtime(writeCtx)
@@ -116,8 +91,14 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 			return err
 		}
 		if len(frames) == 0 {
-			c.acknowledge(receipt)
+			if item.ack != nil {
+				item.ack()
+			}
 			return nil
+		}
+		c.recentAudit.note(c.recentFrames.add(station, item.payload, item.received, frames))
+		if c.diagnostics != nil {
+			c.diagnostics.noteDecoded(frames)
 		}
 		latest := frames[0].Start
 		for _, frame := range frames {
@@ -156,6 +137,9 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 			if !ok {
 				return nil
 			}
+			if c.frameCacheResize.Load() != nil {
+				c.maintainFrameCache()
+			}
 			item := message{topic: record.topic, payload: record.payload, received: record.received}
 			if ack := c.acks.take(record.seq); len(ack) > 0 {
 				item.ack = ack[0]
@@ -172,6 +156,12 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 		c.submitMu.Unlock()
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
+		defer func() {
+			if left := c.writeRecovery.Len(); left > 0 {
+				c.loseFailedWrites(uint64(left))
+				log.Printf("SAC write recovery stopped with %d packets still pending", left)
+			}
+		}()
 		c.submitMu.Lock()
 		for c.submitters > 0 {
 			c.submitCond.Wait()
@@ -196,6 +186,15 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 			if c.queue.Len() > 0 {
 				continue
 			}
+			// Give each pending packet one final attempt, within the shutdown deadline.
+			for left := c.writeRecovery.Len(); left > 0; left -= writeRecoveryBatchSize {
+				if err := c.retryFailedWrites(shutdownCtx, root, left); err != nil {
+					return err
+				}
+			}
+			if err := c.replayCachedGaps(shutdownCtx, root); err != nil {
+				log.Printf("SAC cached gap replay during shutdown: %v", err)
+			}
 			return nil
 		}
 	}
@@ -210,11 +209,32 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 		var err error
 		select {
 		case <-c.notify:
+		case <-c.frameCacheWake:
+			c.maintainFrameCache()
 		case now := <-flushTicker.C:
 			err = flushRealtime(ctx)
+			c.publishFrameCache(time.Now())
+			c.recentAudit.rotate(now)
 			pending := len(backfill)
 			if err == nil && pending < backfillQueueLimit {
 				err = flushBackfill(ctx, backfillBatchSize)
+			}
+			if err == nil && c.writeRecovery.Len() > 0 && c.BacklogBytes() < writeRecoveryIngestMax && !now.Before(nextWriteRetry) {
+				retryCtx, cancel := context.WithTimeout(ctx, liveFlushInterval)
+				retryErr := c.retryFailedWrites(retryCtx, root, writeRecoveryBatchSize)
+				cancel()
+				if retryErr != nil && ctx.Err() == nil {
+					log.Printf("SAC write recovery: %v", retryErr)
+				}
+				nextWriteRetry = now.Add(writeRecoveryInterval)
+			}
+			if err == nil && len(c.cachedGaps) > 0 && c.BacklogBytes() < writeRecoveryIngestMax {
+				replayCtx, cancel := context.WithTimeout(ctx, liveFlushInterval)
+				replayErr := c.replayCachedGaps(replayCtx, root)
+				cancel()
+				if replayErr != nil && ctx.Err() == nil {
+					log.Printf("SAC cached gap replay: %v", replayErr)
+				}
 			}
 			if err == nil && pending < backfillQueueLimit && (c.rawLayout != "" || len(c.rawLayouts) > 0) && !now.Before(nextRawReplay) {
 				cursor, replayErr := c.replayDeferredRaw(ctx, root, rawCursor)
@@ -226,8 +246,8 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 				}
 				rawCursor = cursor
 			}
-		case <-reportTicker.C:
-			c.report(c.acks.pending())
+		case scheduledAt := <-reportTicker.C:
+			c.report(scheduledAt, c.acks.pending())
 		case <-ctx.Done():
 			return drain()
 		}

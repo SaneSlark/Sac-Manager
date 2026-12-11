@@ -138,7 +138,8 @@ Compose 将 `./configs` 以可写方式挂载到 `/config`（管理台保存设�
 | `database` | string | 必填 | SQLite 文件路径，例如 `../data/manager-fresh.db` |
 | `storage` | string | 必填 | 本地 SAC 缓冲目录 |
 | `archive_targets` | list | `[]` | 归档位置列表，见下文 |
-| `online` | duration | `90s` | 台站在线判定窗口 |
+| `online` | duration | `60s` | 台站在线判定窗口 |
+| `frame_cache_mib` | integer | `1024` | 波形缓存容量预算（MiB），在 Web 系统设置中保存后在线生效，直接编辑 YAML 则在下次启动时生效 |
 | `webadmin.username` | string | 必填 | 管理台账号，不能包含 `:` |
 | `webadmin.password` | string | 必填 | 管理台密码（明文保存） |
 
@@ -146,7 +147,7 @@ Compose 将 `./configs` 以可写方式挂载到 `/config`（管理台保存设�
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `project` | string | `field` | 直采 SAC 归属的项目 ID |
+| `project` | string | `Default` | 直采 SAC 归属的项目 ID，首次自动创建时名称与编号相同 |
 | `topics` | list | `["+/+/+/U"]` | MQTT 订阅过滤器，最多 64 个 |
 | `qos` | int | `1` | 订阅请求的 QoS，只能是 0 或 1 |
 | `channel_mapping` | string | `collector` | 分量映射方式：`collector` 或 `protocol` |
@@ -159,6 +160,8 @@ Compose 将 `./configs` 以可写方式挂载到 `/config`（管理台保存设�
 | `mqtt.password` | string | 必填 | MQTT 密码（明文保存） |
 
 duration 使用 Go 语法：`90s`、`5m`、`24h`、`720h`。配置解析启用严格模式，拼错的字段名会导致启动失败。
+
+全新部署请将 `database` 指向尚不存在的 SQLite 文件，并配置新的 `storage` 目录。首次启动会初始化数据库和文件索引，默认采集项目为 `Default`。
 
 ### 归档位置
 
@@ -184,14 +187,15 @@ id: SacManager
 listen: 127.0.0.1:8080
 database: ../data/manager-fresh.db
 storage: ../storage
-online: 90s
+online: 60s
+frame_cache_mib: 1024
 
 webadmin:
   username: admin
   password: "change-me"
 
 direct:
-  project: field
+  project: Default
   raw_layouts: {}
   mqtt:
     broker: tcp://192.168.1.119:1885
@@ -268,7 +272,7 @@ paho 回调 ──► 内存队列（128 MiB） ──► 归档协程
 | 页面 | 内容 |
 | --- | --- |
 | 运行总览 | MQTT 状态、在线台站、采集健康趋势、被丢弃帧台站及详情、最近 7 天归档量 |
-| 项目管理 | 新建项目、维护项目台站与台站显示名 |
+| 项目管理 | 新建和编辑项目、删除普通项目、维护项目台站与台站显示名。普通项目可改编号，删除项目会保留已有 SAC 文件及下载链接 |
 | 台站状态 | 在线台站、最近采样时间、项目归属 |
 | SAC 文件 | 按日期/关键字/项目检索 SAC，下载、单文件波形、最多 4 个文件对比 |
 | 系统设置 | 存储路径、归档位置、空间与数据库占用、迟到补写窗口、MQTT 连接与订阅主题 |
@@ -291,7 +295,7 @@ paho 回调 ──► 内存队列（128 MiB） ──► 归档协程
 | `queue_bytes` | 当前队列字节数 |
 | `push_max_ms` / `push_wait_ms` | 入队耗时峰值 / 等待锁耗时峰值 |
 | `sac_write_failures` | 单文件重试后仍失败的次数 |
-| `read_gap_max_ms` | 相邻两次读取 socket 的最大间隔 |
+| `read_gap_max_ms` | 相邻两次报文进入采集提交逻辑的最大间隔 |
 | `arrival_gaps` / `arrival_max_ms` | 同一主题到达间隔异常次数 / 最大间隔 |
 
 - `GET /api/ingest/health` 返回最近 60 分钟趋势、最新一分钟计数、最近 10 分钟丢弃最多的台站及详情。
@@ -304,6 +308,16 @@ paho 回调 ──► 内存队列（128 MiB） ──► 归档协程
   ```
 
 - `stale` 集中在个别台站，通常是该台站时钟偏差；`invalid` 中年份异常通常是台站 RTC/GNSS 未同步，需要台站侧校时。
+
+至少 8 个台站在同一 100 ms 采样区间出现短缺口时，日志会输出 `SAC shared gap` 和 `MQTT gap timeline`。这记录的是写入时观察到的缺口，迟到报文仍可回填。两条日志都包含北京时间。时间线以约 100 ms 为间隔，记录连接读到的字节数、完整 MQTT PUBLISH 数、回调次数及耗时、入队和出队数量、队列拒收、写入数量及队列积压。应用层读包时间可以与 Broker 发送日志或抓包时间对齐。入队后的台站在线统计由独立任务处理，统计任务积压时会单独记录 `MQTT station activity updates skipped`。
+
+`SAC gap frame coverage` 对其中最多五个台站给出通道、采样率和连续缺口位置，并记录该范围内可在 MQTT 报文头、入队、解码和 SAC 写调用中找到的采样点数。逐帧诊断使用限量内存，报文回调只复制固定头部，记录落后或溢出时日志会显示积压和丢弃计数。判定某帧未收到前，需要核对诊断历史覆盖范围和这些计数。
+
+通过解码和时间检查的原始报文会继续留在本进程的回查缓存中。缓存按需增长，容量预算默认为 1 GiB，满后按接收顺序淘汰最早的报文和索引。SAC 实时写入或封包扫描发现缺口后，后台按台站、分量、采样率和位置查询缓存，并将找到的原始样本交回同一个写入器补缺。日志中的 `frame_cache_bytes` 和 `frame_cache_packets` 分别记录缓存用量和报文数，`frame_cache_replayed_windows` 记录成功重放的样本区间数，`frame_cache_gap_dropped` 记录补写通知溢出数。缓存只在进程运行期间有效。
+
+周期巡检每 5 秒分批调度一个已经稳定的接收窗口，由只读任务检查近期 SAC 的实际样本，包括写入时未报告的内部缺点。实时队列积压时巡检暂停，发现缺口后走同一个缓存补写流程。日志 `SAC periodic cache audit` 记录已检查窗口、发现的缺口、读取失败和积压溢出数，`frame_cache_span_seconds` 是当前缓存中最早到最新报文的接收时间跨度。
+
+Web「采集健康」的波形缓存区显示当前用量、实际留存、报文数、每分钟淘汰和回补区间，并绘制最近 60 分钟的占用与留存趋势。缺失的统计分钟用斜纹标记。
 
 ---
 
@@ -321,7 +335,8 @@ paho 回调 ──► 内存队列（128 MiB） ──► 归档协程
 | GET | `/api/overview` | 总览统计与最近 7 天归档量 |
 | GET | `/api/ingest/health` | 采集健康趋势与丢弃详情 |
 | GET | `/api/projects` | 项目列表与文件统计 |
-| PUT | `/api/projects/:id` | 新建或更新项目 |
+| PUT | `/api/projects/:id` | 新建或更新项目。提供 `new_id` 可修改已存在的普通项目编号，提供 `create_only: true` 可防止覆盖同编号项目 |
+| DELETE | `/api/projects/:id` | 删除普通项目，保留已有 SAC 文件。默认采集项目不可删除或改编号 |
 | GET | `/api/projects/:id/stations` | 项目台站 |
 | PUT | `/api/projects/:id/stations/:station` | 新增或更新项目台站 |
 | GET | `/api/stations` | 台站列表 |
@@ -383,6 +398,8 @@ sudo systemctl enable --now SacManager
 仓库未内置 Windows 服务包装。需要开机自启时，可用“任务计划程序”或 NSSM 把上述命令注册为服务，并确保工作目录为仓库根目录或使用绝对配置路径。
 
 ### 发布与跨平台构建
+
+向 GitHub 推送 `vX.Y.Z` 版本标签后，Actions 会运行测试，并在相应 Release 中发布 Windows amd64、Linux amd64、Linux arm64 二进制和 SHA-256 校验文件。
 
 ```sh
 make release
@@ -469,7 +486,8 @@ CI 工作流为 [`.github/workflows/SacManager.yml`](.github/workflows/SacManage
 
 - `dropped > 0` 表示内存队列已满：检查 `storage` 磁盘是否写满、NAS 是否掉线、单文件写入是否持续失败。
 - `queue_bytes` 持续升高或 `push_max_ms` 超过 500 ms 时，页面显示黄色提示；优先恢复磁盘性能。
-- `sac_write_failures > 0` 表示个别文件重试后仍失败，已跳过且不影响其他台站，检查对应路径权限与磁盘错误。
+- `sac_write_failures > 0` 表示某个 SAC 文件在本轮写入中失败。其他台站继续写入，可检查对应路径权限与磁盘错误。
+- 成功入队的 QoS 0 报文遇到 SAC 写入失败时会进入独立的补写队列，上限 16 MiB。实时积压较低时按小批次重试。采集日志记录 `sac_retry_pending`、`sac_retry_bytes`、`sac_retry_recovered` 和 `sac_retry_dropped`。队列满或停机时仍无法写入的报文会计入丢弃。
 
 ### 页面无法登录或接口 401
 
