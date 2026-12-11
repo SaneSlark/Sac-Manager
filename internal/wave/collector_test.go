@@ -203,6 +203,46 @@ func TestDeferredRawStopsGrowingAtCapacity(t *testing.T) {
 	}
 }
 
+func TestCollectorAcknowledgesOnlySavedDeferredRawPackets(t *testing.T) {
+	dir := t.TempDir()
+	db, err := state.Open(filepath.Join(dir, "manager.db"), archiveTestSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	collector, err := NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?)
+		INSERT INTO wave_raw_pending(project,digest,topic,payload,received) SELECT 'field',i,'',X'',0 FROM n`, maxDeferredRawRows-1); err != nil {
+		t.Fatal(err)
+	}
+	packet := raw24Packet(time.Now().UTC().Truncate(time.Second))
+	packet[16] = 3 // The two-component packet requires configured layout metadata.
+	packet[3] -= 2
+	ctx, cancel := context.WithCancel(context.Background())
+	var saved, overflow int
+	for range 2 {
+		collector.Submit(ctx, "AA/F00A/180101AB/U", packet, func() { saved++ })
+		collector.Submit(ctx, "AA/F00A/180101AC/U", packet, func() { overflow++ })
+	}
+	cancel()
+	if err := collector.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if saved != 2 || overflow != 0 {
+		t.Fatalf("saved ACKs=%d overflow ACKs=%d, want 2/0", saved, overflow)
+	}
+	if got := collector.layoutOverflow.Load(); got != 2 {
+		t.Fatalf("layout overflow=%d, want 2", got)
+	}
+	var topic string
+	if err := db.QueryRow(`SELECT topic FROM wave_raw_pending WHERE length(payload)>0`).Scan(&topic); err != nil || topic != "AA/F00A/180101AB/U" {
+		t.Fatalf("stored RAW topic=%q error=%v", topic, err)
+	}
+}
+
 func TestFailedSACWriteKeepsTheCollectorRunningAndUnacknowledged(t *testing.T) {
 	dir := t.TempDir()
 	db, err := state.Open(filepath.Join(dir, "manager.db"), archiveTestSchema)

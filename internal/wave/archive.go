@@ -42,6 +42,7 @@ type Archive struct {
 	finalizeCursor   directHourCursor
 	reconcileCursor  directHourCursor
 	reconcileMissing []missingDirectFile
+	storageScans     sync.Map // archiveTargetKey to *archiveScan
 	finalizeBoundary int64
 	writeFailures    atomic.Uint64
 	project, storage string

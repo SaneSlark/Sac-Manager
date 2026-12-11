@@ -37021,14 +37021,24 @@ function createWaveChart(box) {
   return {
     resize: () => chart.resize(),
     dispose: () => chart.dispose(),
-    draw(traces, normalization, gain) {
-      const first = Math.min(...traces.map(({ header }) => Date.parse(header.start)));
-      const span = Math.max(1, ...traces.map(({ header }) => Math.round(Date.parse(header.start) - first + header.points * header.delta * 1e3)));
+    draw(traces, normalization, gain, rows) {
+      let first = Math.min(...traces.map(({ header }) => Date.parse(header.start)));
+      let last = Math.max(...traces.map(({ header }) => Date.parse(header.start) + header.points * header.delta * 1e3));
+      for (const { start: start2, points: points2, delta } of rows) {
+        const from = Date.parse(start2);
+        const to = from + points2 * delta * 1e3;
+        if (Number.isFinite(to) && to > from) {
+          first = Math.min(first, from);
+          last = Math.max(last, to);
+        }
+      }
+      const span = Math.max(1, Math.round(last - first));
       const globalPeak = Math.max(...traces.map(({ trace }) => trace.peak));
       const tick = span === 36e5 && box.clientWidth >= 750 ? 36e4 : void 0;
       const grid = [], xAxis = [], yAxis = [], series = [], graphic2 = [];
       const height = Math.max(1, box.clientHeight - 36);
       const rowHeight = height / traces.length;
+      const labelWidth = traces.length > 1 ? 94 : 77;
       traces.forEach(({ header, trace, row }, index) => {
         const top = 5 + index * rowHeight;
         const bottom = index === traces.length - 1;
@@ -37047,7 +37057,7 @@ function createWaveChart(box) {
           }
           return [time, (trace.values[i] - trace.mean) * scale2];
         });
-        grid.push({ left: 37, right: traces.length > 1 ? 105 : 86, top, height: rowHeight - 7 });
+        grid.push({ left: 37, right: labelWidth + (traces.length > 1 ? 18 : 9), top, height: rowHeight - 7 });
         xAxis.push({
           gridIndex: index,
           type: "value",
@@ -37104,7 +37114,7 @@ function createWaveChart(box) {
             fill: "#334155",
             font: "11px sans-serif",
             lineHeight: 16,
-            width: 77,
+            width: labelWidth,
             overflow: "truncate"
           }
         });

@@ -55,13 +55,16 @@ func persistDirectRaw(ctx context.Context, tx *sql.Tx, project string, data *seg
 			SELECT 1 FROM wave_raw_pending WHERE project=? LIMIT ?)`, project, maxDeferredRawRows).Scan(&used); err != nil {
 			return err
 		}
-		for _, raw := range data.Deferred {
+		for i := range data.Deferred {
+			raw := &data.Deferred[i]
+			raw.overflow = false
 			if used >= maxDeferredRawRows {
 				var alreadySaved bool
 				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM wave_raw_pending WHERE project=? AND digest=?)`, project, raw.digest).Scan(&alreadySaved); err != nil {
 					return err
 				}
 				if !alreadySaved {
+					raw.overflow = true
 					data.deferredOverflow += raw.receipts
 				}
 				continue

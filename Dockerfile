@@ -6,7 +6,7 @@ COPY web/index.html web/vite.config.js ./
 COPY web/src ./src
 RUN npm run build
 
-FROM golang:1.27-bookworm AS go-base
+FROM golang:1.27.5-bookworm AS go-base
 WORKDIR /app
 ENV CGO_ENABLED=0
 COPY go.mod go.sum ./

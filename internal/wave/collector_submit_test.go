@@ -8,7 +8,7 @@ import (
 
 func newQueueCollector(t *testing.T) *Collector {
 	t.Helper()
-	return &Collector{queue: NewQueue(QueueCapacityBytes), acks: &ackQueue{}, notify: make(chan struct{}, 1)}
+	return &Collector{queue: NewQueue(QueueCapacityBytes), notify: make(chan struct{}, 1)}
 }
 
 func TestSubmitQueuesPacketWithoutTouchingDisk(t *testing.T) {
@@ -41,27 +41,32 @@ func TestSubmitQueuesPacketWithoutTouchingDisk(t *testing.T) {
 
 func TestSubmitHoldsQoS1AcknowledgementUntilTheRecordIsArchived(t *testing.T) {
 	collector := newQueueCollector(t)
-	var acked bool
-	collector.Submit(context.Background(), "AA/F00A/180101AB/U", []byte("payload"), func() { acked = true })
-	if acked {
+	var firstAcked, secondAcked bool
+	collector.Submit(context.Background(), "AA/F00A/180101AB/U", []byte("first"), func() { firstAcked = true })
+	collector.Submit(context.Background(), "AA/F00A/180101AB/U", []byte("second"), func() { secondAcked = true })
+	if firstAcked || secondAcked {
 		t.Fatal("submit acknowledged before the archive write")
 	}
-	record, ok := collector.queue.Next()
-	if !ok {
-		t.Fatal("queued packet missing")
+	first, ok := collector.queue.Next()
+	if !ok || string(first.payload) != "first" || first.ack == nil {
+		t.Fatal("first packet must be queued with its acknowledgement")
 	}
-	fns := collector.acks.take(record.seq)
-	if len(fns) != 1 {
-		t.Fatalf("pending acknowledgements=%d, want 1", len(fns))
+	second, ok := collector.queue.Next()
+	if !ok || string(second.payload) != "second" || second.ack == nil {
+		t.Fatal("second packet must be queued with its acknowledgement")
 	}
-	fns[0]()
-	if !acked {
-		t.Fatal("archived record was not acknowledged")
+	second.ack()
+	if firstAcked || !secondAcked {
+		t.Fatalf("first ACK=%t second ACK=%t", firstAcked, secondAcked)
+	}
+	first.ack()
+	if !firstAcked {
+		t.Fatal("first packet's acknowledgement was lost")
 	}
 }
 
 func TestSubmitWithoutQueueDropsAndLeavesPacketUnacknowledged(t *testing.T) {
-	collector := &Collector{acks: &ackQueue{}, notify: make(chan struct{}, 1)}
+	collector := &Collector{notify: make(chan struct{}, 1)}
 	var acked bool
 	collector.Submit(context.Background(), "AA/F00A/180101AB/U", []byte("payload"), func() { acked = true })
 	if acked {
@@ -100,7 +105,7 @@ func TestQueueDropsPacketsThatDoNotFit(t *testing.T) {
 	queue := NewQueue(4096)
 	var accepted, rejected int
 	for i := 0; i < 200; i++ {
-		if _, ok := queue.Push("AA/F00A/180101AB/U", make([]byte, 512), time.Now()); ok {
+		if queue.Push(message{topic: "AA/F00A/180101AB/U", payload: make([]byte, 512), received: time.Now()}) {
 			accepted++
 		} else {
 			rejected++
@@ -125,7 +130,7 @@ func TestQueueDropsPacketsThatDoNotFit(t *testing.T) {
 func TestQueueNextReturnsRecordsInOrder(t *testing.T) {
 	queue := NewQueue(QueueCapacityBytes)
 	for _, topic := range []string{"A/1", "A/2", "A/3"} {
-		if _, ok := queue.Push(topic, []byte("data-"+topic), time.Now()); !ok {
+		if !queue.Push(message{topic: topic, payload: []byte("data-" + topic), received: time.Now()}) {
 			t.Fatalf("push %s rejected", topic)
 		}
 	}
@@ -144,11 +149,11 @@ func TestQueueNextReturnsRecordsInOrder(t *testing.T) {
 
 func TestQueueSealStopsPushes(t *testing.T) {
 	queue := NewQueue(QueueCapacityBytes)
-	if _, ok := queue.Push("A/1", []byte("first"), time.Now()); !ok {
+	if !queue.Push(message{topic: "A/1", payload: []byte("first"), received: time.Now()}) {
 		t.Fatal("push rejected before seal")
 	}
 	queue.Seal()
-	if _, ok := queue.Push("A/2", []byte("second"), time.Now()); ok {
+	if queue.Push(message{topic: "A/2", payload: []byte("second"), received: time.Now()}) {
 		t.Fatal("sealed queue accepted a packet")
 	}
 	if record, ok := queue.Next(); !ok || record.topic != "A/1" {

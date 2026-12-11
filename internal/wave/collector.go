@@ -25,7 +25,6 @@ type message struct {
 
 const finalizeQueueLimit = 512
 const backfillQueueLimit = 1024
-const maxPendingAcks = 1 << 18
 
 // backlogBusyBytes is the ingest backlog at which hour finalization and archive
 // copying yield to the live writer, mirroring the old queue-length gate.
@@ -47,7 +46,6 @@ type Collector struct {
 	recentAudit      *recentAudit
 	cachedGaps       chan cachedGap
 	diagnostics      *ingestDiagnostics
-	acks             *ackQueue
 	notify           chan struct{}
 	submitMu         sync.Mutex
 	submitCond       *sync.Cond
@@ -60,6 +58,7 @@ type Collector struct {
 	written          atomic.Uint64
 	qos0             atomic.Uint64
 	dropped          atomic.Uint64
+	acksDropped      atomic.Uint64
 	layoutDeferred   atomic.Uint64
 	layoutOverflow   atomic.Uint64
 	writeRecovered   atomic.Uint64
@@ -140,7 +139,6 @@ func NewCollector(db *sql.DB, project, storage, channelMapping, rawLayout string
 		frameCacheWake: make(chan struct{}, 1),
 		recentAudit:    newRecentAudit(),
 		cachedGaps:     make(chan cachedGap, recentGapQueueSize),
-		acks:           &ackQueue{},
 		notify:         make(chan struct{}, 1),
 		arrivals:       make(map[string]arrivalState),
 	}
@@ -189,17 +187,18 @@ func (c *Collector) Submit(ctx context.Context, topic string, payload []byte, ac
 	}
 	received := time.Now()
 	c.noteArrival(topic, received)
-	seq, ok := c.queue.Push(topic, payload, received)
+	ok := c.queue.Push(message{topic: topic, payload: payload, received: received, ack: ack})
 	if c.diagnostics != nil {
 		c.diagnostics.notePacket(topic, payload, ok)
 	}
 	if !ok {
 		c.dropped.Add(1)
+		if ack != nil {
+			c.acksDropped.Add(1)
+		}
 		return
 	}
-	if ack != nil {
-		c.acks.add(seq, ack)
-	} else {
+	if ack == nil {
 		c.qos0.Add(1)
 	}
 	c.submitted.Add(1)
@@ -464,7 +463,7 @@ func (c *Collector) report(scheduledAt time.Time, queueDepth int) {
 		Stale:          int64(c.stale.Swap(0)),
 		Dropped:        int64(c.dropped.Swap(0)),
 		QueueBytes:     c.BacklogBytes(),
-		AcksDropped:    int64(c.acks.dropped()),
+		AcksDropped:    int64(c.acksDropped.Swap(0)),
 		LayoutDeferred: int64(c.layoutDeferred.Swap(0)),
 		LayoutOverflow: int64(c.layoutOverflow.Swap(0)),
 		PushMaxMS:      latency.PushMS,

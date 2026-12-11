@@ -179,6 +179,7 @@ archive_targets:
 - 最多 32 个位置，`id` 不能重复，路径必须为绝对路径。
 - 归档路径不能与 `storage` 或其他归档路径重叠。
 - `min_free_gib` 是继续向该位置转存所需的最低剩余空间，`0` 表示不限制。
+- 在管理台保存归档位置后，服务会在当前转存批次结束后切换到新配置。已转存的文件仍从原位置读取。本地缓冲路径和迟到补写窗口在服务重启后生效。
 
 ### 完整示例
 
@@ -274,7 +275,7 @@ paho 回调 ──► 内存队列（128 MiB） ──► 归档协程
 | 运行总览 | MQTT 状态、在线台站、采集健康趋势、被丢弃帧台站及详情、最近 7 天归档量 |
 | 项目管理 | 新建和编辑项目、删除普通项目、维护项目台站与台站显示名。普通项目可改编号，删除项目会保留已有 SAC 文件及下载链接 |
 | 台站状态 | 在线台站、最近采样时间、项目归属 |
-| SAC 文件 | 按日期/关键字/项目检索 SAC，下载、单文件波形、最多 4 个文件对比 |
+| SAC 文件 | 按日期/关键字/项目检索 SAC，下载、单文件波形、多文件分页对比（共享时间轴） |
 | 系统设置 | 存储路径、归档位置、空间与数据库占用、迟到补写窗口、MQTT 连接与订阅主题 |
 
 ### 采集健康
@@ -399,7 +400,21 @@ sudo systemctl enable --now SacManager
 
 ### 发布与跨平台构建
 
-向 GitHub 推送 `vX.Y.Z` 版本标签后，Actions 会运行测试，并在相应 Release 中发布 Windows amd64、Linux amd64、Linux arm64 二进制和 SHA-256 校验文件。
+在 GitHub Actions 中运行 `SacManager` 工作流并填写 `vX.Y.Z`。测试和构建通过后，工作流会创建 GitHub Release 及对应标签。附件包含 Windows amd64、Linux amd64、Linux arm64 二进制、Linux amd64 Docker 镜像和 SHA-256 校验文件。同一个 Docker 镜像会发布到 GitHub Packages，最新正式发行版也会更新镜像的 `latest` 标签。
+
+从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令以 `v1.0.1` 为例。
+
+```sh
+docker pull ghcr.io/saneslark/sac-manager:v1.0.1
+SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.0.1 docker compose up -d --no-build
+```
+
+也可以下载 Release 附件，导入镜像后启动。
+
+```sh
+docker load -i SacManager-docker-linux-amd64.tar.gz
+SAC_IMAGE=sacmanager:v1.0.1 docker compose up -d --no-build
+```
 
 ```sh
 make release
@@ -427,7 +442,9 @@ make release
 ### 归档位置
 
 - 每个位置独立转存，空间不足或不可访问时文件保留在本地并等待重试。
+- 服务启动或归档位置配置切换后立即检查。每轮结束后间隔一小时再检查；有积压时，同一轮内分批转存并在写入前核对可用空间。
 - 复制后校验 SHA-256，写入位置索引，再清理本地副本；文件 ID 保持不变，下载与波形预览不受影响。
+- 新转存的文件沿用它在本地缓冲目录下的相对路径。常规 SAC 文件的路径为 `YYYY-MM-DD/HH/原文件名.sac`，日期和小时使用北京时间。目标已有同名文件时，内容一致可复用，内容不一致会保留本地副本并报告冲突。已有归档仍使用原索引路径。
 - 首次使用前确认 NAS 已挂载且服务账号可读写。服务会写入 `.sac-archive-volume` 标识，标识丢失时暂停该位置的转存。
 - SQLite、WAL 与 `.bolt` 文件目录必须留在采集服务器本地磁盘，不能放在 NAS 上。
 
@@ -451,12 +468,12 @@ go test ./...
 
 `make test` 会先构建前端再执行 `go test ./...`。
 
-CI 工作流为 [`.github/workflows/SacManager.yml`](.github/workflows/SacManager.yml)：使用 `go.mod` 指定的 Go 版本、Node 24，依次执行 `npm ci`、前端构建、`go build`、`go vet`、`go test`。
+CI 工作流为 [`.github/workflows/SacManager.yml`](.github/workflows/SacManager.yml)，使用 Go 1.27.5 和 Node 24，依次执行 `npm ci`、前端构建、`go build`、`go vet`、`go test`。
 
 前端构建约定：
 
 - 产物文件名固定为 `assets/index.js`、`assets/index.css`、`assets/dialog.js`、`assets/wave-chart.js`，不带内容哈希。
-- JavaScript 不做压缩，保持可读的多行格式；CSS 仍然压缩。
+- JavaScript 和 CSS 均以可读的多行格式输出。
 - 服务端对静态文件返回 `Cache-Control: no-cache`，升级后浏览器会重新校验资源。
 - `web/dist` 随仓库提交，保证没有 Node.js 的环境也能直接 `go build`。
 

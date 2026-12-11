@@ -1,6 +1,6 @@
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
-import { ArrowRight, Box, CircleCheck, Connection, Delete, Document, EditPen, FolderOpened, Grid, Link, Monitor, Plus, RefreshRight, Search, Setting, SwitchButton } from '@element-plus/icons-vue'
+import { ArrowRight, Box, Check, CircleCheck, Connection, DataLine, Delete, Document, Download, EditPen, FolderOpened, Grid, Link, Monitor, Plus, RefreshRight, Search, Setting, SwitchButton } from '@element-plus/icons-vue'
 import ElButton from 'element-plus/es/components/button/index'
 import ElInput from 'element-plus/es/components/input/index'
 import ElSelect, { ElOption } from 'element-plus/es/components/select/index'
@@ -19,6 +19,7 @@ const columns = {
   live: [['station','台站编号'],['network','网络'],['station_group','台站组'],['channels','分量'],['sample_rates_hz','采样率'],['files','SAC 文件数'],['latest','最新已处理波形时间'],['seen','最后收包时间']],
   files: [['name','文件名'],['project','项目'],['station','台站编号'],['channel','分量'],['sample_rate_hz','采样率'],['start','波形开始时间'],['points','归档总点数'],['recorded_points','有效点数'],['missing','缺失点数'],['size','大小']],
 }
+const archivePhases = { checking: '检测中', processing: '检查并转存', idle: '等待下次检查', retry: '待重试', stalled: '长时间未响应' }
 const initial = location.hash.slice(1)
 const page = ref(nav.some(n => n[0] === initial) ? initial : 'overview')
 const title = computed(() => nav.find(n => n[0] === page.value)[1])
@@ -46,7 +47,9 @@ const dialog = ref('')
 const dialogMounted = ref(false)
 const waveRows = shallowRef([])
 const waveChoices = shallowRef([])
+const downloadingFiles = ref(false)
 const waveTraces = shallowRef([])
+const waveFailures = shallowRef([])
 const waveBox = ref(null)
 const waveNormalization = ref('station')
 const waveGain = ref(1)
@@ -54,13 +57,17 @@ const waveInterval = ref(40)
 const waveSampling = ref('decimate')
 const waveError = ref('')
 const waveLoading = ref(false)
-const maxWaveRows = 4
+const wavePage = ref(1)
+const wavePageSize = 8
+const wavePageCount = computed(() => Math.ceil(waveRows.value.length / wavePageSize))
 const refreshSeconds = 20
 const statusTimeoutMs = 8000
 const waveChoiceIDs = computed(() => new Set(waveChoices.value.map(row => row.id)))
+const canCompareWaves = computed(() => waveChoices.value.length > 1)
 const effectiveIntervals = computed(() => [...new Set(waveTraces.value.map(({ trace }) =>
   Number(trace.interval_ms.toFixed(2))))].sort((a, b) => a - b))
 const form = reactive({ id: '', originalId: '', name: '', numberEditable: false })
+const dialogTitle = computed(() => ({ wave: 'SAC 波形（北京时间）', 'project-delete': '删除项目' })[dialog.value] || (form.originalId ? '编辑项目' : '新增项目'))
 const projectFormError = ref('')
 const savingProject = ref(false)
 const selectedProjectId = ref('')
@@ -97,6 +104,8 @@ const shownProjectStations = computed(() => {
 })
 const emptySettingsForm = () => ({ storage: '', archive_targets: [], archive_late_window: '', frame_cache_mib: '', mqtt_broker: '', mqtt_username: '', mqtt_password: '', topics: '' })
 const settingsForm = reactive(emptySettingsForm())
+const settingsSection = ref('runtime')
+const settingsNavigation = [['runtime', '运行状态', Monitor], ['storage', '存储设置', Box], ['mqtt', 'MQTT 设置', Connection]]
 const settingsStatus = reactive({
   storage: { dirty: false, saving: false, message: '', error: '' },
   mqtt: { dirty: false, saving: false, message: '', error: '' },
@@ -286,6 +295,7 @@ function show(value, key) {
 }
 
 function showCell(row, key) {
+	if (key === 'project' && row.project_deleted) return `${row.project}（已删除）`
   if (key === 'sample_rates_hz' && row[key]) return `${row[key]} Hz`
   if (key === 'sample_rate_hz') {
     const rate = 1 / row.delta
@@ -328,18 +338,28 @@ async function load(refreshLive = true, background = false, cursors = fileCursor
   }
   try {
     if (target === 'overview') {
-      const [overview, stations, health] = await Promise.allSettled([
-        api('overview', options).then(response => response.json()),
-        api('stations', options).then(response => response.json()),
-        api('ingest/health', { signal: AbortSignal.any([request.signal, AbortSignal.timeout(statusTimeoutMs)]) }).then(response => response.json()),
-      ])
-      if (!request.signal.aborted) {
-        if (overview.status === 'fulfilled') state.overview = overview.value
-        if (stations.status === 'fulfilled') state.stations = stations.value
-        ingestHealthUnavailable.value = health.status === 'rejected'
-        ingestHealth.value = health.status === 'fulfilled' ? health.value : null
-        if (overview.status === 'rejected') throw overview.reason
-      }
+      const read = path => api(path, {
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(statusTimeoutMs)]),
+      }).then(response => response.json())
+      const overview = read('overview').then(data => {
+        if (!request.signal.aborted) state.overview = data
+      }).finally(() => {
+        if (pageRequest === request) busy.value = false
+      })
+      const stations = read('stations').then(data => {
+        if (!request.signal.aborted) state.stations = data
+      })
+      const health = read('ingest/health').then(data => {
+        if (request.signal.aborted) return
+        ingestHealth.value = data
+        ingestHealthUnavailable.value = false
+      }, () => {
+        if (request.signal.aborted) return
+        ingestHealth.value = null
+        ingestHealthUnavailable.value = true
+      })
+      const [result] = await Promise.allSettled([overview, stations, health])
+      if (result.status === 'rejected') throw result.reason
     } else if (target === 'stations') {
       const [stations, stationProjects] = await Promise.all([
         api('stations', options).then(response => response.json()),
@@ -546,6 +566,7 @@ function logout() {
   ingestHealthUnavailable.value = false
   for (const status of Object.values(settingsStatus)) Object.assign(status, { dirty: false, saving: false, message: '', error: '' })
   Object.assign(settingsForm, emptySettingsForm())
+  settingsSection.value = 'runtime'
   savingProject.value = false
   savingProjectStation.value = false
   waveChoices.value = []
@@ -573,20 +594,26 @@ watch(page, name => {
 async function save() {
   if (savingProject.value) return
   const requestSession = session
+  const originalId = form.originalId
   const id = form.id.trim()
   projectFormError.value = ''
-  if (id !== form.originalId && state.projects?.some(project => project.id === id)) {
+  if (id !== originalId && state.projects?.some(project => project.id === id)) {
     projectFormError.value = '项目编号已存在，请使用其他编号。'
     return
   }
   savingProject.value = true
   try {
-    const body = form.originalId
+    const body = originalId
       ? { name: form.name, new_id: id }
       : { name: form.name, create_only: true }
-    await api(`projects/${encodeURIComponent(form.originalId || id)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    await api(`projects/${encodeURIComponent(originalId || id)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
     if (requestSession.signal.aborted) return
-    projectNotice.value = form.originalId ? '项目已更新' : '项目已创建'
+    if (originalId && id !== originalId && fileQuery.value.project === originalId) {
+      fileQuery.value = { ...fileQuery.value, project: id }
+      fileCursors.value = ['']
+      state.files = null
+    }
+    projectNotice.value = originalId ? '项目已更新' : '项目已创建'
     projectSearch.value = ''
     selectedProjectId.value = id
     dialog.value = ''
@@ -691,8 +718,9 @@ async function saveSettings(section) {
     if (requestSession.signal.aborted) return
     if (section === 'mqtt') settingsForm.mqtt_password = ''
     const cacheMessage = result.frame_cache_pending ? '波形缓存容量正在更新。' : result.frame_cache_applied ? '波形缓存容量已生效。' : ''
-    const restartMessage = result.restart_required ? `${cacheMessage ? '其他设置' : '设置'}在服务重启后生效。` : ''
-    Object.assign(status, { dirty: false, message: `已保存。${cacheMessage}${restartMessage}` })
+    const archiveMessage = section === 'storage' ? (result.archive_targets_pending ? '归档位置已提交在线切换。' : result.archive_targets_applied ? '归档位置已生效。' : '') : ''
+    const restartMessage = result.restart_required ? `${cacheMessage || archiveMessage ? '其他设置' : '设置'}在服务重启后生效。` : ''
+    Object.assign(status, { dirty: false, message: `已保存。${cacheMessage}${archiveMessage}${restartMessage}` })
     if (page.value === 'storage') await load()
   } catch (err) {
     if (!requestSession.signal.aborted) status.error = err.message
@@ -701,7 +729,10 @@ async function saveSettings(section) {
   }
 }
 function addArchiveTarget() {
-  settingsForm.archive_targets.push({ id: '', path: '', min_free_gib: 0 })
+  const used = new Set(settingsForm.archive_targets.map(target => target.id.trim().toLowerCase()))
+  let number = 1
+  while (used.has(`nas-${number}`)) number++
+  settingsForm.archive_targets.push({ id: `nas-${number}`, path: '', min_free_gib: 0 })
   markSettingsDirty('storage')
 }
 function removeArchiveTarget(index) {
@@ -717,34 +748,48 @@ function openProject(row, mode = 'project') {
 function toggleWaveChoice(row) {
   if (waveChoiceIDs.value.has(row.id)) {
     waveChoices.value = waveChoices.value.filter(choice => choice.id !== row.id)
-  } else if (waveChoices.value.length < maxWaveRows) {
+  } else {
     waveChoices.value = [...waveChoices.value, row]
   }
 }
 
 function preview(rows) {
   waveRows.value = rows
+  wavePage.value = 1
   dialog.value = 'wave'
-  loadWave()
 }
 
-async function loadWave() {
+async function loadWave(retryID = null) {
+  const offset = (wavePage.value - 1) * wavePageSize
+  const rows = waveRows.value.slice(offset, offset + wavePageSize)
+  const targets = retryID === null ? rows : rows.filter(row => row.id === retryID)
+  if (!targets.length) return
   waveRequest?.abort()
   const request = new AbortController()
   waveRequest = request
   waveLoading.value = true
   waveError.value = ''
-  waveTraces.value = []
+  if (retryID === null) {
+    waveTraces.value = []
+    waveFailures.value = []
+  }
+  const results = new Map([...waveTraces.value, ...waveFailures.value].map(result => [result.row.id, result]))
   const query = new URLSearchParams({ interval_ms: waveInterval.value, sampling: waveSampling.value })
   try {
-    const traces = []
-    for (const row of waveRows.value) {
-      const data = await (await api(`files/${row.id}/waveform?${query}`, { signal: request.signal })).json()
-      traces.push({ ...data, row })
+    for (const row of targets) {
+      try {
+        const data = await (await api(`files/${row.id}/waveform?${query}`, { signal: request.signal })).json()
+        results.set(row.id, { ...data, row })
+      } catch (err) {
+        if (request.signal.aborted) return
+        results.set(row.id, { row, error: err.message })
+      }
     }
-    if (!request.signal.aborted) waveTraces.value = traces
-  } catch (err) {
-    if (!request.signal.aborted) waveError.value = err.message
+    if (!request.signal.aborted) {
+      const ordered = rows.map(row => results.get(row.id)).filter(Boolean)
+      waveTraces.value = ordered.filter(result => 'trace' in result)
+      waveFailures.value = ordered.filter(result => 'error' in result)
+    }
   } finally {
     if (waveRequest === request) {
       waveRequest = null
@@ -766,7 +811,7 @@ async function drawWave() {
       waveChartBox = box
     }
     waveChart.resize()
-    waveChart.draw(waveTraces.value, waveNormalization.value, waveGain.value)
+    waveChart.draw(waveTraces.value, waveNormalization.value, waveGain.value, waveRows.value)
   } catch {
     chartModule = null
     if (waveBox.value === box && dialog.value === 'wave') waveError.value = '波形图加载失败，请重试。'
@@ -782,21 +827,50 @@ watch(dialog, value => {
   if (value === 'wave') return
   waveRequest?.abort()
   waveTraces.value = []
+  waveFailures.value = []
   disposeWaveChart()
 })
-watch([waveInterval, waveSampling], () => {
+watch([dialog, waveRows, wavePage, waveInterval, waveSampling], () => {
   if (dialog.value === 'wave') loadWave()
 })
 watch([waveTraces, waveNormalization, waveGain], drawWave, { flush: 'post' })
-async function download(row) {
+async function saveDownload(path, filename, options) {
   const requestSession = session
   try {
-    const file = await (await api(`files/${row.id}/download`)).blob()
+    const file = await (await api(path, options)).blob()
     if (requestSession.signal.aborted) return
     const url = URL.createObjectURL(file)
-    const link = document.createElement('a'); link.href=url; link.download=row.name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 30_000)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 30_000)
   } catch (err) { if (!requestSession.signal.aborted && page.value === 'files') error.value = err.message }
 }
+
+function download(row) {
+  return saveDownload(`files/${row.id}/download`, row.name)
+}
+
+async function downloadSelected() {
+  const rows = waveChoices.value
+  if (!rows.length || downloadingFiles.value) return
+  downloadingFiles.value = true
+  try {
+    if (rows.length === 1) {
+      await download(rows[0])
+    } else {
+      await saveDownload('files/batch-download', 'SAC-files.zip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: rows.map(row => row.id) }),
+      })
+    }
+  } finally {
+    downloadingFiles.value = false
+  }
+}
+
 const resize = () => { if (waveChart) drawWave() }
 onMounted(() => {
   if (authorization.value) refreshPage()
@@ -896,7 +970,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 {{ ingestHealthUnavailable ? '统计暂不可用' : ingestAlert ? '告警：正在丢弃数据' : ingestStall ? '注意：归档落后' : ingestMissing ? '统计缺失' : ingestLatest.submitted ? '正常' : ingestLatest.minute != null ? '无提交' : '等待统计' }}
               </span>
             </div>
-            <div class="settings-runtime ingest-metrics">
+            <div class="ingest-metrics">
               <div>
                 <div class="metric-label">每分钟提交 / 写入</div>
                 <p>{{ ingestLatest.submitted ?? '—' }} / {{ ingestLatest.written ?? '—' }}</p>
@@ -1027,109 +1101,163 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
           <p v-if="state.overview?.archive_updated" class="online-window">统计更新于 {{ show(state.overview.archive_updated, 'latest') }}</p>
         </article>
         <template v-else-if="page === 'storage'">
-          <div class="settings-grid">
-            <article class="panel settings-storage" aria-labelledby="settings-storage-title">
-              <div class="panel-heading"><h2 id="settings-storage-title">存储</h2></div>
-              <div class="settings-runtime">
-                <div>
-                  <div class="metric-label">运行中本地缓冲</div>
-                  <p>{{ state.storage?.path || '—' }}</p>
-                  <span v-if="state.storage" class="badge" :class="state.storage.accessible ? 'good' : 'offline'">{{ state.storage.accessible ? '可访问' : '不可访问' }}</span>
-                  <p v-if="state.storage?.capacity">可用 {{ size(state.storage.available) }} / {{ size(state.storage.capacity) }}</p>
-                  <span v-if="state.storage?.capacity && state.storage.available < state.storage.capacity / 10" class="badge warning" role="status">本地缓冲空间低于 10%</span>
-                </div>
-                <div>
-                  <div class="metric-label">SAC 归档</div>
-                  <p>{{ state.storage?.files ?? '—' }} 个文件</p>
-                  <p>{{ size(state.storage?.indexed_bytes) }} 已索引</p>
-                </div>
+          <nav class="settings-navigation" aria-label="系统设置分区">
+            <button v-for="[key, label, Icon] in settingsNavigation" :key="key" type="button"
+              :aria-pressed="settingsSection === key" @click="settingsSection = key">
+              <component :is="Icon" aria-hidden="true" />
+              {{ label }}
+              <span v-if="settingsStatus[key]?.dirty" class="settings-unsaved" title="有未保存的更改" aria-label="有未保存的更改"></span>
+            </button>
+          </nav>
+
+          <div v-if="settingsSection === 'runtime'" class="settings-content">
+            <div class="settings-metrics" aria-label="运行摘要">
+              <article class="panel settings-metric">
+                <h2>本地缓冲</h2>
+                <p class="settings-metric-value">{{ size(state.storage?.available) }} <small>可用</small></p>
+                <p class="config-path">{{ state.storage?.path || '—' }}</p>
+                <p v-if="state.storage?.capacity" class="config-path">总容量 {{ size(state.storage.capacity) }}</p>
+                <p v-if="state.storage?.archive_late_window" class="config-path">迟到补写窗口 {{ state.storage.archive_late_window }}</p>
+                <span v-if="state.storage && !state.storage.accessible" class="badge offline">不可访问</span>
+                <span v-else-if="state.storage?.capacity && state.storage.available < state.storage.capacity / 10" class="badge warning">可用空间低于 10%</span>
+              </article>
+              <article class="panel settings-metric">
+                <h2>SAC 文件</h2>
+                <p class="settings-metric-value">{{ cacheCount(state.storage?.files) }} <small>个</small></p>
+                <p class="config-path">已索引 {{ size(state.storage?.indexed_bytes) }}</p>
+                <p class="config-path">到期待封存 {{ cacheCount(state.storage?.pending_archives) }} 路小时波形</p>
+                <p v-if="state.storage?.oldest_pending_hour" class="config-path">最早 {{ show(state.storage.oldest_pending_hour, 'seen') }}</p>
+              </article>
+              <article class="panel settings-metric">
+                <h2>数据库</h2>
+                <p class="settings-metric-value">{{ size(state.storage?.database_bytes) }}</p>
+                <p v-if="state.storage?.database_capacity" class="config-path">所在磁盘 {{ size(state.storage.database_available) }} 可用 / {{ size(state.storage.database_capacity) }}</p>
+                <span v-if="state.storage?.database_low_space" class="badge warning">可用空间低于 10%</span>
+              </article>
+              <article class="panel settings-metric">
+                <h2>MQTT 连接</h2>
+                <span class="badge" :class="mqttIndicator.tone" role="status">
+                  {{ mqttIndicator.detail ? mqttIndicator.text + ' · ' + mqttIndicator.detail : mqttIndicator.text }}
+                </span>
+                <p class="config-path">{{ state.storage?.mqtt_broker || '—' }}</p>
+              </article>
+            </div>
+
+            <section class="panel settings-archive-status" aria-labelledby="settings-target-status-title">
+              <div class="panel-heading settings-section-heading">
+                <h2 id="settings-target-status-title">归档位置运行状态</h2>
+                <ElButton native-type="button" @click="settingsSection = 'storage'">归档设置</ElButton>
               </div>
-              <section v-if="state.storage?.archive_targets?.length" class="table-panel settings-target-status" aria-labelledby="settings-target-status-title">
-                <div class="panel-heading settings-heading">
-                  <h3 id="settings-target-status-title">归档位置运行状态</h3>
-                  <span class="config-path">迟到补写窗口 {{ state.storage.archive_late_window }}</span>
-                </div>
-                <div class="table-scroll"><table>
-                  <thead><tr><th scope="col">位置</th><th scope="col">状态</th><th scope="col">可用空间</th><th scope="col">待转存</th><th scope="col">已转存</th></tr></thead>
-                  <tbody><tr v-for="target in state.storage.archive_targets" :key="target.id">
-                    <td><strong>{{ target.id }}</strong><div class="config-path">{{ target.path }}</div></td>
-                    <td><span class="badge" :class="target.error ? 'offline' : target.checked ? 'good' : ''">{{ target.error ? '转存暂停' : target.checked ? '可用' : '检测中' }}</span>
-                      <div v-if="target.error" class="config-path archive-target-error">{{ target.error }}</div></td>
-                    <td>{{ size(target.checked && target.capacity ? target.available : null) }}</td>
-                    <td>{{ target.counts_ready ? `${target.pending_files} 个 · ${size(target.pending_bytes)}` : '—' }}</td>
-                    <td>{{ target.counts_ready ? `${target.archived_files} 个` : '—' }}</td>
-                  </tr></tbody>
-                </table></div>
-              </section>
-              <form class="interactive-form settings-form" @submit.prevent="saveSettings('storage')">
-                <fieldset class="settings-edit-fields" :disabled="settingsStatus.storage.saving">
-                  <label>本地缓冲路径<ElInput v-model="settingsForm.storage" aria-label="本地缓冲路径" @input="markSettingsDirty('storage')" /></label>
-                  <label>波形缓存容量（MiB）<ElInput v-model="settingsForm.frame_cache_mib" aria-label="波形缓存容量（MiB）" type="number" min="1" step="1" required @input="markSettingsDirty('storage')" /></label>
-                  <fieldset class="archive-target-settings">
-                    <legend>归档位置</legend>
-                    <p class="settings-note">添加服务器可访问的本地目录或 NAS 路径。超过迟到补写窗口后，封存的 MQTT SAC 才会转存。移除位置会停止向该路径转存，已有记录仍从原路径读取。</p>
-                    <label>迟到补写窗口<ElInput v-model="settingsForm.archive_late_window" aria-label="迟到补写窗口" placeholder="例如 24h" @input="markSettingsDirty('storage')" /></label>
-                    <p class="settings-note">超过窗口的迟到报文将不再补写。请按允许的补传时长设置。</p>
-                    <div v-for="(target, index) in settingsForm.archive_targets" :key="index" class="archive-target-fields">
-                      <label>位置编号<ElInput v-model="target.id" :aria-label="`位置 ${index + 1} 编号`" placeholder="nas-1" @input="markSettingsDirty('storage')" /></label>
-                      <label>路径<ElInput v-model="target.path" :aria-label="`位置 ${index + 1} 路径`" placeholder="服务器上的绝对路径" @input="markSettingsDirty('storage')" /></label>
-                      <label>最低剩余 GiB<ElInput v-model.number="target.min_free_gib" :aria-label="`位置 ${index + 1} 最低剩余空间`" type="number" min="0" step="1" @input="markSettingsDirty('storage')" /></label>
-                      <ElButton native-type="button" @click="removeArchiveTarget(index)">移除</ElButton>
+              <p v-if="state.storage?.archive_targets_pending" class="settings-switch-status" role="status">归档位置正在切换，当前转存批次结束后生效。</p>
+              <div v-if="state.storage?.archive_targets?.length" class="settings-archive-cards">
+                <article v-for="target in state.storage.archive_targets" :key="target.id" class="settings-archive-card">
+                  <header>
+                    <h3>{{ target.id }}</h3>
+                    <span class="badge" :class="target.error ? 'offline' : target.phase === 'processing' || target.checked ? 'good' : ''">
+                      {{ archivePhases[target.phase] || (target.error ? '待重试' : target.checked ? '可用' : '检测中') }}
+                    </span>
+                  </header>
+                  <p class="config-path">{{ target.path }}</p>
+                  <p v-if="target.error" class="settings-archive-error">{{ target.error }}</p>
+                  <dl class="settings-archive-metrics">
+                    <div>
+                      <dt>可用空间</dt>
+                      <dd>{{ size(target.capacity ? target.available : null) }}</dd>
+                      <dd v-if="target.capacity" class="config-path">总容量 {{ size(target.capacity) }}</dd>
                     </div>
-                    <ElButton native-type="button" :disabled="!state.settings || settingsForm.archive_targets.length >= 32" @click="addArchiveTarget">添加归档位置</ElButton>
-                  </fieldset>
-                </fieldset>
-                <div class="settings-actions">
-                  <p v-if="settingsStatus.storage.error" class="failure" role="alert">{{ settingsStatus.storage.error }}</p>
-                  <p v-else-if="settingsStatus.storage.message" class="success-note" role="status">{{ settingsStatus.storage.message }}</p>
-                  <ElButton type="primary" native-type="submit" :loading="settingsStatus.storage.saving" :disabled="!state.settings || !settingsStatus.storage.dirty">保存存储设置</ElButton>
-                </div>
-              </form>
-            </article>
-
-            <article class="panel" aria-labelledby="settings-mqtt-title">
-              <div class="panel-heading"><h2 id="settings-mqtt-title">MQTT</h2></div>
-              <div class="settings-runtime">
-                <div>
-                  <div class="metric-label">运行中 Broker</div>
-                  <p>{{ state.storage?.mqtt_broker || '—' }}</p>
-                  <span class="badge" :class="mqttIndicator.tone" role="status">
-                    {{ mqttIndicator.detail ? `${mqttIndicator.text} · ${mqttIndicator.detail}` : mqttIndicator.text }}
-                  </span>
-                </div>
+                    <div>
+                      <dt>待转存</dt>
+                      <dd>{{ target.counts_ready ? cacheCount(target.pending_files) + ' 个' : '—' }}</dd>
+                      <dd v-if="target.counts_ready" class="config-path">{{ size(target.pending_bytes) }}</dd>
+                    </div>
+                    <div>
+                      <dt>已转存</dt>
+                      <dd>{{ target.counts_ready ? cacheCount(target.archived_files) + ' 个' : '—' }}</dd>
+                      <dd v-if="target.counts_ready" class="config-path">{{ size(target.archived_bytes) }}</dd>
+                    </div>
+                  </dl>
+                  <p v-if="target.counts_ready && target.cleanup_pending_files" class="config-path">{{ target.cleanup_pending_files }} 个本地副本待清理</p>
+                  <details class="settings-archive-details">
+                    <summary>运行详情</summary>
+                    <dl>
+                      <dt>最低保留空间</dt><dd>{{ target.min_free_gib ?? 0 }} GiB</dd>
+                      <dt>最近检查</dt><dd>{{ show(target.last_check_at, 'seen') }}</dd>
+                      <dt>下次检查</dt><dd>{{ show(target.next_check_at, 'seen') }}</dd>
+                      <dt>最近转存</dt><dd>{{ show(target.last_moved_at, 'seen') }}</dd>
+                      <dt>最近一轮转存</dt><dd>{{ target.last_check_at ? target.last_batch + ' 个' : '—' }}</dd>
+                    </dl>
+                    <p class="config-path">以上时间均为北京时间。</p>
+                  </details>
+                </article>
               </div>
-              <form class="interactive-form settings-form" @submit.prevent="saveSettings('mqtt')">
-                <fieldset class="settings-edit-fields" :disabled="settingsStatus.mqtt.saving">
-                  <label>MQTT Broker<ElInput v-model="settingsForm.mqtt_broker" aria-label="MQTT Broker" placeholder="tcp://192.168.1.119:1885" @input="markSettingsDirty('mqtt')" /></label>
-                  <label>MQTT 用户名<ElInput v-model="settingsForm.mqtt_username" aria-label="MQTT 用户名" autocomplete="username" @input="markSettingsDirty('mqtt')" /></label>
-                  <label>MQTT 密码<ElInput v-model="settingsForm.mqtt_password" aria-label="MQTT 密码" type="password" show-password autocomplete="new-password" placeholder="留空使用已保存的密码" @input="markSettingsDirty('mqtt')" /></label>
-                  <label>MQTT 主题过滤器（每行一个）<textarea v-model="settingsForm.topics" rows="4" aria-label="MQTT 主题过滤器" @input="markSettingsDirty('mqtt')"></textarea></label>
-                </fieldset>
-                <div class="settings-actions">
-                  <p v-if="settingsStatus.mqtt.error" class="failure" role="alert">{{ settingsStatus.mqtt.error }}</p>
-                  <p v-else-if="settingsStatus.mqtt.message" class="success-note" role="status">{{ settingsStatus.mqtt.message }}</p>
-                  <ElButton type="primary" native-type="submit" :loading="settingsStatus.mqtt.saving" :disabled="!state.settings || !settingsStatus.mqtt.dirty">保存 MQTT 设置</ElButton>
-                </div>
-              </form>
-            </article>
-
-            <article class="panel" aria-labelledby="settings-db-title">
-              <div class="panel-heading"><h2 id="settings-db-title">数据库与封存</h2></div>
-              <div class="settings-runtime">
-                <div>
-                  <div class="metric-label">SQLite 占用</div>
-                  <p>{{ size(state.storage?.database_bytes) }}</p>
-                  <p v-if="state.storage?.database_capacity">可用 {{ size(state.storage.database_available) }} / {{ size(state.storage.database_capacity) }}</p>
-                  <span v-if="state.storage?.database_low_space" class="badge warning" role="alert">本地磁盘可用空间低于 10%</span>
-                </div>
-                <div>
-                  <div class="metric-label">到期待封存</div>
-                  <p>{{ state.storage?.pending_archives ?? '—' }} 路小时波形</p>
-                  <p v-if="state.storage?.oldest_pending_hour">最早 {{ show(state.storage.oldest_pending_hour, 'seen') }}</p>
-                </div>
-              </div>
-            </article>
+              <p v-else class="panel-empty">{{ state.storage ? '暂无运行中的归档位置。' : refreshError ? '归档运行状态暂不可用。' : '正在读取归档运行状态…' }}</p>
+            </section>
           </div>
+
+          <form v-else-if="settingsSection === 'storage'" class="panel settings-config interactive-form" @submit.prevent="saveSettings('storage')">
+            <section aria-labelledby="settings-buffer-title">
+              <div class="panel-heading"><h2 id="settings-buffer-title">本地采集</h2></div>
+              <fieldset class="settings-edit-fields settings-buffer-fields" :disabled="settingsStatus.storage.saving">
+                <label>本地缓冲路径
+                  <ElInput v-model="settingsForm.storage" aria-label="本地缓冲路径" @input="markSettingsDirty('storage')" />
+                  <span class="settings-note">重启服务后使用新路径。</span>
+                </label>
+                <label>波形缓存容量（MiB）
+                  <ElInput v-model="settingsForm.frame_cache_mib" aria-label="波形缓存容量（MiB）" type="number" min="1" step="1" required @input="markSettingsDirty('storage')" />
+                  <span class="settings-note">保存后在线调整内存容量。</span>
+                </label>
+                <label>迟到补写窗口
+                  <ElInput v-model="settingsForm.archive_late_window" aria-label="迟到补写窗口" placeholder="例如 24h" @input="markSettingsDirty('storage')" />
+                  <span class="settings-note">所有 MQTT 台站共用，重启服务后生效。</span>
+                </label>
+              </fieldset>
+            </section>
+            <section aria-labelledby="settings-archive-title">
+              <div class="panel-heading settings-section-heading">
+                <div>
+                  <h2 id="settings-archive-title">归档位置</h2>
+                  <p class="settings-note">保存后在线切换归档位置，已转存的文件仍从原位置读取。</p>
+                </div>
+                <ElButton native-type="button" :icon="Plus" :disabled="!state.settings || settingsStatus.storage.saving || settingsForm.archive_targets.length >= 32"
+                  @click="addArchiveTarget">添加归档位置</ElButton>
+              </div>
+              <fieldset class="settings-edit-fields settings-target-form" :disabled="settingsStatus.storage.saving">
+                <p v-if="!settingsForm.archive_targets.length" class="settings-note">暂无已配置的归档位置。</p>
+                <div v-for="(target, index) in settingsForm.archive_targets" :key="index" class="archive-target-fields">
+                  <label>位置编号<ElInput v-model="target.id" :aria-label="'位置 ' + (index + 1) + ' 编号'" @input="markSettingsDirty('storage')" /></label>
+                  <label>路径<ElInput v-model="target.path" :aria-label="'位置 ' + (index + 1) + ' 路径'" placeholder="服务器上的绝对路径" @input="markSettingsDirty('storage')" /></label>
+                  <label>最低剩余 GiB<ElInput v-model.number="target.min_free_gib" :aria-label="'位置 ' + (index + 1) + ' 最低剩余空间'" type="number" min="0" step="1" @input="markSettingsDirty('storage')" /></label>
+                  <ElButton native-type="button" @click="removeArchiveTarget(index)">移除</ElButton>
+                </div>
+                <p v-if="settingsForm.archive_targets.length" class="settings-note">编号以英文字母或数字开头，可含短横线和下划线，最多 64 位，大小写视为相同。</p>
+              </fieldset>
+            </section>
+            <div class="settings-actions">
+              <p v-if="settingsStatus.storage.error" class="failure" role="alert">{{ settingsStatus.storage.error }}</p>
+              <p v-else-if="settingsStatus.storage.message" class="success-note" role="status">{{ settingsStatus.storage.message }}</p>
+              <ElButton type="primary" native-type="submit" :loading="settingsStatus.storage.saving" :disabled="!state.settings || !settingsStatus.storage.dirty">保存存储设置</ElButton>
+            </div>
+          </form>
+
+          <form v-else class="panel settings-config interactive-form" aria-labelledby="settings-mqtt-title" @submit.prevent="saveSettings('mqtt')">
+            <div class="panel-heading settings-section-heading">
+              <div>
+                <h2 id="settings-mqtt-title">MQTT 连接与订阅</h2>
+                <p class="settings-note">连接和订阅设置保存后，在服务重启时生效。</p>
+              </div>
+            </div>
+            <fieldset class="settings-edit-fields settings-mqtt-fields" :disabled="settingsStatus.mqtt.saving">
+              <label class="settings-field-wide">MQTT Broker<ElInput v-model="settingsForm.mqtt_broker" aria-label="MQTT Broker" placeholder="tcp://192.168.1.119:1885" @input="markSettingsDirty('mqtt')" /></label>
+              <label>MQTT 用户名<ElInput v-model="settingsForm.mqtt_username" aria-label="MQTT 用户名" autocomplete="username" @input="markSettingsDirty('mqtt')" /></label>
+              <label>MQTT 密码<ElInput v-model="settingsForm.mqtt_password" aria-label="MQTT 密码" type="password" show-password autocomplete="new-password" placeholder="留空使用已保存的密码" @input="markSettingsDirty('mqtt')" /></label>
+              <label class="settings-field-wide">MQTT 主题过滤器（每行一个）<textarea v-model="settingsForm.topics" rows="4" aria-label="MQTT 主题过滤器（每行一个）" @input="markSettingsDirty('mqtt')"></textarea></label>
+            </fieldset>
+            <div class="settings-actions">
+              <p v-if="settingsStatus.mqtt.error" class="failure" role="alert">{{ settingsStatus.mqtt.error }}</p>
+              <p v-else-if="settingsStatus.mqtt.message" class="success-note" role="status">{{ settingsStatus.mqtt.message }}</p>
+              <ElButton type="primary" native-type="submit" :loading="settingsStatus.mqtt.saving" :disabled="!state.settings || !settingsStatus.mqtt.dirty">保存 MQTT 设置</ElButton>
+            </div>
+          </form>
         </template>
         <template v-else-if="page === 'projects'">
           <p v-if="projectNotice" class="project-notice" role="status"><CircleCheck aria-hidden="true" />{{ projectNotice }}</p>
@@ -1270,20 +1398,53 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             </label>
             <ElInput v-model="filter" aria-label="搜索文件" placeholder="按文件名或台站搜索" clearable />
             <ElButton type="primary" native-type="submit" :disabled="busy">搜索</ElButton>
-            <ElButton native-type="button" :disabled="waveChoices.length < 2" @click="preview(waveChoices)">对比波形<span v-if="waveChoices.length">（{{ waveChoices.length }}/{{ maxWaveRows }}）</span></ElButton>
+            <div class="file-batch-actions">
+              <ElButton native-type="button" :type="canCompareWaves ? 'primary' : undefined" :disabled="!canCompareWaves" @click="preview(waveChoices)">对比波形<span v-if="waveChoices.length">（{{ waveChoices.length }}）</span></ElButton>
+              <ElButton native-type="button" :type="waveChoices.length ? 'primary' : undefined" :icon="Download" :disabled="!waveChoices.length" :loading="downloadingFiles" @click="downloadSelected">批量下载</ElButton>
+            </div>
           </form>
           <div v-if="page === 'files' && fileQuery.project" class="project-file-filter">
             <span class="badge">项目 {{ fileQuery.project }}</span>
             <button class="link" @click="showProjectFiles('')">查看全部项目</button>
           </div>
-          <div class="table-scroll"><table><thead><tr><th v-for="[key,label] in columns[page]" :key="key" scope="col">{{ label }}</th><th v-if="page === 'files'" scope="col">操作</th></tr></thead>
-          <tbody><tr v-for="(row,i) in rows" :key="page === 'stations' ? stationKey(row) : row.id ?? i">
-          <td v-for="[key] in columns[page]" :key="key">
-            <span v-if="key === 'status' && row.status" class="badge" :class="{ good: row.status === 'online' }">{{ row.status === 'online' ? '在线' : '离线' }}</span>
-            <template v-else>{{ showCell(row,key) }}</template>
-          </td>
-          <td v-if="page==='files'"><div class="actions"><input class="wave-choice" type="checkbox" :aria-label="`选择 ${row.name} 对比波形`" :checked="waveChoiceIDs.has(row.id)" :disabled="!waveChoiceIDs.has(row.id) && waveChoices.length >= maxWaveRows" @change="toggleWaveChoice(row)" /><button class="link" @click="preview([row])">波形</button><button class="link" @click="download(row)">下载</button></div></td>
-          </tr><tr v-if="!rows.length"><td :colspan="columns[page].length + (page === 'stations' ? 0 : 1)" class="empty">{{ busy ? '加载中…' : '暂无记录' }}</td></tr></tbody></table></div>
+          <div class="table-scroll" :class="{ 'file-table': page === 'files' }"
+            :tabindex="page === 'files' ? 0 : undefined" :role="page === 'files' ? 'region' : undefined"
+            :aria-label="page === 'files' ? 'SAC 文件表格' : undefined">
+            <table>
+              <thead>
+                <tr>
+                  <th v-for="[key, label] in columns[page]" :key="key" scope="col">{{ label }}</th>
+                  <th v-if="page === 'files'" class="file-actions-cell" scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(row, i) in rows" :key="page === 'stations' ? stationKey(row) : row.id ?? i">
+                  <td v-for="[key] in columns[page]" :key="key">
+                    <span v-if="key === 'status' && row.status" class="badge" :class="{ good: row.status === 'online' }">{{ row.status === 'online' ? '在线' : '离线' }}</span>
+                    <template v-else>{{ showCell(row, key) }}</template>
+                  </td>
+                  <td v-if="page === 'files'" class="file-actions-cell">
+                    <div class="file-actions">
+                      <label class="file-action file-choice" data-tooltip="选择文件">
+                        <input type="checkbox" :aria-label="`选择 ${row.name}`"
+                          :checked="waveChoiceIDs.has(row.id)" @change="toggleWaveChoice(row)" />
+                        <span class="file-choice-mark" aria-hidden="true"><Check /></span>
+                      </label>
+                      <button type="button" class="file-action" aria-label="查看波形" @click="preview([row])">
+                        <DataLine aria-hidden="true" />
+                      </button>
+                      <button type="button" class="file-action" aria-label="数据下载" @click="download(row)">
+                        <Download aria-hidden="true" />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="!rows.length">
+                  <td :colspan="columns[page].length + (page === 'files' ? 1 : 0)" class="empty">{{ busy ? '加载中…' : '暂无记录' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
           <footer v-if="page === 'files' || page === 'stations'" class="pagination">
             <div class="page-size">
               <span>每页显示</span>
@@ -1309,7 +1470,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
       </section>
     </main>
     <ElDialog v-if="dialogMounted" class="console-dialog" :class="{ 'wave-dialog': dialog === 'wave' }"
-      :model-value="!!dialog" :title="dialog==='wave'?'SAC 波形（北京时间）':dialog==='project-delete'?'删除项目':form.originalId?'编辑项目':'新增项目'"
+      :model-value="!!dialog" :title="dialogTitle"
       :width="dialog==='wave'?'min(96vw, 1500px)':'min(480px, 94vw)'" :align-center="dialog === 'wave'" append-to-body
       :show-close="!savingProject" :close-on-click-modal="!savingProject" :close-on-press-escape="!savingProject"
       @update:model-value="value => { if (!value && !savingProject) dialog = '' }" @opened="drawWave">
@@ -1317,7 +1478,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
         <div class="wave-controls">
           <div class="wave-control-group" role="group" aria-label="归一化">
             <button type="button" :aria-pressed="waveNormalization==='station'" @click="waveNormalization='station'">单台归一化</button>
-            <button type="button" :aria-pressed="waveNormalization==='global'" @click="waveNormalization='global'">全局归一化</button>
+            <button type="button" :aria-pressed="waveNormalization==='global'" @click="waveNormalization='global'">{{ wavePageCount > 1 ? '本页统一归一化' : '全局归一化' }}</button>
           </div>
           <div class="wave-control-group" role="group" aria-label="幅值倍数">
             <span>幅值倍数</span><button type="button" aria-label="减小幅值倍数" :disabled="waveGain<=0.25" @click="waveGain-=0.25">−</button><output aria-live="polite">{{ waveGain }}</output><button type="button" aria-label="增大幅值倍数" :disabled="waveGain>=8" @click="waveGain+=0.25">+</button>
@@ -1326,10 +1487,25 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
           <label>降采样方式 <select v-model="waveSampling"><option value="decimate">抽取法降采样</option><option value="extrema">峰值保留</option></select></label>
           <span v-if="effectiveIntervals.some(interval => Math.abs(interval - waveInterval) > 0.05)" class="wave-interval">实际间隔 {{ effectiveIntervals.join(' / ') }} ms</span>
         </div>
-        <div class="wave-panel" :aria-busy="waveLoading">
-          <div ref="waveBox" class="wave-chart" role="img" aria-label="SAC 波形图，北京时间横轴" :style="{ visibility: waveLoading || waveError ? 'hidden' : 'visible' }"></div>
-          <p v-if="waveLoading" class="wave-status" role="status">正在读取 SAC 波形…</p>
-          <div v-else-if="waveError" class="wave-status" role="alert"><p>{{ waveError }}</p><button class="link" @click="loadWave">重试</button></div>
+        <div v-if="wavePageCount > 1" class="wave-controls" role="group" aria-label="波形分页">
+          <button type="button" :disabled="wavePage === 1" @click="wavePage--">上一页</button>
+          <span role="status">第 {{ wavePage }} / {{ wavePageCount }} 页 · {{ waveRows.length }} 条波形</span>
+          <button type="button" :disabled="wavePage === wavePageCount" @click="wavePage++">下一页</button>
+        </div>
+        <div v-if="waveFailures.length" class="failure wave-file-errors" role="alert">
+          <p>{{ waveFailures.length }} 个文件读取失败</p>
+          <ul>
+            <li v-for="{ row, error: message } in waveFailures" :key="row.id">
+              {{ row.name }}（{{ message }}）
+              <button type="button" class="link" :aria-label="`重试读取 ${row.name}`"
+                :disabled="waveLoading" @click="loadWave(row.id)">重试</button>
+            </li>
+          </ul>
+        </div>
+        <div v-show="waveLoading || waveTraces.length || waveError" class="wave-panel" :aria-busy="waveLoading">
+          <div ref="waveBox" class="wave-chart" role="img" aria-label="SAC 波形图，北京时间横轴" :style="{ visibility: !waveTraces.length || waveError ? 'hidden' : 'visible' }"></div>
+          <p v-if="waveLoading && !waveTraces.length" class="wave-status" role="status">正在读取 SAC 波形…</p>
+          <div v-else-if="waveError" class="wave-status" role="alert"><p>{{ waveError }}</p><button class="link" @click="loadWave()">重试</button></div>
         </div>
       </template>
       <div v-else-if="dialog==='project-delete'" class="interactive-form">

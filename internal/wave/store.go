@@ -91,9 +91,10 @@ type deferredRaw struct {
 	payload                      []byte
 	received                     time.Time
 	receipts                     int
+	overflow                     bool
 }
 
-func (s *segment) deferRaw(item message, station Station, received time.Time) {
+func (s *segment) deferRaw(item message, station Station, received time.Time) string {
 	// The prefixed and unprefixed feeds can carry the same packet.
 	key := sha256.Sum256(append([]byte(station.identity()+"\x00"), item.payload...))
 	digest := hex.EncodeToString(key[:])
@@ -102,11 +103,12 @@ func (s *segment) deferRaw(item message, station Station, received time.Time) {
 	}
 	if index, exists := s.rawDigests[digest]; exists {
 		s.Deferred[index].receipts++
-		return
+		return digest
 	}
 	s.rawDigests[digest] = len(s.Deferred)
 	s.Deferred = append(s.Deferred, deferredRaw{digest: digest, topic: item.topic, payload: item.payload, received: received, receipts: 1})
 	s.bytes += len(item.payload)
+	return digest
 }
 
 func newSegment() *segment {

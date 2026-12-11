@@ -74,10 +74,16 @@ func NormalizeArchiveTargets(storage string, targets []ArchiveTarget) ([]Archive
 	normalized := make([]ArchiveTarget, 0, len(targets))
 	ids := make(map[string]bool, len(targets))
 	paths := []string{storage}
-	for _, target := range targets {
+	for i, target := range targets {
 		target.ID = strings.TrimSpace(target.ID)
-		if !protocol.ValidName(target.ID) || ids[strings.ToLower(target.ID)] {
-			return nil, fmt.Errorf("归档位置编号无效或重复：%q", target.ID)
+		idKey := strings.ToLower(target.ID)
+		switch {
+		case target.ID == "":
+			return nil, fmt.Errorf("请填写第 %d 个归档位置的编号，例如 nas-1", i+1)
+		case !protocol.ValidName(target.ID):
+			return nil, fmt.Errorf("第 %d 个归档位置的编号 %q 格式无效，须以英文字母或数字开头，仅可使用英文字母、数字、短横线和下划线，最多 64 位", i+1, target.ID)
+		case ids[idKey]:
+			return nil, fmt.Errorf("第 %d 个归档位置的编号 %q 重复，大小写视为相同", i+1, target.ID)
 		}
 		target.Path = strings.TrimSpace(target.Path)
 		if !filepath.IsAbs(target.Path) {
@@ -92,7 +98,7 @@ func NormalizeArchiveTargets(storage string, targets []ArchiveTarget) ([]Archive
 				return nil, fmt.Errorf("归档位置 %s 与本地缓冲或其他归档路径重叠", target.ID)
 			}
 		}
-		ids[strings.ToLower(target.ID)] = true
+		ids[idKey] = true
 		paths = append(paths, target.Path)
 		normalized = append(normalized, target)
 	}

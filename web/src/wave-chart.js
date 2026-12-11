@@ -18,15 +18,24 @@ export function createWaveChart(box) {
   return {
     resize: () => chart.resize(),
     dispose: () => chart.dispose(),
-    draw(traces, normalization, gain) {
-      const first = Math.min(...traces.map(({ header }) => Date.parse(header.start)))
-      const span = Math.max(1, ...traces.map(({ header }) =>
-        Math.round(Date.parse(header.start) - first + header.points * header.delta * 1000)))
+    draw(traces, normalization, gain, rows) {
+      let first = Math.min(...traces.map(({ header }) => Date.parse(header.start)))
+      let last = Math.max(...traces.map(({ header }) => Date.parse(header.start) + header.points * header.delta * 1000))
+      for (const { start, points, delta } of rows) {
+        const from = Date.parse(start)
+        const to = from + points * delta * 1000
+        if (Number.isFinite(to) && to > from) {
+          first = Math.min(first, from)
+          last = Math.max(last, to)
+        }
+      }
+      const span = Math.max(1, Math.round(last - first))
       const globalPeak = Math.max(...traces.map(({ trace }) => trace.peak))
       const tick = span === 3600000 && box.clientWidth >= 750 ? 360000 : undefined
       const grid = [], xAxis = [], yAxis = [], series = [], graphic = []
       const height = Math.max(1, box.clientHeight - 36)
       const rowHeight = height / traces.length
+      const labelWidth = traces.length > 1 ? 94 : 77
 
       traces.forEach(({ header, trace, row }, index) => {
         const top = 5 + index * rowHeight
@@ -47,7 +56,7 @@ export function createWaveChart(box) {
           return [time, (trace.values[i] - trace.mean) * scale]
         })
 
-        grid.push({ left: 37, right: traces.length > 1 ? 105 : 86, top, height: rowHeight - 7 })
+        grid.push({ left: 37, right: labelWidth + (traces.length > 1 ? 18 : 9), top, height: rowHeight - 7 })
         xAxis.push({
           gridIndex: index, type: 'value', min: 0, max: span, interval: tick,
           splitNumber: box.clientWidth < 600 ? 4 : 10, splitLine: { show: false },
@@ -71,7 +80,7 @@ export function createWaveChart(box) {
         graphic.push({
           type: 'text', right: 5, top: top + (rowHeight - 7) / 2 - 6, silent: true,
           style: { text: Number.isFinite(missingPercent) ? `${label}\n缺失 ${missingPercent.toFixed(2)}%` : label,
-            fill: '#334155', font: '11px sans-serif', lineHeight: 16, width: 77, overflow: 'truncate' },
+            fill: '#334155', font: '11px sans-serif', lineHeight: 16, width: labelWidth, overflow: 'truncate' },
         })
       })
 

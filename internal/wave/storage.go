@@ -9,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
+	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -22,9 +25,26 @@ func ArchiveCutoff(now time.Time, maxPast time.Duration) int64 {
 
 const archiveBatchSize = 24
 
+var errArchiveCandidate = errors.New("暂时无法归档 SAC 文件")
+
+type archiveTargetKey struct {
+	id, root    string
+	slot, count int
+}
+
+type archiveScan struct {
+	mu     sync.Mutex
+	cursor directHourCursor
+}
+
+// ResetArchiveScans drops cursors after the old archive workers have stopped.
+func (c *Collector) ResetArchiveScans() {
+	c.archive.storageScans.Clear()
+}
+
 type archiveTransfer struct {
-	id, base, relative   string
-	hour, size, received int64
+	id, base, relative          string
+	rowID, hour, size, received int64
 }
 
 type retainedArchive struct {
@@ -65,77 +85,90 @@ func ArchiveBacklogs(ctx context.Context, db *sql.DB, project string, cutoff int
 	return result, rows.Err()
 }
 
-// ArchiveTo copies only closed hours beyond the late-data window. Each target
-// runs independently and never holds a write transaction while using the NAS.
-func (c *Collector) ArchiveTo(ctx context.Context, serverID, targetID, targetPath string, slot, count int, usable uint64) (int, error) {
+// ArchiveTo copies one page of closed hours beyond the late-data window. A
+// complete, full page means the caller can continue from the saved cursor.
+func (c *Collector) ArchiveTo(ctx context.Context, targetID, targetPath string, slot, count int, usable uint64) (moved int, more bool, err error) {
 	if c.BacklogBytes() >= backlogBusyBytes {
-		return 0, nil
+		return 0, false, nil
 	}
 	a := c.archive
+	scanKey := archiveTargetKey{targetID, targetPath, slot, count}
+	value, _ := a.storageScans.LoadOrStore(scanKey, &archiveScan{})
+	scan := value.(*archiveScan)
+	scan.mu.Lock()
+	defer scan.mu.Unlock()
 	local, err := os.OpenRoot(a.storage)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer local.Close()
 	target, err := os.OpenRoot(targetPath)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer target.Close()
 	localInfo, err := local.Stat(".")
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	targetInfo, err := target.Stat(".")
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if os.SameFile(localInfo, targetInfo) {
-		return 0, errors.New("归档位置与本地缓冲指向同一目录")
+		return 0, false, errors.New("归档位置与本地缓冲指向同一目录")
 	}
 	if err := a.checkArchiveRoot(ctx, target, targetPath); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	cleanupErr := a.retryArchiveCleanup(ctx, local, target, targetID, targetPath)
-	rows, err := a.reader.QueryContext(ctx, `SELECT f.id,d.relative,f.relative,d.hour,f.size,f.received`+
-		archiveCandidates+` AND d.rowid % ?3=?4 ORDER BY d.hour,d.rowid LIMIT ?5`,
-		a.project, ArchiveCutoff(time.Now(), c.maxPast), count, slot, archiveBatchSize)
+	cursor := scan.cursor
+	if cursor.rowID == 0 {
+		cursor.hour = math.MinInt64
+	}
+	rows, err := a.reader.QueryContext(ctx, `SELECT f.id,d.relative,f.relative,d.rowid,d.hour,f.size,f.received`+
+		archiveCandidates+` AND d.rowid % ?3=?4 AND (d.hour,d.rowid)>(?5,?6) ORDER BY d.hour,d.rowid LIMIT ?7`,
+		a.project, ArchiveCutoff(time.Now(), c.maxPast), count, slot, cursor.hour, cursor.rowID, archiveBatchSize)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	var files []archiveTransfer
 	for rows.Next() {
 		var file archiveTransfer
-		if err := rows.Scan(&file.id, &file.base, &file.relative, &file.hour, &file.size, &file.received); err != nil {
+		if err := rows.Scan(&file.id, &file.base, &file.relative, &file.rowID, &file.hour, &file.size, &file.received); err != nil {
 			rows.Close()
-			return 0, err
+			return 0, false, err
 		}
 		files = append(files, file)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	moved := 0
 	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return moved, false, errors.Join(cleanupErr, err)
+		}
 		if c.BacklogBytes() >= backlogBusyBytes {
-			return moved, cleanupErr
+			return moved, false, cleanupErr
 		}
-		if file.size <= 0 || uint64(file.size) > usable {
-			return moved, errors.Join(cleanupErr, errors.New("归档位置可写空间不足"))
-		}
-		ok, err := a.archiveTrace(ctx, local, target, serverID, targetID, targetPath, file)
+		ok, err := a.archiveTrace(ctx, local, target, targetID, targetPath, file, usable)
 		if ok {
 			moved++
 			usable -= uint64(file.size)
 		}
 		if err != nil {
-			if !ok {
-				return moved, errors.Join(cleanupErr, err)
+			if !ok && !errors.Is(err, errArchiveCandidate) {
+				return moved, false, errors.Join(cleanupErr, err)
 			}
 			cleanupErr = errors.Join(cleanupErr, err)
 		}
+		// Retry skipped files after scanning the rest of this target's queue.
+		scan.cursor = directHourCursor{file.hour, file.rowID}
 	}
-	return moved, cleanupErr
+	if len(files) < archiveBatchSize {
+		scan.cursor = directHourCursor{}
+	}
+	return moved, len(files) == archiveBatchSize, cleanupErr
 }
 
 func (a *Archive) checkArchiveRoot(ctx context.Context, target *os.Root, targetPath string) error {
@@ -178,27 +211,38 @@ func (a *Archive) checkArchiveRoot(ctx context.Context, target *os.Root, targetP
 	return err
 }
 
-func (a *Archive) archiveTrace(ctx context.Context, local, target *os.Root, serverID, targetID, targetPath string, file archiveTransfer) (bool, error) {
+func (a *Archive) archiveTrace(ctx context.Context, local, target *os.Root, targetID, targetPath string, file archiveTransfer, usable uint64) (bool, error) {
+	info, err := local.Lstat(file.relative)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("%w %s: %w", errArchiveCandidate, file.relative, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() != file.size {
+		return false, fmt.Errorf("%w %s: 需要普通文件，预期 %d 字节，实际 %d 字节", errArchiveCandidate, file.relative, file.size, info.Size())
+	}
+	if uint64(file.size) > usable {
+		return false, fmt.Errorf("%w %s: 归档位置可写空间不足", errArchiveCandidate, file.relative)
+	}
 	source, err := local.Open(file.relative)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("%w %s: %w", errArchiveCandidate, file.relative, err)
 	}
-	info, err := source.Stat()
+	opened, err := source.Stat()
 	if err != nil {
 		source.Close()
-		return false, err
+		return false, fmt.Errorf("%w %s: %w", errArchiveCandidate, file.relative, err)
 	}
-	if !info.Mode().IsRegular() || info.Size() != file.size {
+	if !os.SameFile(info, opened) || opened.Size() != file.size || !opened.ModTime().Equal(info.ModTime()) {
 		source.Close()
 		return false, nil
 	}
-	dir := path.Join("sac-archive", serverID, a.project, path.Dir(file.relative))
-	dest, digest, err := publishSACCopy(ctx, source, target, dir, file.id, file.size, "", func(digest string) string {
-		return file.id + "-" + digest + ".sac"
-	})
+	dest := filepath.ToSlash(file.relative)
+	digest, err := publishSACCopy(ctx, source, target, dest, file.size, "")
 	source.Close()
 	if err != nil {
 		return false, err
@@ -329,9 +373,7 @@ func (a *Archive) restoreMovedTrace(ctx context.Context, local *os.Root, id, rel
 		return err
 	}
 	defer source.Close()
-	_, _, err = publishSACCopy(ctx, source, local, path.Dir(relative), id, file.size, file.digest, func(string) string {
-		return path.Base(relative)
-	})
+	_, err = publishSACCopy(ctx, source, local, relative, file.size, file.digest)
 	return err
 }
 
@@ -347,22 +389,54 @@ func (r cancellableSACReader) Read(data []byte) (int, error) {
 	return r.Reader.Read(data)
 }
 
-func publishSACCopy(ctx context.Context, source io.Reader, target *os.Root, dir, id string, size int64, expected string, filename func(string) string) (string, string, error) {
+func publishSACCopy(ctx context.Context, source io.ReadSeeker, target *os.Root, dest string, size int64, expected string) (string, error) {
 	if err := ctx.Err(); err != nil {
-		return "", "", err
+		return "", err
 	}
+	dir := path.Dir(dest)
 	if err := target.MkdirAll(dir, 0750); err != nil {
-		return "", "", err
+		return "", err
 	}
-	temp := path.Join(dir, ".sac-copy-"+id+".tmp")
-	if err := target.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", "", err
-	}
-	out, err := target.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0640)
+	temp := path.Join(dir, ".sac-copy-"+rand.Text()+".tmp")
+	digest, err := writeSACCopy(ctx, source, target, temp, size, expected)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	defer target.Remove(temp)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	// Linking the verified copy publishes it without replacing another archive.
+	err = target.Link(temp, dest)
+	if err != nil && !errors.Is(err, os.ErrExist) {
+		// Some network filesystems cannot create hard links. Drop the temporary
+		// copy first to keep peak space at one file, then create the name exclusively.
+		if err := target.Remove(temp); err != nil {
+			return "", err
+		}
+		if _, err := source.Seek(0, io.SeekStart); err != nil {
+			return "", err
+		}
+		_, err = writeSACCopy(ctx, source, target, dest, size, digest)
+	}
+	if errors.Is(err, os.ErrExist) {
+		if err := verifySACCopy(ctx, target, dest, size, digest); err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			return "", fmt.Errorf("%w，目标已有同名文件 %s: %w", errArchiveCandidate, dest, err)
+		}
+	} else if err != nil {
+		return "", err
+	}
+	return digest, syncStorageDir(target, dir)
+}
+
+func writeSACCopy(ctx context.Context, source io.Reader, target *os.Root, name string, size int64, expected string) (string, error) {
+	out, err := target.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0640)
+	if err != nil {
+		return "", err
+	}
 	hash := sha256.New()
 	n, err := io.Copy(io.MultiWriter(out, hash), cancellableSACReader{ctx, source})
 	digest := hex.EncodeToString(hash.Sum(nil))
@@ -372,28 +446,13 @@ func publishSACCopy(ctx context.Context, source io.Reader, target *os.Root, dir,
 	if err == nil {
 		err = out.Sync()
 	}
-	if err := errors.Join(err, out.Close()); err != nil {
-		return "", "", err
+	if err = errors.Join(err, out.Close()); err == nil {
+		err = verifySACCopy(ctx, target, name, size, digest)
 	}
-	dest := path.Join(dir, filename(digest))
-	if _, err := target.Lstat(dest); err == nil {
-		if err := verifySACCopy(ctx, target, dest, size, digest); err != nil {
-			return "", "", err
-		}
-		return dest, digest, syncStorageDir(target, dir)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", "", err
+	if err != nil {
+		return "", errors.Join(err, target.Remove(name))
 	}
-	if err := verifySACCopy(ctx, target, temp, size, digest); err != nil {
-		return "", "", err
-	}
-	if err := ctx.Err(); err != nil {
-		return "", "", err
-	}
-	if err := target.Rename(temp, dest); err != nil {
-		return "", "", err
-	}
-	return dest, digest, syncStorageDir(target, dir)
+	return digest, nil
 }
 
 func verifySACCopy(ctx context.Context, root *os.Root, relative string, size int64, digest string) error {

@@ -308,6 +308,7 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 			result["database_low_space"] = total > 0 && free < total/10
 		}
 		result["archive_targets"] = s.archiveTargets()
+		result["archive_targets_pending"] = s.archiveTargetsPending()
 		result["archive_late_window"] = s.cfg.Direct.MaxPast.String()
 		c.JSON(200, result)
 	})
@@ -447,6 +448,17 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 			return
 		}
 		running := s.cfg
+		archiveUpdated := false
+		if s.archives != nil {
+			if request.ArchiveTargets != nil {
+				// A location can overlap the old buffer when both paths are edited.
+				// In that case save it for restart, when the new buffer will be active.
+				if _, err := config.NormalizeArchiveTargets(running.Storage, pending.ArchiveTargets); err == nil {
+					archiveUpdated = s.archives.update(pending.ArchiveTargets)
+				}
+			}
+			running.ArchiveTargets = s.archives.requested.Load().targets
+		}
 		if s.frameCacheStatus != nil {
 			if cache := s.frameCacheStatus(); cache != nil {
 				running.FrameCacheMiB = config.FrameCacheMiB(cache.CapacityBytes >> 20)
@@ -465,14 +477,17 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 			cancel()
 			running.FrameCacheMiB = pending.FrameCacheMiB
 		}
+		archivePending := s.archiveTargetsPending()
 		c.JSON(http.StatusOK, gin.H{
 			"saved": true, "restart_required": !reflect.DeepEqual(running, pending),
 			"frame_cache_applied": cacheApplied, "frame_cache_pending": cachePending,
+			"archive_targets_applied": archiveUpdated && !archivePending, "archive_targets_pending": archivePending,
 		})
 	})
 	api.GET("/files", s.listFiles)
+	api.POST("/files/batch-download", s.downloadFiles)
 	api.GET("/files/:id/download", func(c *gin.Context) {
-		f, name, ok := s.openFile(c, false)
+		f, name, ok := s.openFile(c, c.Param("id"), false)
 		if !ok {
 			return
 		}
@@ -498,7 +513,7 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 				return
 			}
 		}
-		f, _, ok := s.openFile(c, true)
+		f, _, ok := s.openFile(c, c.Param("id"), true)
 		if !ok {
 			return
 		}
@@ -592,8 +607,7 @@ func openSACAt(rootPath, relative string) (*os.File, error) {
 	return root.Open(relative)
 }
 
-func (s *Server) openFile(c *gin.Context, waveform bool) (*openArchiveFile, string, bool) {
-	id := c.Param("id")
+func (s *Server) openFile(c *gin.Context, id string, waveform bool) (*openArchiveFile, string, bool) {
 	if !protocol.ValidID(id) {
 		c.Status(404)
 		return nil, "", false

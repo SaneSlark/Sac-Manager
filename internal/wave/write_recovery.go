@@ -14,24 +14,31 @@ const (
 )
 
 type writeReceipt struct {
-	item     message
-	deferred bool
+	item      message
+	rawDigest string
 }
 
 func (c *Collector) finishSACBatch(data *segment, receipts []writeReceipt) uint64 {
 	var written uint64
 	for _, receipt := range receipts {
 		item := receipt.item
-		if !receipt.deferred && c.touchesFailedSAC(data, item) {
+		if receipt.rawDigest != "" {
+			if data.Deferred[data.rawDigests[receipt.rawDigest]].overflow {
+				if item.ack != nil {
+					c.acksDropped.Add(1)
+				}
+				continue
+			}
+		} else if c.touchesFailedSAC(data, item) {
 			if item.ack != nil {
 				// The broker still owns the QoS 1 delivery.
 				c.dropped.Add(1)
+				c.acksDropped.Add(1)
 			} else {
 				c.keepFailedWrite(item)
 			}
 			continue
-		}
-		if !receipt.deferred {
+		} else {
 			written++
 		}
 		if item.ack != nil {
@@ -65,7 +72,7 @@ func (c *Collector) touchesFailedSAC(data *segment, item message) bool {
 }
 
 func (c *Collector) keepFailedWrite(item message) {
-	if _, ok := c.writeRecovery.Push(item.topic, item.payload, item.received); !ok {
+	if !c.writeRecovery.Push(item) {
 		c.loseFailedWrites(1)
 	}
 }
@@ -88,7 +95,7 @@ func (c *Collector) retryFailedWrites(ctx context.Context, root *os.Root, limit 
 		if !ok {
 			break
 		}
-		item := message{topic: record.topic, payload: record.payload, received: record.received}
+		item := record.message
 		station, frames, err := c.decodeMessage(item, false)
 		if err != nil || len(frames) == 0 {
 			c.loseFailedWrites(1)

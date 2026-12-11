@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -22,25 +23,27 @@ var (
 	fileCatalogTimeBucket    = []byte("time")
 	fileCatalogProjectBucket = []byte("project-time")
 	fileCatalogMetaBucket    = []byte("meta")
+	fileCatalogGenerationKey = []byte("generation")
 )
 
 const catalogTimeLayout = "20060102150405.000000000"
 
 type catalogFile struct {
-	ID          string  `json:"id"`
-	Project     string  `json:"project"`
-	Name        string  `json:"name"`
-	Relative    string  `json:"-"`
-	Station     string  `json:"station"`
-	StationName string  `json:"station_name"`
-	Channel     string  `json:"channel"`
-	Start       string  `json:"start"`
-	Delta       float64 `json:"delta"`
-	Points      int64   `json:"points"`
-	Size        int64   `json:"size"`
-	SHA         string  `json:"sha"`
-	Received    int64   `json:"received"`
-	Missing     int64   `json:"missing"`
+	ID             string  `json:"id"`
+	Project        string  `json:"project"`
+	ProjectDeleted bool    `json:"project_deleted,omitempty"`
+	Name           string  `json:"name"`
+	Relative       string  `json:"-"`
+	Station        string  `json:"station"`
+	StationName    string  `json:"station_name"`
+	Channel        string  `json:"channel"`
+	Start          string  `json:"start"`
+	Delta          float64 `json:"delta"`
+	Points         int64   `json:"points"`
+	Size           int64   `json:"size"`
+	SHA            string  `json:"sha"`
+	Received       int64   `json:"received"`
+	Missing        int64   `json:"missing"`
 }
 
 type storedCatalogFile struct {
@@ -53,6 +56,11 @@ type fileCatalog struct {
 }
 
 const fileCatalogQueueSchema = `
+CREATE TABLE IF NOT EXISTS file_catalog_state(
+	id INTEGER PRIMARY KEY CHECK(id=1),
+	generation TEXT NOT NULL
+);
+INSERT OR IGNORE INTO file_catalog_state VALUES(1,'');
 CREATE TABLE IF NOT EXISTS file_catalog_changes(
 	sequence INTEGER PRIMARY KEY AUTOINCREMENT,
 	file_id TEXT NOT NULL,
@@ -118,18 +126,43 @@ func (c *fileCatalog) close() error {
 }
 
 func (c *fileCatalog) seed(db *sql.DB) error {
-	ready := false
-	if err := c.db.View(func(tx *bolt.Tx) error {
-		ready = bytes.Equal(tx.Bucket(fileCatalogMetaBucket).Get([]byte("ready")), []byte{1})
-		return nil
-	}); err != nil || ready {
+	var generation string
+	if err := db.QueryRow(`SELECT generation FROM file_catalog_state WHERE id=1`).Scan(&generation); err != nil {
 		return err
 	}
-	if _, err := db.Exec(`INSERT INTO file_catalog_changes(file_id,deleted) SELECT id,0 FROM files`); err != nil {
+	matching := false
+	if err := c.db.View(func(tx *bolt.Tx) error {
+		matching = generation != "" && bytes.Equal(tx.Bucket(fileCatalogMetaBucket).Get(fileCatalogGenerationKey), []byte(generation))
+		return nil
+	}); err != nil || matching {
+		return err
+	}
+	// The catalog is derived. Rebuild its queue from the current SQLite snapshot.
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	generation = rand.Text()
+	if _, err := tx.Exec(`DELETE FROM file_catalog_changes; INSERT INTO file_catalog_changes(file_id,deleted) SELECT id,0 FROM files`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE file_catalog_state SET generation=? WHERE id=1`, generation); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	return c.db.Update(func(tx *bolt.Tx) error {
-		return tx.Bucket(fileCatalogMetaBucket).Put([]byte("ready"), []byte{1})
+		for _, name := range [][]byte{fileCatalogBucket, fileCatalogTimeBucket, fileCatalogProjectBucket} {
+			if err := tx.DeleteBucket(name); err != nil {
+				return err
+			}
+			if _, err := tx.CreateBucket(name); err != nil {
+				return err
+			}
+		}
+		return tx.Bucket(fileCatalogMetaBucket).Put(fileCatalogGenerationKey, []byte(generation))
 	})
 }
 
@@ -149,7 +182,7 @@ func catalogProjectTimeKey(project, start, id string) ([]byte, error) {
 	return append(append([]byte(project), 0), key...), nil
 }
 
-func (c *fileCatalog) apply(upserts []catalogFile, deletes []string) error {
+func (c *fileCatalog) apply(upserts []catalogFile, deletes []string, generation string) error {
 	return c.db.Update(func(tx *bolt.Tx) error {
 		files := tx.Bucket(fileCatalogBucket)
 		times := tx.Bucket(fileCatalogTimeBucket)
@@ -224,7 +257,7 @@ func (c *fileCatalog) apply(upserts []catalogFile, deletes []string) error {
 				return err
 			}
 		}
-		return nil
+		return tx.Bucket(fileCatalogMetaBucket).Put(fileCatalogGenerationKey, []byte(generation))
 	})
 }
 
@@ -405,9 +438,22 @@ func (s *Server) syncFileCatalog(ctx context.Context) error {
 			upserts = append(upserts, file)
 		}
 	}
-	if err := s.catalog.apply(upserts, deletes); err != nil {
+	// Checkpoint each applied batch in both stores. A crash between commits
+	// leaves a mismatch, so startup rebuilds using the authoritative SQLite rows.
+	generation := rand.Text()
+	if err := s.catalog.apply(upserts, deletes, generation); err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM file_catalog_changes WHERE sequence<=?`, lastSequence)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM file_catalog_changes WHERE sequence<=?`, lastSequence); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE file_catalog_state SET generation=? WHERE id=1`, generation); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

@@ -3,20 +3,30 @@ name: SacManager
 on:
   push:
     branches: [main]
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (for example v1.0.0)'
+        required: true
+        type: string
+      packages_only:
+        description: 'Publish the Docker image from an existing Release'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: ${{ !inputs.packages_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.27.5'
           cache: true
       - uses: actions/setup-node@v4
         with:
@@ -29,11 +39,16 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
       - name: Build release binaries
-        if: github.event_name == 'push' && github.ref_type == 'tag'
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         env:
           CGO_ENABLED: '0'
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
+          if [[ ! "$RELEASE_VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Release version must use vX.Y.Z.' >&2
+            exit 1
+          fi
           mkdir -p release
           GOOS=windows GOARCH=amd64 go build -trimpath -o release/SacManager-windows-amd64.exe ./service/cmd/SacManager
           for arch in amd64 arm64; do
@@ -42,9 +57,19 @@ jobs:
             GOOS=linux GOARCH="$arch" go build -trimpath -o "$output/SacManager" ./service/cmd/SacManager
             tar -czf "release/SacManager-linux-$arch.tar.gz" -C "$output" SacManager
           done
+      - name: Build and package Docker image
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          image="sacmanager:$RELEASE_VERSION"
+          docker build --platform linux/amd64 --target server --tag "$image" .
+          docker run --rm "$image" --help
+          docker image save "$image" | gzip > release/SacManager-docker-linux-amd64.tar.gz
           (cd release && sha256sum SacManager-* > SHA256SUMS)
       - name: Upload release binaries
-        if: github.event_name == 'push' && github.ref_type == 'tag'
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: release-binaries
@@ -52,9 +77,11 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'workflow_dispatch' && !inputs.packages_only
     needs: test
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ inputs.version }}
     permissions:
       contents: write
     steps:
@@ -65,8 +92,46 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           (cd release && sha256sum -c SHA256SUMS)
-          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --generate-notes --title "$RELEASE_TAG" release/*
+          gh release create "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --generate-notes --title "$RELEASE_VERSION" release/*
+
+  packages:
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (needs.release.result == 'success' || (inputs.packages_only && needs.release.result == 'skipped')) }}
+    needs: release
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ghcr-publish
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Publish Docker image to GitHub Packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! "$RELEASE_VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Release version must use vX.Y.Z.' >&2
+            exit 1
+          fi
+          archive=SacManager-docker-linux-amd64.tar.gz
+          gh release download "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$archive" --pattern SHA256SUMS
+          sha256sum -c --ignore-missing SHA256SUMS
+          docker image load -i "$archive"
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image="$repository:$RELEASE_VERSION"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker image tag "sacmanager:$RELEASE_VERSION" "$image"
+          docker image push "$image"
+          docker buildx imagetools inspect "$image"
+          latest_release="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          if [[ "$latest_release" == "$RELEASE_VERSION" ]]; then
+            docker image tag "$image" "$repository:latest"
+            docker image push "$repository:latest"
+            docker buildx imagetools inspect "$repository:latest"
+          fi

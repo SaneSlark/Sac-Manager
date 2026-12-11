@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,17 @@ import (
 )
 
 const dateLayout = "2006-01-02"
+
+type fileStorageLocation struct {
+	LocalPath     string `json:"local_path,omitempty"`
+	ArchiveTarget string `json:"archive_target,omitempty"`
+	ArchivePath   string `json:"archive_path,omitempty"`
+}
+
+type fileListItem struct {
+	catalogFile
+	Location *fileStorageLocation `json:"storage_location,omitempty"`
+}
 
 func (s *Server) listFiles(c *gin.Context) {
 	keyword, project := strings.TrimSpace(c.Query("q")), c.Query("project")
@@ -77,34 +89,83 @@ func (s *Server) listFiles(c *gin.Context) {
 		last := items[limit-1]
 		next = base64.RawURLEncoding.EncodeToString([]byte(last.Start + "|" + last.ID))
 	}
-	for i := range items {
-		if number, exists := publicNumbers[items[i].Project]; exists {
-			items[i].Project = number
-		}
+	locations, err := s.fileStorageLocations(c.Request.Context(), items)
+	if err != nil {
+		failed(c, err)
+		return
 	}
-	result := gin.H{"items": items, "next_cursor": next, "from": from.Format(dateLayout), "to": to.Format(dateLayout)}
+	listed := make([]fileListItem, 0, len(items))
+	for _, item := range items {
+		if project, exists := publicNumbers[item.Project]; exists {
+			item.Project = project.number
+			item.ProjectDeleted = project.deleted
+		}
+		listed = append(listed, fileListItem{catalogFile: item, Location: locations[item.ID]})
+	}
+	result := gin.H{"items": listed, "next_cursor": next, "from": from.Format(dateLayout), "to": to.Format(dateLayout)}
 	if countTotal {
 		result["total"] = total
 	}
 	c.JSON(http.StatusOK, result)
 }
 
-func (s *Server) fileProjectNumbers(ctx context.Context, number string) (map[string]string, string, error) {
+func (s *Server) fileStorageLocations(ctx context.Context, items []catalogFile) (map[string]*fileStorageLocation, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	ids := make([]any, len(items))
+	for i, item := range items {
+		ids[i] = item.ID
+	}
+	// Moves are committed in SQLite independently of updates to the Bolt list.
+	placeholders := strings.Repeat("?,", len(ids)-1) + "?"
+	rows, err := s.readDB().QueryContext(ctx, `SELECT f.id,f.relative,COALESCE(m.target_id,''),
+		COALESCE(m.target_root,''),COALESCE(m.target_relative,''),COALESCE(m.local_removed,0)
+		FROM files f LEFT JOIN sac_archive_moves m ON m.file_id=f.id WHERE f.id IN (`+placeholders+`)`, ids...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	locations := make(map[string]*fileStorageLocation, len(items))
+	for rows.Next() {
+		var id, relative, target, root, remote string
+		var removed bool
+		if err := rows.Scan(&id, &relative, &target, &root, &remote, &removed); err != nil {
+			return nil, err
+		}
+		location := &fileStorageLocation{ArchiveTarget: target}
+		if !removed {
+			location.LocalPath = filepath.Join(s.cfg.Storage, filepath.FromSlash(relative))
+		}
+		if target != "" {
+			location.ArchivePath = filepath.Join(root, filepath.FromSlash(remote))
+		}
+		locations[id] = location
+	}
+	return locations, rows.Err()
+}
+
+type fileProjectNumber struct {
+	number  string
+	deleted bool
+}
+
+func (s *Server) fileProjectNumbers(ctx context.Context, number string) (map[string]fileProjectNumber, string, error) {
 	rows, err := s.readDB().QueryContext(ctx, `SELECT project,number,deleted FROM project_numbers`)
 	if err != nil {
 		return nil, "", err
 	}
 	defer rows.Close()
-	publicNumbers := make(map[string]string)
+	publicNumbers := make(map[string]fileProjectNumber)
 	var matchingKey string
 	for rows.Next() {
-		var key, publicNumber string
-		var deleted bool
-		if err := rows.Scan(&key, &publicNumber, &deleted); err != nil {
+		var key string
+		var project fileProjectNumber
+		if err := rows.Scan(&key, &project.number, &project.deleted); err != nil {
 			return nil, "", err
 		}
-		publicNumbers[key] = publicNumber
-		if !deleted && publicNumber == number {
+		publicNumbers[key] = project
+		if !project.deleted && project.number == number {
 			matchingKey = key
 		}
 	}

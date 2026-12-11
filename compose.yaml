@@ -1,6 +1,6 @@
 services:
   SacManager:
-    image: sacmanager
+    image: "${SAC_IMAGE:-sacmanager}"
     container_name: SacManager
     build:
       context: .

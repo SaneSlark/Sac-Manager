@@ -80,7 +80,7 @@ func TestProjectNumberChangesAndDeletionPreserveArchivedFiles(t *testing.T) {
 	if stations := request(http.MethodGet, "projects/mapping/stations", "", http.StatusOK); !strings.Contains(stations, "ST001") || !strings.Contains(stations, "ST002") {
 		t.Fatalf("station assignments after rename: %s", stations)
 	}
-	assertFiles := func(filter string, wantFile bool) {
+	assertFiles := func(filter string, wantFile, deleted bool) {
 		t.Helper()
 		path := "files?from=2026-11-11&to=2026-11-11" + filter
 		var result struct {
@@ -91,16 +91,16 @@ func TestProjectNumberChangesAndDeletionPreserveArchivedFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		if wantFile {
-			if result.Total != 1 || len(result.Items) != 1 || result.Items[0].ID != fileID || result.Items[0].Project != "mapping" {
+			if result.Total != 1 || len(result.Items) != 1 || result.Items[0].ID != fileID || result.Items[0].Project != "mapping" || result.Items[0].ProjectDeleted != deleted {
 				t.Fatalf("%s returned %+v", path, result)
 			}
 		} else if result.Total != 0 || len(result.Items) != 0 {
 			t.Fatalf("%s returned %+v", path, result)
 		}
 	}
-	assertFiles("&project=mapping", true)
+	assertFiles("&project=mapping", true, false)
 	request(http.MethodPut, "projects/survey", `{"name":"New Survey","create_only":true}`, http.StatusNoContent)
-	assertFiles("&project=survey", false)
+	assertFiles("&project=survey", false, false)
 	request(http.MethodDelete, "projects/mapping", "", http.StatusNoContent)
 	request(http.MethodDelete, "projects/mapping", "", http.StatusNotFound)
 	request(http.MethodPut, "projects/mapping/stations/ST001", `{"name":"Station"}`, http.StatusNotFound)
@@ -110,7 +110,10 @@ func TestProjectNumberChangesAndDeletionPreserveArchivedFiles(t *testing.T) {
 	if projects := request(http.MethodGet, "projects", "", http.StatusOK); strings.Contains(projects, "mapping") {
 		t.Fatalf("deleted project still listed: %s", projects)
 	}
-	assertFiles("", true)
+	assertFiles("", true, true)
+	request(http.MethodPut, "projects/mapping", `{"name":"Replacement","create_only":true}`, http.StatusNoContent)
+	assertFiles("&project=mapping", false, false)
+	assertFiles("", true, true)
 	if download := request(http.MethodGet, "files/"+fileID+"/download", "", http.StatusOK); download != contents {
 		t.Fatalf("download content changed: %q", download)
 	}

@@ -3,9 +3,35 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestNormalizeArchiveTargetNumbers(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		second, wantError string
+	}{
+		{second: " ", wantError: "请填写第 2 个归档位置的编号"},
+		{second: "仓库", wantError: `第 2 个归档位置的编号 "仓库" 格式无效`},
+		{second: "NAS-1", wantError: `第 2 个归档位置的编号 "NAS-1" 重复`},
+		{second: " 2_nas ", wantError: ""},
+	} {
+		targets := []ArchiveTarget{
+			{ID: "nas-1", Path: filepath.Join(dir, "first")},
+			{ID: tc.second, Path: filepath.Join(dir, "second")},
+		}
+		result, err := NormalizeArchiveTargets(filepath.Join(dir, "buffer"), targets)
+		if tc.wantError != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("ID %q: got %v, want %q", tc.second, err, tc.wantError)
+			}
+		} else if err != nil || len(result) != 2 || result[1].ID != "2_nas" {
+			t.Fatalf("valid IDs returned %+v: %v", result, err)
+		}
+	}
+}
 
 func TestLoadServerCredentialsFromConfig(t *testing.T) {
 	dir := t.TempDir()

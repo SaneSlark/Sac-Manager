@@ -78,9 +78,8 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 		station, frames, err := c.decodeMessage(item, true)
 		receipt := writeReceipt{item: item}
 		if errors.Is(err, errRawLayout) {
-			realtime.deferRaw(item, station, item.received)
+			receipt.rawDigest = realtime.deferRaw(item, station, item.received)
 			realtime.deferredReceipts++
-			receipt.deferred = true
 			receipts = append(receipts, receipt)
 			if len(receipts) >= realtimeBatchSize || realtime.bytes >= maxLiveSamples {
 				return flushRealtime(writeCtx)
@@ -140,11 +139,7 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 			if c.frameCacheResize.Load() != nil {
 				c.maintainFrameCache()
 			}
-			item := message{topic: record.topic, payload: record.payload, received: record.received}
-			if ack := c.acks.take(record.seq); len(ack) > 0 {
-				item.ack = ack[0]
-			}
-			if err := consume(item, writeCtx); err != nil {
+			if err := consume(record.message, writeCtx); err != nil {
 				return err
 			}
 		}
@@ -247,7 +242,7 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 				rawCursor = cursor
 			}
 		case scheduledAt := <-reportTicker.C:
-			c.report(scheduledAt, c.acks.pending())
+			c.report(scheduledAt, c.queue.pendingAcks())
 		case <-ctx.Done():
 			return drain()
 		}

@@ -38,20 +38,19 @@ CREATE TABLE IF NOT EXISTS wave_cleanup(relative TEXT PRIMARY KEY);
 `
 
 type Server struct {
-	cfg                 config.Server
-	db                  *sql.DB
-	reader              *sql.DB
-	mqttBroker          string
-	catalog             *fileCatalog
-	settingsMu          sync.Mutex
-	requestShutdown     func()
-	frameCacheStatus    func() *wave.FrameCacheSnapshot
-	resizeFrameCache    func(int64) <-chan struct{}
-	activity            stationActivity
-	overview            atomic.Pointer[archiveOverview]
-	archiveTargetHealth sync.Map
-	archiveCounts       atomic.Pointer[[]archiveTargetCounts]
-	archiveReadSlots    sync.Map
+	cfg              config.Server
+	db               *sql.DB
+	reader           *sql.DB
+	mqttBroker       string
+	catalog          *fileCatalog
+	settingsMu       sync.Mutex
+	requestShutdown  func()
+	frameCacheStatus func() *wave.FrameCacheSnapshot
+	resizeFrameCache func(int64) <-chan struct{}
+	activity         stationActivity
+	overview         atomic.Pointer[archiveOverview]
+	archives         *archiveManager
+	archiveReadSlots sync.Map
 }
 
 func Run(ctx context.Context, cfg config.Server, web fs.FS) (runErr error) {
@@ -114,7 +113,8 @@ func Run(ctx context.Context, cfg config.Server, web fs.FS) (runErr error) {
 	}
 	collector.SetArchiveReader(reader)
 	s := &Server{cfg: cfg, db: db, reader: reader, mqttBroker: direct.MQTT.Broker, catalog: catalog,
-		frameCacheStatus: collector.FrameCacheStatus, resizeFrameCache: collector.ResizeFrameCache}
+		frameCacheStatus: collector.FrameCacheStatus, resizeFrameCache: collector.ResizeFrameCache,
+		archives: newArchiveManager(cfg.ArchiveTargets)}
 	s.activity.seen = make(map[wave.Station]int64)
 	s.activity.pending = make(chan activityPacket, 256)
 	stop, cancel := context.WithCancel(ctx)
@@ -162,12 +162,7 @@ func Run(ctx context.Context, cfg config.Server, web fs.FS) (runErr error) {
 	var catalogWorker sync.WaitGroup
 	catalogWorker.Go(func() { s.runFileCatalog(stop) })
 	var archiveWorker sync.WaitGroup
-	for slot, target := range cfg.ArchiveTargets {
-		archiveWorker.Go(func() { s.runArchiveTarget(stop, collector, target, slot) })
-	}
-	if len(cfg.ArchiveTargets) > 0 {
-		archiveWorker.Go(func() { s.refreshArchiveCounts(stop) })
-	}
+	archiveWorker.Go(func() { s.runArchives(stop, collector) })
 	collectorErrorReceived := false
 	defer func() {
 		cancel()
