@@ -4,13 +4,126 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"sacmanager/internal/protocol"
 )
+
+func (s *Server) projectRoutes(api *gin.RouterGroup) {
+	api.GET("/projects", s.listProjects)
+	api.PUT("/projects/:id", s.saveProject)
+	api.DELETE("/projects/:id", s.deleteProject)
+	api.GET("/projects/:id/stations", func(c *gin.Context) {
+		id := c.Param("id")
+		if !protocol.ValidName(id) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "项目编号无效"})
+			return
+		}
+		statement := `SELECT ps.station,ps.name FROM project_stations ps
+			JOIN projects p ON p.id=ps.project LEFT JOIN project_numbers n ON n.project=p.id
+			WHERE COALESCE(n.number,p.id)=? AND COALESCE(n.deleted,0)=0 ORDER BY ps.station`
+		args := []any{id}
+		if s.cfg.Direct != nil && id == s.cfg.Direct.Project {
+			liveIDs := make([]string, 0)
+			for _, row := range s.activity.online(time.Now().Add(-s.cfg.OnlineFor)) {
+				liveIDs = append(liveIDs, row.Station)
+			}
+			liveJSON, _ := json.Marshal(liveIDs)
+			args = append(args, string(liveJSON))
+			statement = `WITH observed(station) AS (
+				SELECT substr(node,instr(node,':')+1) FROM wave_stations WHERE project=?1
+				UNION SELECT station FROM file_stations WHERE project=?1 AND files>0
+				UNION SELECT value FROM json_each(?2)
+			) SELECT station,name FROM project_stations WHERE project=?1
+			UNION ALL SELECT station,'' FROM observed o WHERE NOT EXISTS (
+				SELECT 1 FROM project_stations ps LEFT JOIN project_numbers n ON n.project=ps.project
+				WHERE ps.station=o.station AND COALESCE(n.deleted,0)=0
+			) ORDER BY station`
+		}
+		results, err := query(c.Request.Context(), s.readDB(), statement, args...)
+		if err != nil {
+			failed(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, results)
+	})
+	api.PUT("/projects/:id/stations/:station", func(c *gin.Context) {
+		id, station := c.Param("id"), c.Param("station")
+		var row struct {
+			Name string `json:"name"`
+		}
+		if !protocol.ValidName(id) || !protocol.ValidName(station) || c.ShouldBindJSON(&row) != nil ||
+			strings.TrimSpace(row.Name) == "" || len(row.Name) > 128 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "项目编号、台站编号或名称无效"})
+			return
+		}
+		result, err := s.db.ExecContext(c.Request.Context(), `INSERT INTO project_stations(project,station,name)
+			SELECT p.id,?,? FROM projects p LEFT JOIN project_numbers n ON n.project=p.id
+			WHERE COALESCE(n.number,p.id)=? AND COALESCE(n.deleted,0)=0
+			ON CONFLICT(project,station) DO UPDATE SET name=excluded.name`, station, strings.TrimSpace(row.Name), id)
+		if err != nil {
+			failed(c, err)
+			return
+		}
+		if count, _ := result.RowsAffected(); count == 0 {
+			c.JSON(http.StatusNotFound, gin.H{"error": "项目不存在"})
+			return
+		}
+		c.Status(http.StatusNoContent)
+	})
+}
+
+func (s *Server) stationRoutes(api *gin.RouterGroup) {
+	api.GET("/stations/projects", func(c *gin.Context) {
+		ctx, db := c.Request.Context(), s.readDB()
+		var defaultProjectName string
+		if err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT name FROM projects WHERE id=?1), ?1)`, s.cfg.Direct.Project).Scan(&defaultProjectName); err != nil {
+			failed(c, err)
+			return
+		}
+		assignments, err := query(ctx, db, `SELECT ps.station,p.name AS project_name
+			FROM project_stations ps JOIN projects p ON p.id=ps.project
+			LEFT JOIN project_numbers n ON n.project=p.id WHERE COALESCE(n.deleted,0)=0
+			ORDER BY ps.station,p.id`)
+		if err != nil {
+			failed(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"default_project_name": defaultProjectName, "assignments": assignments})
+	})
+	api.GET("/stations", func(c *gin.Context) {
+		results, err := query(c.Request.Context(), s.readDB(), `WITH stations AS (
+			SELECT *,substr(node,instr(node,':')+1) AS device FROM wave_stations WHERE project=?
+			) SELECT s.project,s.node AS id,s.device AS station,COALESCE(p.name,'') AS station_name,s.network,s.station_group,
+			(SELECT GROUP_CONCAT(channel) FROM file_stations f WHERE f.project=s.project AND f.station=s.device AND f.files>0) AS channels,
+			(SELECT GROUP_CONCAT(rate,' / ') FROM (
+				SELECT DISTINCT h.rate FROM wave_hours h WHERE h.project=s.project AND h.node=s.node
+				AND h.hour=(SELECT MAX(r.hour) FROM wave_hours r WHERE r.project=s.project AND r.node=s.node)
+				ORDER BY h.rate
+			)) AS sample_rates_hz,
+			(SELECT COALESCE(SUM(files),0) FROM file_stations f WHERE f.project=s.project AND f.station=s.device) AS files,
+			CASE WHEN t.sample_ns/1000000000=s.last_sample THEN
+                strftime('%Y-%m-%dT%H:%M:%S',s.last_sample,'unixepoch') || printf('.%09dZ',t.sample_ns%1000000000)
+                ELSE strftime('%Y-%m-%dT%H:%M:%SZ',NULLIF(s.last_sample,0),'unixepoch') END AS latest,
+            CASE WHEN t.sample_ns/1000000000=s.last_sample THEN CAST(t.sample_ns AS TEXT) END AS last_sample_ns,
+            CASE WHEN t.seen_ns/1000000000=s.last_seen THEN CAST(t.seen_ns AS TEXT) END AS seen_ns,
+			s.last_seen AS seen,s.frames,s.last_sample,s.last_seen>=? AS online
+			FROM stations s LEFT JOIN wave_station_times t ON t.project=s.project AND t.node=s.node LEFT JOIN project_stations p ON p.project=s.project AND p.station=s.device
+			ORDER BY s.project,s.device,s.network,s.station_group LIMIT 10000`,
+			s.cfg.Direct.Project, time.Now().Add(-s.cfg.OnlineFor).Unix(),
+		)
+		if err != nil {
+			failed(c, err)
+			return
+		}
+		c.JSON(200, results)
+	})
+}
 
 func (s *Server) defaultProject() string {
 	if s.cfg.Direct != nil {

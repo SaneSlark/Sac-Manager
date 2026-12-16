@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"strings"
 	"time"
 
 	"sacmanager/internal/sac"
@@ -18,37 +19,23 @@ import (
 
 const sacHeaderSize = 632
 
-// liveSyncInterval bounds how long written samples may stay only in the OS
-// page cache. Flushing every file on every 750ms batch costs hundreds of
-// FlushFileBuffers per second with five hundred stations open.
-const liveSyncInterval = 5 * time.Second
-
 var errLiveHeader = errors.New("unreadable live SAC header")
 
+// One sync per trace per write batch, before metadata commit and MQTT ACK.
 func (a *Archive) syncLiveFile(file *os.File, name string) error {
-	a.liveSyncMu.Lock()
-	if a.liveSyncAt == nil {
-		a.liveSyncAt = make(map[string]time.Time)
-	}
-	now := time.Now()
-	if last, ok := a.liveSyncAt[name]; ok && now.Sub(last) < liveSyncInterval {
-		a.liveSyncMu.Unlock()
-		return nil
-	}
-	a.liveSyncMu.Unlock()
 	if err := file.Sync(); err != nil {
-		return err
+		return fmt.Errorf("sync %s: %w", name, err)
 	}
-	a.liveSyncMu.Lock()
-	now = time.Now()
-	a.liveSyncAt[name] = now
-	for entry, last := range a.liveSyncAt {
-		if now.Sub(last) > 2*liveSyncInterval {
-			delete(a.liveSyncAt, entry)
-		}
-	}
-	a.liveSyncMu.Unlock()
 	return nil
+}
+
+// The writer materializes every gap before appending. Complete floats beyond
+// NPTS can therefore be recovered even when a header update was interrupted.
+func physicalPoints(size int64, rate int) (int, error) {
+	if size < sacHeaderSize || size > sampleOffset(rate*3600) {
+		return 0, errLiveHeader
+	}
+	return int((size - sacHeaderSize) / 4), nil
 }
 
 func syncStorageDir(root *os.Root, dir string) error {
@@ -63,10 +50,10 @@ func syncStorageDir(root *os.Root, dir string) error {
 }
 
 type liveBatch struct {
+	report    *WriteReport
 	key       Key
 	station   Station
 	reference []byte
-	file      string
 }
 
 func (a *Archive) livePathOwners(hour int64) map[Key]bool {
@@ -131,7 +118,7 @@ func (a *Archive) prepareLivePaths(ctx context.Context, root *os.Root, keys []Ke
 			reject(key, errors.New("SAC path is not a regular file"))
 			continue
 		}
-		pending = append(pending, candidate{key, name, a.directPathID(name), info != nil})
+		pending = append(pending, candidate{key, name, a.directPathID(directBase(key)), info != nil})
 	}
 	if len(pending) == 0 {
 		return rejected, nil
@@ -158,6 +145,12 @@ func (a *Archive) prepareLivePaths(ctx context.Context, root *os.Root, keys []Ke
 			}
 			continue
 		}
+		// A physical path may already belong to a different source, network
+		// or location. Never adopt its reservation for another trace.
+		if owner != "" {
+			reject(entry.key, errors.New("SAC path is already occupied"))
+			continue
+		}
 		var indexed, knownHour bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM files WHERE relative=? COLLATE NOCASE AND project=? AND source='mqtt-direct')`,
 			entry.name, a.project).Scan(&indexed); err != nil {
@@ -167,16 +160,6 @@ func (a *Archive) prepareLivePaths(ctx context.Context, root *os.Root, keys []Ke
 			AND (relative=? OR node=? OR substr(node,instr(node,':')+1)=?))`,
 			a.project, entry.key.Hour, entry.key.Channel, entry.key.Rate, entry.name, entry.key.Node, stationNode(entry.key.Node)).Scan(&knownHour); err != nil {
 			return nil, err
-		}
-		if owner != "" {
-			if !entry.exists || otherIndexed || !(indexed || knownHour) {
-				reject(entry.key, errors.New("SAC path is already occupied"))
-				continue
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE wave_live_paths SET file_id=? WHERE relative=? COLLATE NOCASE`, entry.id, entry.name); err != nil {
-				return nil, err
-			}
-			continue
 		}
 		if otherIndexed || (entry.exists && !indexed && !knownHour) {
 			reject(entry.key, errors.New("SAC path is already occupied"))
@@ -221,11 +204,11 @@ func liveGrid(batch liveBatch) sac.Grid {
 	return sac.Grid{Station: batch.station.Node, Channel: batch.key.Channel, Network: batch.station.Network, Group: batch.station.Group, Rate: batch.key.Rate, Hour: time.Unix(batch.key.Hour, 0)}
 }
 
-func (a *Archive) writeLiveTrace(root *os.Root, name string, batches []liveBatch, readers map[string]*os.File) error {
+func (a *Archive) writeLiveTrace(root *os.Root, name string, batches []liveBatch) error {
 	grid := liveGrid(batches[0])
 	file, err := root.OpenFile(name, os.O_RDWR, 0640)
 	if errors.Is(err, os.ErrNotExist) {
-		return a.createLiveTrace(root, name, grid, batches, readers)
+		return a.createLiveTrace(root, name, grid, batches)
 	}
 	if err != nil {
 		return err
@@ -239,8 +222,11 @@ func (a *Archive) writeLiveTrace(root *os.Root, name string, batches []liveBatch
 	if err != nil || existing.Station != grid.Station || existing.Channel != grid.Channel || !existing.Start.Equal(grid.Hour) || math.Abs(existing.Delta-1/float64(grid.Rate)) > 1e-7 || existing.Points > grid.Rate*3600 {
 		return fmt.Errorf("%s: %w", name, errLiveHeader)
 	}
-	points := existing.Points
-	if err := a.appendLiveData(root, file, grid.Rate, &points, batches, readers); err != nil {
+	points, err := physicalPoints(info.Size(), grid.Rate)
+	if err != nil {
+		return err
+	}
+	if err := a.appendLiveData(file, grid.Rate, &points, batches); err != nil {
 		return err
 	}
 	if points != existing.Points {
@@ -252,7 +238,7 @@ func (a *Archive) writeLiveTrace(root *os.Root, name string, batches []liveBatch
 	return a.syncLiveFile(file, name)
 }
 
-func (a *Archive) createLiveTrace(root *os.Root, name string, grid sac.Grid, batches []liveBatch, readers map[string]*os.File) error {
+func (a *Archive) createLiveTrace(root *os.Root, name string, grid sac.Grid, batches []liveBatch) error {
 	temp := path.Join(path.Dir(name), ".sac-"+rand.Text()+".tmp")
 	file, err := root.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0640)
 	if err != nil {
@@ -260,7 +246,7 @@ func (a *Archive) createLiveTrace(root *os.Root, name string, grid sac.Grid, bat
 	}
 	defer root.Remove(temp)
 	points := 0
-	if err = a.appendLiveData(root, file, grid.Rate, &points, batches, readers); err == nil && points > 0 {
+	if err = a.appendLiveData(file, grid.Rate, &points, batches); err == nil && points > 0 {
 		err = updateLiveHeader(file, grid, points)
 	}
 	if err == nil && points > 0 {
@@ -284,7 +270,7 @@ func updateLiveHeader(file *os.File, grid sac.Grid, points int) error {
 	return err
 }
 
-func (a *Archive) appendLiveData(root *os.Root, file *os.File, rate int, points *int, batches []liveBatch, readers map[string]*os.File) error {
+func (a *Archive) appendLiveData(file *os.File, rate int, points *int, batches []liveBatch) error {
 	start := 0
 	var values []byte
 	flush := func() error {
@@ -292,13 +278,14 @@ func (a *Archive) appendLiveData(root *os.Root, file *os.File, rate int, points 
 			return nil
 		}
 		previous := *points
-		if err := writeLiveRange(file, start, values, points); err != nil {
+		if err := writeLiveRange(file, start, values, points, batches[0].report); err != nil {
 			return err
 		}
-		if a.noteLiveWrite != nil {
+		mqtt := !strings.HasPrefix(batches[0].key.Node, "jopens/")
+		if mqtt && a.noteLiveWrite != nil {
 			a.noteLiveWrite(batches[0].key, start, start+len(values)/4)
 		}
-		if start > previous {
+		if mqtt && start > previous {
 			if a.noteCacheGap != nil {
 				a.noteCacheGap(batches[0].key, previous, start)
 			}
@@ -310,10 +297,7 @@ func (a *Archive) appendLiveData(root *os.Root, file *os.File, rate int, points 
 		return nil
 	}
 	for _, batch := range batches {
-		payload, err := readStagedPayload(root, batch.file, batch.reference, readers)
-		if err != nil {
-			return err
-		}
+		payload := batch.reference
 		for len(payload) > 0 {
 			if len(payload) < 9 {
 				return io.ErrUnexpectedEOF
@@ -338,7 +322,7 @@ func (a *Archive) appendLiveData(root *os.Root, file *os.File, rate int, points 
 	return flush()
 }
 
-func writeLiveRange(file *os.File, start int, samples []byte, points *int) error {
+func writeLiveRange(file *os.File, start int, samples []byte, points *int, report *WriteReport) error {
 	count := len(samples) / 4
 	if start > *points {
 		if err := fillMissing(file, *points, start); err != nil {
@@ -359,6 +343,15 @@ func writeLiveRange(file *os.File, start int, samples []byte, points *int) error
 			little.PutUint32(dst[4*i:], math.Float32bits(float32(sample)))
 			first = min(first, i)
 			last = i + 1
+			if report != nil {
+				report.Added++
+			}
+		} else if report != nil {
+			if math.Float32frombits(little.Uint32(dst[4*i:])) != float32(int32(little.Uint32(samples[4*i:]))) {
+				report.Conflicts++
+			} else {
+				report.Duplicates++
+			}
 		}
 	}
 	if first < last {
@@ -374,67 +367,30 @@ func sampleOffset(index int) int64 { return sacHeaderSize + int64(index)*4 }
 
 var nanBits = math.Float32bits(float32(math.NaN()))
 
-// fillMissing materializes NaN for samples that were never received. Existing
-// bytes are preserved: after a crash between the data write and the header
-// update the header lags the file, and the samples already on disk must not be
-// overwritten. Values read as zero come from file extension and mean "not
-// written", so they are converted to NaN rather than left looking like data.
+// Preserve complete on-disk samples, including legitimate zeroes.
 func fillMissing(file *os.File, start, end int) error {
-	const chunkSamples = 32 * 1024
-	buffer := make([]byte, 4*chunkSamples)
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	start = max(start, int((info.Size()-sacHeaderSize)/4))
+	return appendMissing(file, start, end)
+}
+
+func appendMissing(file *os.File, start, end int) error {
+	if start >= end {
+		return nil
+	}
+	buffer := make([]byte, 4*min(32*1024, end-start))
+	for i := 0; i < len(buffer); i += 4 {
+		little.PutUint32(buffer[i:], nanBits)
+	}
 	for start < end {
-		count := min(end-start, chunkSamples)
-		segment := buffer[:4*count]
-		read, err := file.ReadAt(segment, sampleOffset(start))
-		if err != nil && !errors.Is(err, io.EOF) {
+		n := min(len(buffer)/4, end-start)
+		if _, err := file.WriteAt(buffer[:4*n], sampleOffset(start)); err != nil {
 			return err
 		}
-		changed := false
-		for i := 0; i < count; i++ {
-			pos := 4 * i
-			if pos+4 > read || little.Uint32(segment[pos:]) == 0 {
-				little.PutUint32(segment[pos:], nanBits)
-				changed = true
-			}
-		}
-		if changed {
-			if _, err := file.WriteAt(segment, sampleOffset(start)); err != nil {
-				return err
-			}
-		}
-		start += count
+		start += n
 	}
 	return nil
-}
-
-func readStagedPayload(root *os.Root, name string, reference []byte, readers map[string]*os.File) ([]byte, error) {
-	if name == "" {
-		return reference, nil
-	}
-	if len(reference) != 16 {
-		return nil, errors.New("invalid SAC staging reference")
-	}
-	f := readers[name]
-	if f == nil {
-		if len(readers) >= 64 {
-			for path, f := range readers {
-				f.Close()
-				delete(readers, path)
-				break
-			}
-		}
-		var err error
-		f, err = root.Open(name)
-		if err != nil {
-			return nil, err
-		}
-		readers[name] = f
-	}
-	return readPayloadSection(f, name, reference)
-}
-
-func closePayloadReaders(readers map[string]*os.File) {
-	for _, f := range readers {
-		f.Close()
-	}
 }

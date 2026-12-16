@@ -536,10 +536,13 @@ func TestFailedLiveSyncIsNeverThrottledAsASuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	archive := &Archive{}
+	if err := archive.syncLiveFile(file, file.Name()); err != nil {
+		t.Fatal(err)
+	}
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	archive := &Archive{}
 	for range 2 {
 		if err := archive.syncLiveFile(file, file.Name()); err == nil {
 			t.Fatal("sync on a closed file reported success")

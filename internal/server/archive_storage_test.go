@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -378,6 +379,26 @@ func TestMultipleArchiveTargetsBufferAndReadFiles(t *testing.T) {
 		if res := post(nil, true); res.Code != http.StatusBadRequest {
 			t.Fatalf("empty selection returned %d", res.Code)
 		}
+		s.downloadMu.Lock()
+		busy := post(selection, true)
+		s.downloadMu.Unlock()
+		if busy.Code != http.StatusTooManyRequests {
+			t.Fatalf("concurrent download returned %d", busy.Code)
+		}
+		setSize := func(size int64) {
+			t.Helper()
+			if _, err := db.Exec("UPDATE files SET size=? WHERE id=?", size, ids[2]); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.syncFileCatalog(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setSize(maxBatchBytes)
+		defer setSize(int64(len(payload)))
+		if res := post(selection, true); res.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized batch returned %d", res.Code)
+		}
 	})
 	if err := s.loadArchiveCounts(ctx, s.archives.active.Load()); err != nil {
 		t.Fatal(err)
@@ -398,10 +419,34 @@ func TestMultipleArchiveTargetsBufferAndReadFiles(t *testing.T) {
 	}
 	checkLocal(1, false)
 	checkDownload(1)
-	if err := os.Remove(filepath.Join(online, ".sac-archive-volume")); err != nil {
+	if _, err := os.Stat(filepath.Join(online, ".sac-archive-volume")); !os.IsNotExist(err) {
+		t.Fatal("unexpected marker", err)
+	}
+	if _, err := db.Exec("UPDATE sac_archive_volumes SET identity='replacement' WHERE root=?", online); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := collector.ArchiveTo(ctx, "b", online, 1, 2, 1<<20); err == nil {
-		t.Fatal("target worker accepted a missing volume marker")
+		t.Fatal("target worker accepted a different volume")
 	}
+	if res := get("/api/files/" + ids[0] + "/download"); res.Code != http.StatusServiceUnavailable {
+		t.Fatal("accepted download from wrong volume", res.Code)
+	}
+	plan := s.archives.active.Load()
+	var mismatch *wave.VolumeMismatch
+	if err := collector.PrepareArchive(ctx, online); !errors.As(err, &mismatch) {
+		t.Fatal(err)
+	}
+	plan.health[1].Store(&archiveTargetStatus{ArchiveTarget: plan.targets[1], VolumeToken: mismatch.Token})
+	confirm := func(token string) int {
+		body, _ := json.Marshal(map[string]string{"id": "b", "token": token})
+		req := httptest.NewRequest(http.MethodPost, "/api/storage/confirm-volume", bytes.NewReader(body))
+		req.SetBasicAuth("admin", "test")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res.Code
+	}
+	if confirm("expired") != http.StatusConflict || confirm(mismatch.Token) != http.StatusNoContent || !s.archiveTargetsPending() {
+		t.Fatal("unexpected archive confirmation result")
+	}
+	checkDownload(0)
 }

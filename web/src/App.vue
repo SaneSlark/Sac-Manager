@@ -1,5 +1,6 @@
 <script setup>
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import Jopens from './Jopens.vue'
+import { computed, defineAsyncComponent, defineComponent, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { ArrowRight, Box, Check, CircleCheck, Connection, DataLine, Delete, Document, Download, EditPen, FolderOpened, Grid, Link, Monitor, Plus, RefreshRight, Search, Setting, SwitchButton } from '@element-plus/icons-vue'
 import ElButton from 'element-plus/es/components/button/index'
 import ElInput from 'element-plus/es/components/input/index'
@@ -10,121 +11,60 @@ import 'element-plus/es/components/input/style/css'
 import 'element-plus/es/components/select/style/css'
 const ElDialog = defineAsyncComponent(() => import('element-plus/es/components/dialog/index'))
 
+const StationFilters = defineComponent({
+  name: 'StationFilters',
+  props: { label: String, search: String, filter: String },
+  emits: ['update:search', 'update:filter'],
+  setup(props, { emit }) {
+    const choices = [['all', '全部'], ['online', '在线'], ['offline', '离线']]
+    return () => h('div', { class: 'filters station-filters' }, [
+      h(ElInput, {
+        modelValue: props.search,
+        'onUpdate:modelValue': value => emit('update:search', value),
+        prefixIcon: Search, placeholder: '搜索台网、台站或分量',
+        'aria-label': props.label, clearable: true,
+      }),
+      h('div', { class: 'choices', role: 'group', 'aria-label': '在线状态筛选' },
+        choices.map(([key, label]) => h('button', {
+          key, type: 'button', 'aria-pressed': props.filter === key,
+          onClick: () => emit('update:filter', key),
+        }, label))),
+    ])
+  },
+})
+
+// Navigation and constants
 const nav = [
   ['overview', '运行总览', Grid], ['projects', '项目管理', FolderOpened], ['stations', '台站状态', Connection],
   ['files', 'SAC 文件', Document], ['storage', '系统设置', Setting],
 ]
 const columns = {
-  stations: [['station','台站编号'],['project_names','项目'],['status','状态'],['network','网络'],['station_group','台站组'],['channels','分量'],['sample_rates_hz','采样率'],['files','SAC 文件数'],['latest','最新已处理波形时间'],['seen','最后收包时间']],
-  live: [['station','台站编号'],['network','网络'],['station_group','台站组'],['channels','分量'],['sample_rates_hz','采样率'],['files','SAC 文件数'],['latest','最新已处理波形时间'],['seen','最后收包时间']],
+  stations: [['station','台站编号'],['project_names','项目'],['status','状态'],['network','网络'],['station_group','台站组'],['channels','分量'],['sample_rates_hz','采样率'],['files','SAC 文件数'],['latest','最近处理波形时间'],['seen','最新数据包时间']],
+  live: [['station','台站编号'],['network','网络'],['station_group','台站组'],['channels','分量'],['sample_rates_hz','采样率'],['files','SAC 文件数'],['latest','最近处理波形时间'],['seen','最新数据包时间']],
   files: [['name','文件名'],['project','项目'],['station','台站编号'],['channel','分量'],['sample_rate_hz','采样率'],['start','波形开始时间'],['points','归档总点数'],['recorded_points','有效点数'],['missing','缺失点数'],['size','大小']],
 }
 const archivePhases = { checking: '检测中', processing: '检查并转存', idle: '等待下次检查', retry: '待重试', stalled: '长时间未响应' }
-const initial = location.hash.slice(1)
-const page = ref(nav.some(n => n[0] === initial) ? initial : 'overview')
-const title = computed(() => nav.find(n => n[0] === page.value)[1])
-const authorization = ref(sessionStorage.getItem('sac-auth') || '')
-const usernameInput = ref('')
-const passwordInput = ref('')
-const error = ref('')
-const refreshError = ref('')
-const loginError = ref('')
-const loginPending = ref(false)
-const busy = ref(false)
-const state = reactive({})
-const filter = ref('')
 const chinaDate = (daysAgo = 0) => new Date(Date.now() + 8 * 3600000 - daysAgo * 86400000).toISOString().slice(0, 10)
-const fileFrom = ref(chinaDate(6))
-const fileTo = ref(chinaDate())
-const fileHour = ref('')
-const fileHours = Array.from({ length: 24 }, (_, hour) => String(hour).padStart(2, '0'))
-const fileQuery = ref({ q: '', from: fileFrom.value, to: fileTo.value, hour: fileHour.value })
-const fileCursors = ref([''])
-const filePageSize = ref(200)
-const filePageCount = computed(() => state.files?.total == null ? null : Math.ceil(state.files.total / filePageSize.value))
-let fileTotalUpdatedAt = 0
-const dialog = ref('')
-const dialogMounted = ref(false)
-const waveRows = shallowRef([])
-const waveChoices = shallowRef([])
-const downloadingFiles = ref(false)
-const waveTraces = shallowRef([])
-const waveFailures = shallowRef([])
-const waveBox = ref(null)
-const waveNormalization = ref('station')
-const waveGain = ref(1)
-const waveInterval = ref(40)
-const waveSampling = ref('decimate')
-const waveError = ref('')
-const waveLoading = ref(false)
-const wavePage = ref(1)
-const wavePageSize = 8
-const wavePageCount = computed(() => Math.ceil(waveRows.value.length / wavePageSize))
 const refreshSeconds = 20
 const statusTimeoutMs = 8000
-const waveChoiceIDs = computed(() => new Set(waveChoices.value.map(row => row.id)))
-const canCompareWaves = computed(() => waveChoices.value.length > 1)
-const effectiveIntervals = computed(() => [...new Set(waveTraces.value.map(({ trace }) =>
-  Number(trace.interval_ms.toFixed(2))))].sort((a, b) => a - b))
-const form = reactive({ id: '', originalId: '', name: '', numberEditable: false })
-const dialogTitle = computed(() => ({ wave: 'SAC 波形（北京时间）', 'project-delete': '删除项目' })[dialog.value] || (form.originalId ? '编辑项目' : '新增项目'))
-const projectFormError = ref('')
-const savingProject = ref(false)
-const selectedProjectId = ref('')
-const projectSearch = ref('')
-const projectNotice = ref('')
-const filteredProjects = computed(() => {
-  const term = projectSearch.value.trim().toLowerCase()
-  return (state.projects ?? []).filter(({ id, name }) =>
-    id.toLowerCase().includes(term) || name.toLowerCase().includes(term))
-})
-const activeProject = computed(() => {
-  const projects = state.projects || []
-  return projects.find(project => project.id === selectedProjectId.value) ?? projects[0]
-})
-const activeProjectId = computed(() => page.value === 'projects' && authorization.value ? activeProject.value?.id : undefined)
-const projectStations = shallowRef(null)
-const projectStationsLoading = ref(false)
-const projectStationSearch = ref('')
-const projectStationError = ref('')
-const savingProjectStation = ref(false)
-const stationForm = reactive({ mode: '', station: '', name: '', error: '' })
-const stationEditor = ref(null)
-const projectStationPage = ref(1)
-const projectStationPageSize = 25
-const filteredProjectStations = computed(() => {
-  const search = projectStationSearch.value.trim().toUpperCase()
-  return (projectStations.value ?? []).filter(({ station, name }) =>
-    station.toUpperCase().includes(search) || name.toUpperCase().includes(search))
-})
-const projectStationPageCount = computed(() => Math.max(1, Math.ceil(filteredProjectStations.value.length / projectStationPageSize)))
-const shownProjectStations = computed(() => {
-  const start = (projectStationPage.value - 1) * projectStationPageSize
-  return filteredProjectStations.value.slice(start, start + projectStationPageSize)
-})
-const emptySettingsForm = () => ({ storage: '', archive_targets: [], archive_late_window: '', frame_cache_mib: '', mqtt_broker: '', mqtt_username: '', mqtt_password: '', topics: '' })
-const settingsForm = reactive(emptySettingsForm())
-const settingsSection = ref('runtime')
-const settingsNavigation = [['runtime', '运行状态', Monitor], ['storage', '存储设置', Box], ['mqtt', 'MQTT 设置', Connection]]
-const settingsStatus = reactive({
-  storage: { dirty: false, saving: false, message: '', error: '' },
-  mqtt: { dirty: false, saving: false, message: '', error: '' },
-})
+
+
+// Overview and stations
 const live = ref(null)
 const liveError = ref('')
+const stationDetailsFailed = ref(false)
+const stationDetailsUpdated = ref(0)
+function updateStationDetails(stations) {
+  state.stations = stations
+  stationDetailsUpdated.value = Date.now()
+  stationDetailsFailed.value = false
+}
 const liveLoading = ref(false)
 const ingestHealth = shallowRef(null)
 const ingestHealthUnavailable = ref(false)
 const mqtt = shallowRef(null)
 const mqttUnavailable = ref(false)
-const stationSearch = ref('')
-const stationPage = ref(1)
-const pageSizes = [100, 200, 500, 1000]
-const stationPageSize = ref(200)
-let waveChart, waveChartBox, chartModule, waveRequest, timer, fileTimer, liveRequest, pageRequest, mqttRequest, projectStationsRequest
-let session = new AbortController()
-let fileTracksToday = true
-
+const realtimeRefreshSeconds = 3
 const cards = computed(() => {
   const data = state.overview || {}
   return [['接入台站', data.stations, '台', Monitor],
@@ -140,6 +80,13 @@ const trend = computed(() => {
     return { day, bytes, percent: 100 * bytes / maximum }
   })
 })
+const stationFilter = ref('all')
+const stationSearch = ref('')
+const stationSource = ref('mqtt')
+const jopensStations = ref(null)
+const stationPage = ref(1)
+const pageSizes = [100, 200, 500, 1000]
+const stationPageSize = ref(200)
 const stationLive = computed(() => live.value?.preview === false ? live.value : null)
 const stationKey = ({ station, network, station_group }) => JSON.stringify([station, network, station_group])
 const liveRows = computed(() => {
@@ -154,6 +101,9 @@ const stationProjectNames = computed(() => {
   }
   return projects
 })
+function projectsForStation(station) {
+  return stationProjectNames.value.get(station)?.join('、') ?? state.stationProjects?.default_project_name
+}
 const stationRows = computed(() => {
   const byStation = new Map()
   for (const row of state.stations || []) {
@@ -166,11 +116,12 @@ const stationRows = computed(() => {
   }
   const search = stationSearch.value.trim().toUpperCase()
   return [...byStation.entries()]
-    .filter(([, row]) => row.station.toUpperCase().includes(search))
+    .filter(([, row]) => stationFilter.value === 'all' || row.status === stationFilter.value)
+    .filter(([, row]) => !search || [row.network, row.station, row.station_group, row.channels].join('.').toUpperCase().includes(search))
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([, row]) => ({
       ...row,
-      project_names: stationProjectNames.value.get(row.station)?.join('、') ?? state.stationProjects?.default_project_name,
+      project_names: projectsForStation(row.station),
     }))
 })
 const stationPageCount = computed(() => Math.max(1, Math.ceil(stationRows.value.length / stationPageSize.value)))
@@ -182,21 +133,6 @@ const rows = computed(() => {
   if (page.value === 'stations') return shownStationRows.value
   return state.files?.items || []
 })
-watch([stationSearch, stationPageSize], () => { stationPage.value = 1 })
-watch(stationPageCount, count => { stationPage.value = Math.min(stationPage.value, count) })
-watch(projectStationSearch, () => { projectStationPage.value = 1 })
-watch(projectStationPageCount, count => { projectStationPage.value = Math.min(projectStationPage.value, count) })
-watch(activeProjectId, id => {
-  projectStationsRequest?.abort()
-  projectStations.value = null
-  projectStationSearch.value = ''
-  projectStationPage.value = 1
-  projectStationError.value = ''
-  stationForm.mode = ''
-  if (id) loadProjectStations()
-})
-watch(dialog, value => { if (value) dialogMounted.value = true })
-
 const ingestHistory = computed(() => ingestHealth.value?.history ?? [])
 const ingestLatest = computed(() => {
   const latest = ingestHealth.value?.latest
@@ -207,7 +143,7 @@ const ingestAlert = computed(() => !ingestMissing.value && Boolean(ingestHealth.
 const ingestStall = computed(() => !ingestMissing.value && Boolean(ingestHealth.value?.stall))
 const ingestStations = computed(() => ingestHealth.value?.stations ?? [])
 const ingestPeak = computed(() => Math.max(1, ...ingestHistory.value.map(row => Number(row.submitted) || 0)))
-const ingestBar = row => `${Math.max(3, Math.round(100 * (Number(row.submitted) || 0) / ingestPeak.value))}%`
+const ingestBar = row => `${Math.max(['warning', 'danger'].includes(row.color) ? 12 : 4, 100 * (Number(row.submitted) || 0) / ingestPeak.value)}%`
 const ingestLabels = { good: '正常', warning: '异常或偏高', danger: '丢弃报文', idle: '无提交', missing: '统计缺失' }
 const ingestTypicalVolume = computed(() => {
   const counts = ingestHistory.value.map(row => Number(row.submitted)).filter(count => count > 0).sort((a, b) => a - b)
@@ -221,6 +157,7 @@ function ingestStatus(row) {
   const waitLimit = ingestHealth.value?.push_warn_ms ?? 500
   if (row.dropped > 0 || row.layout_overflow > 0) return { color: 'danger', label: '丢弃报文' }
   const warnings = []
+  if (row.empty_payload > 0) warnings.push('空报文')
   if (row.queue_bytes >= queueLimit) warnings.push('写入队列积压')
   if (row.push_max_ms >= waitLimit) warnings.push('入队等待偏高')
   if (row.invalid > 0) warnings.push('解码失败')
@@ -295,7 +232,12 @@ function show(value, key) {
 }
 
 function showCell(row, key) {
-	if (key === 'project' && row.project_deleted) return `${row.project}（已删除）`
+  const ns = key === 'latest' ? row.last_sample_ns : key === 'seen' ? row.seen_ns : null
+  // Keep the subsecond digits out of JS Number and Date.
+  if (typeof ns === 'string' && /^\d{10,}$/.test(ns)) {
+    return seenFormat.format(new Date(Number(ns.slice(0, -9)) * 1000)) + '.' + ns.slice(-9)
+  }
+  if (key === 'project' && row.project_deleted) return `${row.project}（已删除）`
   if (key === 'sample_rates_hz' && row[key]) return `${row[key]} Hz`
   if (key === 'sample_rate_hz') {
     const rate = 1 / row.delta
@@ -307,6 +249,130 @@ function showCell(row, key) {
   return show(row[key], key)
 }
 
+
+// Projects
+const form = reactive({ id: '', originalId: '', name: '', numberEditable: false })
+const dialogTitle = computed(() => ({ wave: 'SAC 波形（北京时间）', 'project-delete': '删除项目' })[dialog.value] || (form.originalId ? '编辑项目' : '新增项目'))
+const projectFormError = ref('')
+const savingProject = ref(false)
+const selectedProjectId = ref('')
+const projectSearch = ref('')
+const projectNotice = ref('')
+const filteredProjects = computed(() => {
+  const term = projectSearch.value.trim().toLowerCase()
+  return (state.projects ?? []).filter(({ id, name }) =>
+    id.toLowerCase().includes(term) || name.toLowerCase().includes(term))
+})
+const activeProject = computed(() => {
+  const projects = state.projects || []
+  return projects.find(project => project.id === selectedProjectId.value) ?? projects[0]
+})
+const activeProjectId = computed(() => page.value === 'projects' && authorization.value ? activeProject.value?.id : undefined)
+const projectStations = shallowRef(null)
+const projectStationsLoading = ref(false)
+const projectStationSearch = ref('')
+const projectStationError = ref('')
+const savingProjectStation = ref(false)
+const stationForm = reactive({ mode: '', station: '', name: '', error: '' })
+const stationEditor = ref(null)
+const projectStationPage = ref(1)
+const projectStationPageSize = 25
+const filteredProjectStations = computed(() => {
+  const search = projectStationSearch.value.trim().toUpperCase()
+  return (projectStations.value ?? []).filter(({ station, name }) =>
+    station.toUpperCase().includes(search) || name.toUpperCase().includes(search))
+})
+const projectStationPageCount = computed(() => Math.max(1, Math.ceil(filteredProjectStations.value.length / projectStationPageSize)))
+const shownProjectStations = computed(() => {
+  const start = (projectStationPage.value - 1) * projectStationPageSize
+  return filteredProjectStations.value.slice(start, start + projectStationPageSize)
+})
+
+// Files and waveform state
+const filter = ref('')
+const fileFrom = ref(chinaDate(6))
+const fileTo = ref(chinaDate())
+const fileHour = ref('')
+const fileHours = Array.from({ length: 24 }, (_, hour) => String(hour).padStart(2, '0'))
+const fileQuery = ref({ q: '', from: fileFrom.value, to: fileTo.value, hour: fileHour.value })
+const fileCursors = ref([''])
+const filePageSize = ref(200)
+const filePageCount = computed(() => state.files?.total == null ? null : Math.ceil(state.files.total / filePageSize.value))
+let fileTotalUpdatedAt = 0
+const waveRows = shallowRef([])
+const waveChoices = shallowRef([])
+const downloadingFiles = ref(false)
+let batchRequest
+const batchIndex = ref(0)
+const batchError = ref('')
+const selectedBytes = computed(() => waveChoices.value.reduce((n, row) => n + row.size, 0))
+const batches = computed(() => {
+  const groups = []
+  let bytes = 0
+  for (const row of waveChoices.value) {
+    if (!groups.length || bytes + row.size > 512 * 1024 ** 2 || groups.at(-1).length >= 1000) {
+      groups.push([])
+      bytes = 0
+    }
+    groups.at(-1).push(row)
+    bytes += row.size
+  }
+  return groups
+})
+const waveChoiceIDs = computed(() => new Set(waveChoices.value.map(row => row.id)))
+const canCompareWaves = computed(() => waveChoices.value.length > 1)
+const waveTraces = shallowRef([])
+const waveFailures = shallowRef([])
+const waveBox = ref(null)
+const waveNormalization = ref('station')
+const waveGain = ref(1)
+const waveInterval = ref(40)
+const waveSampling = ref('decimate')
+const waveError = ref('')
+const waveLoading = ref(false)
+const wavePage = ref(1)
+const wavePageSize = 8
+const wavePageCount = computed(() => Math.ceil(waveRows.value.length / wavePageSize))
+const effectiveIntervals = computed(() => [...new Set(waveTraces.value.map(({ trace }) =>
+  Number(trace.interval_ms.toFixed(2))))].sort((a, b) => a - b))
+
+// Settings state
+function compactDuration(value) {
+  return (value ?? '').replace(/^(\d+h)(\d+)m(\d+(?:\.\d+)?)s$/, (_, hours, minutes, seconds) =>
+    hours + (Number(minutes) ? minutes + 'm' : '') + (Number(seconds) ? seconds + 's' : ''))
+}
+const emptySettingsForm = () => ({ storage: '', archive_targets: [], archive_late_window: '', mqtt_max_past: '', frame_cache_mib: '', mqtt_broker: '', mqtt_username: '', mqtt_password: '', topics: '' })
+const settingsForm = reactive(emptySettingsForm())
+const settingsSection = ref('runtime')
+const hourReview = ref(null)
+const settingsNavigation = [['runtime', '运行状态', Monitor], ['storage', '存储设置', Box], ['mqtt', 'MQTT 设置', Connection], ['jopens', 'JOPENS', DataLine]]
+const settingsStatus = reactive({
+  jopens: { dirty: false },
+  storage: { dirty: false, saving: false, message: '', error: '' },
+  mqtt: { dirty: false, saving: false, message: '', error: '' },
+})
+
+// Shared state
+const initial = location.hash.slice(1)
+const page = ref(nav.some(n => n[0] === initial) ? initial : 'overview')
+const title = computed(() => nav.find(n => n[0] === page.value)[1])
+const authorization = ref(sessionStorage.getItem('sac-auth') || '')
+const usernameInput = ref('')
+const passwordInput = ref('')
+const error = ref('')
+const refreshError = ref('')
+const loginError = ref('')
+const loginPending = ref(false)
+const busy = ref(false)
+const state = reactive({})
+const dialog = ref('')
+const dialogMounted = ref(false)
+let waveChart, waveChartBox, chartModule, waveRequest, timer, fileTimer, liveRequest, pageRequest, mqttRequest, projectStationsRequest
+let healthLoading = false
+let session = new AbortController()
+let fileTracksToday = true
+
+// Data loading
 async function api(path, options = {}) {
   const signal = options.signal ? AbortSignal.any([session.signal, options.signal]) : session.signal
   const response = await fetch(`/api/${path}`, { ...options, signal, headers: { Authorization: authorization.value, ...options.headers } })
@@ -314,7 +380,7 @@ async function api(path, options = {}) {
   if (!response.ok) {
     const data = await response.json().catch(() => ({}))
     signal.throwIfAborted()
-    const message = data.error || `请求失败 (${response.status})`
+    const message = response.status === 401 ? '登录已失效，请重新登录。' : data?.error || `请求失败 (${response.status})`
     if (response.status === 401) {
       logout()
       loginError.value = message
@@ -322,6 +388,25 @@ async function api(path, options = {}) {
     throw new Error(message)
   }
   return response
+}
+async function loadIngestHealth(parentSignal = session.signal) {
+  if (healthLoading || parentSignal.aborted) return
+  healthLoading = true
+  const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(statusTimeoutMs)])
+  try {
+    const data = await (await api('ingest/health', { signal })).json()
+    if (!parentSignal.aborted) {
+      ingestHealth.value = data
+      ingestHealthUnavailable.value = false
+    }
+  } catch {
+    if (!parentSignal.aborted) {
+      ingestHealth.value = null
+      ingestHealthUnavailable.value = true
+    }
+  } finally {
+    healthLoading = false
+  }
 }
 async function load(refreshLive = true, background = false, cursors = fileCursors.value) {
   if (!authorization.value) return
@@ -347,25 +432,23 @@ async function load(refreshLive = true, background = false, cursors = fileCursor
         if (pageRequest === request) busy.value = false
       })
       const stations = read('stations').then(data => {
-        if (!request.signal.aborted) state.stations = data
-      })
-      const health = read('ingest/health').then(data => {
-        if (request.signal.aborted) return
-        ingestHealth.value = data
-        ingestHealthUnavailable.value = false
+        if (!request.signal.aborted) updateStationDetails(data)
       }, () => {
-        if (request.signal.aborted) return
-        ingestHealth.value = null
-        ingestHealthUnavailable.value = true
+        if (!request.signal.aborted) stationDetailsFailed.value = true
       })
+      const health = loadIngestHealth(request.signal)
       const [result] = await Promise.allSettled([overview, stations, health])
       if (result.status === 'rejected') throw result.reason
     } else if (target === 'stations') {
+      jopensStations.value?.refreshCounts()
       const [stations, stationProjects] = await Promise.all([
         api('stations', options).then(response => response.json()),
         api('stations/projects', options).then(response => response.json()),
       ])
-      if (!request.signal.aborted) Object.assign(state, { stations, stationProjects })
+      if (!request.signal.aborted) {
+        updateStationDetails(stations)
+        state.stationProjects = stationProjects
+      }
     } else if (target === 'storage') {
       const [storage, settings] = await Promise.all([
         api('storage', options).then(response => response.json()),
@@ -378,7 +461,8 @@ async function load(refreshLive = true, background = false, cursors = fileCursor
         Object.assign(settingsForm, {
           storage: settings.storage,
           archive_targets: settings.archive_targets ?? [],
-          archive_late_window: settings.archive_late_window,
+          archive_late_window: compactDuration(settings.archive_late_window),
+          mqtt_max_past: compactDuration(settings.mqtt_max_past),
           frame_cache_mib: settings.frame_cache_mib,
         })
       }
@@ -413,7 +497,6 @@ async function load(refreshLive = true, background = false, cursors = fileCursor
       return
     }
     refreshError.value = target === 'overview' ? '归档统计暂时无法读取，请稍后刷新。' : err.message
-    if (!authorization.value) loginError.value = err.message
   } finally {
     if (pageRequest === request) {
       pageRequest = null
@@ -422,11 +505,11 @@ async function load(refreshLive = true, background = false, cursors = fileCursor
   }
 }
 
-async function loadLive() {
+async function loadLive(background = false) {
   liveRequest?.abort()
   const request = new AbortController()
   liveRequest = request
-  liveLoading.value = true
+  liveLoading.value = !background
   const preview = page.value === 'overview'
   try {
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(statusTimeoutMs)])
@@ -436,9 +519,11 @@ async function loadLive() {
     if (request.signal.aborted) return
     live.value = null
     liveError.value = err.name === 'TimeoutError' ? '读取台站在线状态超时' : err.message
-    if (!authorization.value) loginError.value = err.message
   } finally {
-    if (liveRequest === request) liveLoading.value = false
+    if (liveRequest === request) {
+      liveRequest = null
+      liveLoading.value = false
+    }
   }
 }
 
@@ -470,52 +555,8 @@ function refreshPage() {
   if (activeProjectId.value && !savingProjectStation.value) loadProjectStations()
 }
 
-function searchFiles() {
-  if (!fileFrom.value || !fileTo.value || fileFrom.value > fileTo.value ||
-      Date.parse(fileTo.value) - Date.parse(fileFrom.value) > 30 * 86_400_000) {
-    error.value = '请选择有效的日期范围，单次最多 31 天。'
-    return
-  }
-  waveChoices.value = []
-  fileQuery.value = { ...fileQuery.value, q: filter.value, from: fileFrom.value, to: fileTo.value, hour: fileHour.value }
-  fileTracksToday = fileFrom.value === chinaDate(6) && fileTo.value === chinaDate()
-  fileCursors.value = ['']
-  state.files = null
-  load()
-}
 
-function nextFiles() {
-  const cursor = state.files?.next_cursor
-  if (cursor && !busy.value) load(false, false, [...fileCursors.value, cursor])
-}
-
-function previousFiles() {
-  if (fileCursors.value.length > 1 && !busy.value) load(false, false, fileCursors.value.slice(0, -1))
-}
-
-function setPageSize(count) {
-  if (page.value !== 'files') {
-    stationPageSize.value = count
-    return
-  }
-  filePageSize.value = count
-  fileCursors.value = ['']
-  state.files = null
-  load()
-}
-
-function showProjectFiles(project) {
-  fileQuery.value = { ...fileQuery.value, project }
-  state.files = null
-  waveChoices.value = []
-  if (page.value === 'files') {
-    fileCursors.value = ['']
-    load()
-  } else {
-    navigate('files')
-  }
-}
-
+// Session and navigation actions
 function basicAuthorization(username, password) {
   const bytes = new TextEncoder().encode(`${username}:${password}`)
   let binary = ''
@@ -524,21 +565,31 @@ function basicAuthorization(username, password) {
 }
 async function startSession() {
   if (loginPending.value) return
+  const username = usernameInput.value.trim()
+  if (!username || !passwordInput.value) {
+    loginError.value = !username ? '请输入用户名。' : '请输入密码。'
+    return
+  }
   loginError.value = ''
   loginPending.value = true
-  const candidate = basicAuthorization(usernameInput.value.trim(), passwordInput.value)
   try {
-    const response = await fetch('/api/session', { headers: { Authorization: candidate } })
-    if (!response.ok) {
-      const data = await response.json().catch(() => ({}))
-      throw new Error(data.error || `登录失败 (${response.status})`)
+    const candidate = basicAuthorization(username, passwordInput.value)
+    const response = await fetch('/api/session', { headers: { Authorization: candidate }, signal: AbortSignal.timeout(15000) })
+    if (response.status !== 204) {
+      loginError.value = response.status === 401 ? '用户名或密码错误，请重新输入。'
+        : response.status === 403 ? '该账号没有登录权限，请联系管理员。'
+        : response.status === 429 ? '登录请求过于频繁，请稍后再试。'
+        : '登录服务暂时不可用，请稍后重试。'
+      return
     }
-    authorization.value = candidate
     sessionStorage.setItem('sac-auth', candidate)
+    authorization.value = candidate
     passwordInput.value = ''
     await Promise.all([load(), loadMQTT()])
   } catch (err) {
-    loginError.value = err.message
+    loginError.value = err.name === 'TimeoutError' ? '登录超时，请检查网络后重试。'
+      : ['SecurityError','QuotaExceededError'].includes(err.name) ? '无法保存登录状态，请检查浏览器的存储设置。'
+      : '无法连接登录服务，请检查网络后重试。'
   } finally {
     loginPending.value = false
   }
@@ -551,6 +602,8 @@ function cancelLoading() {
   refreshError.value = ''
 }
 function logout() {
+  stationDetailsFailed.value = false
+  stationDetailsUpdated.value = 0
   session.abort()
   session = new AbortController()
   cancelLoading()
@@ -566,6 +619,7 @@ function logout() {
   ingestHealthUnavailable.value = false
   for (const status of Object.values(settingsStatus)) Object.assign(status, { dirty: false, saving: false, message: '', error: '' })
   Object.assign(settingsForm, emptySettingsForm())
+  hourReview.value = null
   settingsSection.value = 'runtime'
   savingProject.value = false
   savingProjectStation.value = false
@@ -581,16 +635,8 @@ function logout() {
   dialog.value = ''
 }
 function navigate(name) { if (name !== page.value) page.value = name }
-watch(page, name => {
-  cancelLoading()
-  history.replaceState(null, '', `#${name}`)
-  if (name === 'files') {
-    fileCursors.value = ['']
-    state.files = null
-  }
-  if (name === 'stations') stationPage.value = 1
-  load()
-})
+
+// Project actions
 async function save() {
   if (savingProject.value) return
   const requestSession = session
@@ -690,8 +736,132 @@ async function saveStation() {
     if (!requestSession.signal.aborted) savingProjectStation.value = false
   }
 }
+function openProject(row, mode = 'project') {
+  Object.assign(form, { id: row?.id ?? '', originalId: row?.id ?? '', name: row?.name ?? '', numberEditable: !!row?.number_editable })
+  projectFormError.value = ''
+  projectNotice.value = ''
+  dialog.value = mode
+}
+
+// File actions and downloads
+function searchFiles() {
+  if (!fileFrom.value || !fileTo.value || fileFrom.value > fileTo.value ||
+      Date.parse(fileTo.value) - Date.parse(fileFrom.value) > 30 * 86_400_000) {
+    error.value = '请选择有效的日期范围，单次最多 31 天。'
+    return
+  }
+  waveChoices.value = []
+  fileQuery.value = { ...fileQuery.value, q: filter.value, from: fileFrom.value, to: fileTo.value, hour: fileHour.value }
+  fileTracksToday = fileFrom.value === chinaDate(6) && fileTo.value === chinaDate()
+  fileCursors.value = ['']
+  state.files = null
+  load()
+}
+
+function nextFiles() {
+  const cursor = state.files?.next_cursor
+  if (cursor && !busy.value) load(false, false, [...fileCursors.value, cursor])
+}
+
+function previousFiles() {
+  if (fileCursors.value.length > 1 && !busy.value) load(false, false, fileCursors.value.slice(0, -1))
+}
+
+function setPageSize(count) {
+  if (page.value !== 'files') {
+    stationPageSize.value = count
+    return
+  }
+  filePageSize.value = count
+  fileCursors.value = ['']
+  state.files = null
+  load()
+}
+
+function showProjectFiles(project) {
+  fileQuery.value = { ...fileQuery.value, project }
+  state.files = null
+  waveChoices.value = []
+  if (page.value === 'files') {
+    fileCursors.value = ['']
+    load()
+  } else {
+    navigate('files')
+  }
+}
+
+function cancelBatch() {
+  batchRequest?.abort()
+  batchRequest = null
+  downloadingFiles.value = false
+}
+async function saveDownload(path, filename, options) {
+  const requestSession = session
+  try {
+    const file = await (await api(path, options)).blob()
+    if (requestSession.signal.aborted || options?.signal?.aborted) return false
+    const url = URL.createObjectURL(file)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 30_000)
+    return true
+  } catch (err) {
+    if (!requestSession.signal.aborted && !options?.signal?.aborted && page.value === 'files') {
+      if (options?.signal) batchError.value = err.message
+      else error.value = err.message
+    }
+    return false
+  }
+}
+
+function download(row) {
+  return saveDownload(`files/${row.id}/download`, row.name)
+}
+
+async function downloadSelected() {
+  if (downloadingFiles.value || !batches.value.length) return
+  if (batchIndex.value >= batches.value.length) batchIndex.value = 0
+  const rows = batches.value[batchIndex.value]
+  const request = new AbortController()
+  batchRequest = request
+  batchError.value = ''
+  downloadingFiles.value = true
+  try {
+    const suffix = batches.value.length > 1 ? `-${batchIndex.value + 1}` : ''
+    const ok = rows.length === 1
+      ? await saveDownload(`files/${rows[0].id}/download`, rows[0].name, { signal: request.signal })
+      : await saveDownload('files/batch-download', `SAC-files${suffix}.zip`, {
+        signal: request.signal,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: rows.map(row => row.id) }),
+      })
+    if (ok && batchRequest === request) batchIndex.value++
+  } finally {
+    if (batchRequest === request) {
+      batchRequest = null
+      downloadingFiles.value = false
+    }
+  }
+}
+
+
+// Settings actions
 function markSettingsDirty(section) {
   Object.assign(settingsStatus[section], { dirty: true, message: '', error: '' })
+}
+async function confirmArchiveVolume(target) {
+  if (!window.confirm([`确认将 ${target.path} 绑定到当前存储？`, target.candidate_volume,
+    '请先核对磁盘或网络共享。确认后将恢复转存、移除已转存的本地副本，并清理此位置缺失文件的索引。'].join('\n'))) return
+  try {
+    await api('storage/confirm-volume', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: target.id, token: target.volume_token }),
+    })
+    await load(false)
+  } catch (e) { window.alert(e.message) }
 }
 async function saveSettings(section) {
   const status = settingsStatus[section]
@@ -701,7 +871,7 @@ async function saveSettings(section) {
   const values = section === 'storage' ? {
     storage: settingsForm.storage,
     archive_targets: settingsForm.archive_targets.map(target => ({ ...target, min_free_gib: Number(target.min_free_gib) || 0 })),
-    archive_late_window: settingsForm.archive_late_window,
+    archive_late_window: settingsForm.archive_late_window, mqtt_max_past: settingsForm.mqtt_max_past,
     frame_cache_mib: Number(settingsForm.frame_cache_mib),
   } : {
     mqtt_broker: settingsForm.mqtt_broker,
@@ -739,12 +909,14 @@ function removeArchiveTarget(index) {
   settingsForm.archive_targets.splice(index, 1)
   markSettingsDirty('storage')
 }
-function openProject(row, mode = 'project') {
-  Object.assign(form, { id: row?.id ?? '', originalId: row?.id ?? '', name: row?.name ?? '', numberEditable: !!row?.number_editable })
-  projectFormError.value = ''
-  projectNotice.value = ''
-  dialog.value = mode
+function openHourReview(review) {
+  hourReview.value = review
+  settingsSection.value = 'jopens'
+  navigate('storage')
+  window.scrollTo(0,0)
 }
+
+// Waveform preview
 function toggleWaveChoice(row) {
   if (waveChoiceIDs.value.has(row.id)) {
     waveChoices.value = waveChoices.value.filter(choice => choice.id !== row.id)
@@ -834,50 +1006,70 @@ watch([dialog, waveRows, wavePage, waveInterval, waveSampling], () => {
   if (dialog.value === 'wave') loadWave()
 })
 watch([waveTraces, waveNormalization, waveGain], drawWave, { flush: 'post' })
-async function saveDownload(path, filename, options) {
-  const requestSession = session
-  try {
-    const file = await (await api(path, options)).blob()
-    if (requestSession.signal.aborted) return
-    const url = URL.createObjectURL(file)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    link.click()
-    setTimeout(() => URL.revokeObjectURL(url), 30_000)
-  } catch (err) { if (!requestSession.signal.aborted && page.value === 'files') error.value = err.message }
-}
-
-function download(row) {
-  return saveDownload(`files/${row.id}/download`, row.name)
-}
-
-async function downloadSelected() {
-  const rows = waveChoices.value
-  if (!rows.length || downloadingFiles.value) return
-  downloadingFiles.value = true
-  try {
-    if (rows.length === 1) {
-      await download(rows[0])
-    } else {
-      await saveDownload('files/batch-download', 'SAC-files.zip', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: rows.map(row => row.id) }),
-      })
-    }
-  } finally {
-    downloadingFiles.value = false
-  }
-}
-
 const resize = () => { if (waveChart) drawWave() }
+
+// Watchers
+watch([stationSearch, stationFilter, stationPageSize], () => { stationPage.value = 1 })
+watch(stationPageCount, count => { stationPage.value = Math.min(stationPage.value, count) })
+watch(projectStationSearch, () => { projectStationPage.value = 1 })
+watch(projectStationPageCount, count => { projectStationPage.value = Math.min(projectStationPage.value, count) })
+watch(activeProjectId, id => {
+  projectStationsRequest?.abort()
+  projectStations.value = null
+  projectStationSearch.value = ''
+  projectStationPage.value = 1
+  projectStationError.value = ''
+  stationForm.mode = ''
+  if (id) loadProjectStations()
+})
+watch(dialog, value => { if (value) dialogMounted.value = true })
+
+watch(() => page.value === 'overview' && !!authorization.value, (active, _, onCleanup) => {
+  if (!active) return
+  const poll = setInterval(() => {
+    if (!liveRequest) loadLive(true)
+    loadIngestHealth()
+  }, realtimeRefreshSeconds * 1000)
+  onCleanup(() => clearInterval(poll))
+}, { immediate: true })
+watch(() => page.value === 'stations' && stationSource.value === 'mqtt' && !!authorization.value, (active, _, onCleanup) => {
+  if (!active) return
+  const poll = setInterval(() => {
+    if (!liveRequest) loadLive(true)
+    if (!busy.value && !pageRequest) load(false, true)
+  }, realtimeRefreshSeconds * 1000)
+  onCleanup(() => clearInterval(poll))
+}, { immediate: true })
+watch(stationSource, source => {
+  if (source === 'mqtt' && page.value === 'stations' && authorization.value && !liveRequest) loadLive()
+})
+
+watch(page, name => {
+  cancelBatch()
+  cancelLoading()
+  history.replaceState(null, '', `#${name}`)
+  if (name === 'files') {
+    fileCursors.value = ['']
+    state.files = null
+  }
+  if (name === 'stations') {
+    stationPage.value = 1
+    stationSource.value = 'mqtt'
+  }
+  load()
+})
+watch(waveChoices, () => {
+  cancelBatch()
+  batchIndex.value = 0
+  batchError.value = ''
+}, { flush: 'sync' })
+
+// Lifecycle
 onMounted(() => {
   if (authorization.value) refreshPage()
   timer = setInterval(() => {
     if (!authorization.value) return
     loadMQTT()
-    if ((page.value === 'overview' || page.value === 'stations') && !liveLoading.value) loadLive()
     if (page.value !== 'files' && !busy.value && !pageRequest) load(false, true)
   }, refreshSeconds * 1000)
   fileTimer = setInterval(() => {
@@ -894,11 +1086,12 @@ onMounted(() => {
   window.addEventListener('resize', resize)
 })
 onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest?.abort(); mqttRequest?.abort(); waveRequest?.abort(); clearInterval(timer); clearInterval(fileTimer); window.removeEventListener('resize', resize); disposeWaveChart() })
+
 </script>
 
 <template>
   <main v-if="!authorization" class="login">
-    <form class="login-box" aria-labelledby="login-heading" @submit.prevent="startSession">
+    <form class="login-box" aria-labelledby="login-heading" novalidate @submit.prevent="startSession">
       <div class="login-brand">
         <span class="wave-mark" aria-hidden="true"><span></span></span>
         <div>
@@ -943,7 +1136,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
         <div class="failure" role="alert" v-if="error || refreshError">{{ error || refreshError }}</div>
         <template v-if="page === 'overview'">
           <p v-if="ingestAlert" class="failure ingest-banner" role="alert">
-            采集告警：上一分钟丢弃 {{ ingestLatest.dropped ?? 0 }} 条报文（队列满/写入失败），请查看下方「采集健康」。
+            采集告警：本分钟丢弃 {{ ingestLatest.dropped ?? 0 }} 条报文（队列满/写入失败），请查看下方「采集健康」。
           </p>
           <div class="cards overview-cards">
             <article class="online-card">
@@ -964,10 +1157,10 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             </article>
           </div>
           <article class="panel ingest-panel" :class="{ 'ingest-alert': ingestAlert }" aria-labelledby="ingest-health-title">
-            <div class="panel-heading">
-              <h2 id="ingest-health-title">采集健康 <span class="config-path">每分钟统计 · 最近 {{ ingestHealth?.window_minutes ?? 60 }} 分钟</span></h2>
-              <span class="badge" :class="ingestAlert ? 'offline' : ingestStall || ingestMissing || ingestHealthUnavailable ? 'warning' : ingestLatest.submitted ? 'good' : 'neutral'" role="status">
-                {{ ingestHealthUnavailable ? '统计暂不可用' : ingestAlert ? '告警：正在丢弃数据' : ingestStall ? '注意：归档落后' : ingestMissing ? '统计缺失' : ingestLatest.submitted ? '正常' : ingestLatest.minute != null ? '无提交' : '等待统计' }}
+            <div class="panel-heading status-heading">
+              <h2 id="ingest-health-title">采集健康 <span class="config-path">每 {{ realtimeRefreshSeconds }} 秒更新 · 近 {{ ingestHealth?.window_minutes ?? 60 }} 分钟</span></h2>
+              <span class="badge" :class="ingestAlert ? 'offline' : ingestStall || ingestMissing || ingestHealthUnavailable || ingestLatest.empty_payload > 0 ? 'warning' : ingestLatest.submitted ? 'good' : 'neutral'" role="status">
+                {{ ingestHealthUnavailable ? '统计暂不可用' : ingestAlert ? '告警：正在丢弃数据' : ingestStall ? '注意：归档落后' : ingestMissing ? '统计缺失' : ingestLatest.empty_payload > 0 ? '收到空报文，详见丢帧台站' : ingestLatest.submitted ? '正常' : ingestLatest.minute != null ? '无提交' : '等待统计' }}
               </span>
             </div>
             <div class="ingest-metrics">
@@ -976,8 +1169,8 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <p>{{ ingestLatest.submitted ?? '—' }} / {{ ingestLatest.written ?? '—' }}</p>
               </div>
               <div>
-                <div class="metric-label">丢弃报文</div>
-                <p :class="{ danger: ingestAlert }">{{ ingestLatest.dropped ?? '—' }}</p>
+                <div class="metric-label">丢弃报文 / 空报文</div>
+                <p><span :class="{ danger: ingestAlert }">{{ ingestLatest.dropped ?? '—' }}</span> / {{ ingestLatest.empty_payload ?? '—' }}</p>
               </div>
               <div>
                 <div class="metric-label">写入队列积压</div>
@@ -997,7 +1190,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <span v-for="row in ingestBars" :key="row.minute"
                   :class="row.color"
                   :style="{ height: row.color === 'missing' ? '100%' : ingestBar(row) }"
-                  :title="`${minuteLabel(row.minute)} · ${row.label}${row.color === 'missing' ? '' : ` · 提交 ${row.submitted} · 写入 ${row.written} · 丢弃 ${row.dropped} · 入队 ${row.push_max_ms ?? 0} ms`}`"></span>
+                  :title="`${minuteLabel(row.minute)} · ${row.label}${row.color === 'missing' ? '' : ` · 提交 ${row.submitted} · 写入 ${row.written} · 丢弃 ${row.dropped} · 空报文 ${row.empty_payload ?? 0} · 入队 ${row.push_max_ms ?? 0} ms`}`"></span>
               </div>
               <ul class="ingest-legend" aria-label="采集状态图例">
                 <li v-for="(label, color) in ingestLabels" :key="color"><i :class="color" aria-hidden="true"></i>{{ label }}</li>
@@ -1054,24 +1247,25 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             <section v-if="ingestStations.length" class="table-panel ingest-stations" aria-labelledby="ingest-stations-title">
               <div class="panel-heading">
                 <h3 id="ingest-stations-title">丢帧台站</h3>
-                <span class="config-path">最近 10 分钟 · 详情为最近一次丢弃原因</span>
+                <span class="config-path">最近 10 分钟累计 · 详情为最近一次异常原因</span>
               </div>
               <div class="table-scroll"><table>
-                <thead><tr><th scope="col">台站</th><th scope="col">时间越界</th><th scope="col">格式错误</th><th scope="col">详情</th></tr></thead>
+                <thead><tr><th scope="col">台站</th><th scope="col">时间越界</th><th scope="col">格式错误</th><th scope="col">空报文</th><th scope="col">详情</th></tr></thead>
                 <tbody><tr v-for="row in ingestStations" :key="row.station">
-                  <td>{{ row.station }}</td><td>{{ row.stale }}</td><td>{{ row.invalid }}</td>
+                  <td>{{ row.station }}</td><td>{{ row.stale }}</td><td>{{ row.invalid }}</td><td>{{ row.empty_payload ?? 0 }}</td>
                   <td class="detail-cell" :title="row.detail">{{ row.detail || '—' }}</td>
                 </tr></tbody>
               </table></div>
             </section>
           </article>
-        </template>
-        <template v-if="page === 'overview'">
+          <Jopens view="status" :api="api" @review="openHourReview" />
           <article class="panel table-panel">
-            <div class="panel-heading station-heading">
-              <h2>在线台站 <span class="badge good" v-if="live">{{ live.online }} 台</span></h2>
+            <div class="panel-heading station-heading status-heading">
+              <h2>在线台站 <span class="badge good" v-if="live">{{ live.online }} 台</span> <span v-if="live" class="config-path">每 {{ realtimeRefreshSeconds }} 秒刷新 · 近 {{ live.window_seconds }} 秒波形</span></h2>
             </div>
-            <p v-if="live" class="online-window">最近 {{ live.window_seconds }} 秒收到波形包 · 每 {{ refreshSeconds }} 秒刷新</p>
+            <p v-if="stationDetailsFailed" role="alert" class="failure">
+              台站资料刷新失败。{{ stationDetailsUpdated ? '归档信息可能已过期，上次更新于北京时间 ' + cacheUpdateFormat.format(stationDetailsUpdated) : '归档信息暂不可用' }}。
+            </p>
             <div class="table-scroll live-table">
               <table>
                 <thead><tr><th v-for="[key,label] in columns.live" :key="key" scope="col">{{ label }}</th></tr></thead>
@@ -1117,7 +1311,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <p class="settings-metric-value">{{ size(state.storage?.available) }} <small>可用</small></p>
                 <p class="config-path">{{ state.storage?.path || '—' }}</p>
                 <p v-if="state.storage?.capacity" class="config-path">总容量 {{ size(state.storage.capacity) }}</p>
-                <p v-if="state.storage?.archive_late_window" class="config-path">迟到补写窗口 {{ state.storage.archive_late_window }}</p>
+                <p v-if="state.storage?.archive_late_window" class="config-path">归档等待期 {{ compactDuration(state.storage.archive_late_window) }}</p>
                 <span v-if="state.storage && !state.storage.accessible" class="badge offline">不可访问</span>
                 <span v-else-if="state.storage?.capacity && state.storage.available < state.storage.capacity / 10" class="badge warning">可用空间低于 10%</span>
               </article>
@@ -1143,6 +1337,9 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               </article>
             </div>
 
+            <Jopens view="status" :api="api" @review="openHourReview">
+              <ElButton @click="settingsSection = 'jopens'">JOPENS 设置</ElButton>
+            </Jopens>
             <section class="panel settings-archive-status" aria-labelledby="settings-target-status-title">
               <div class="panel-heading settings-section-heading">
                 <h2 id="settings-target-status-title">归档位置运行状态</h2>
@@ -1159,6 +1356,10 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                   </header>
                   <p class="config-path">{{ target.path }}</p>
                   <p v-if="target.error" class="settings-archive-error">{{ target.error }}</p>
+                  <template v-if="target.volume_token">
+                    <p class="config-path">当前存储 {{ target.candidate_volume }}</p>
+                    <ElButton native-type="button" @click="confirmArchiveVolume(target)">确认绑定当前存储</ElButton>
+                  </template>
                   <dl class="settings-archive-metrics">
                     <div>
                       <dt>可用空间</dt>
@@ -1206,9 +1407,13 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                   <ElInput v-model="settingsForm.frame_cache_mib" aria-label="波形缓存容量（MiB）" type="number" min="1" step="1" required @input="markSettingsDirty('storage')" />
                   <span class="settings-note">保存后在线调整内存容量。</span>
                 </label>
-                <label>迟到补写窗口
-                  <ElInput v-model="settingsForm.archive_late_window" aria-label="迟到补写窗口" placeholder="例如 24h" @input="markSettingsDirty('storage')" />
-                  <span class="settings-note">所有 MQTT 台站共用，重启服务后生效。</span>
+                <label>MQTT 迟到接收时限
+                  <ElInput v-model="settingsForm.mqtt_max_past" aria-label="MQTT 迟到接收时限" placeholder="例如 720h" @input="markSettingsDirty('storage')" />
+                  <span class="settings-note">超过时限的 MQTT 数据将被忽略，重启后生效。</span>
+                </label>
+                <label>归档等待期
+                  <ElInput v-model="settingsForm.archive_late_window" aria-label="归档等待期" placeholder="例如 24h" @input="markSettingsDirty('storage')" />
+                  <span class="settings-note">归档前额外保留 2 小时缓冲，重启后生效。</span>
                 </label>
               </fieldset>
             </section>
@@ -1239,7 +1444,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             </div>
           </form>
 
-          <form v-else class="panel settings-config interactive-form" aria-labelledby="settings-mqtt-title" @submit.prevent="saveSettings('mqtt')">
+          <form v-else-if="settingsSection === 'mqtt'" class="panel settings-config interactive-form" aria-labelledby="settings-mqtt-title" @submit.prevent="saveSettings('mqtt')">
             <div class="panel-heading settings-section-heading">
               <div>
                 <h2 id="settings-mqtt-title">MQTT 连接与订阅</h2>
@@ -1378,14 +1583,21 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             </div>
           </div>
         </template>
-        <article v-else class="panel table-panel">
+        <template v-else>
+        <nav v-if="page === 'stations'" class="settings-navigation" aria-label="台站数据源">
+          <button type="button" :aria-pressed="stationSource === 'mqtt'" @click="stationSource = 'mqtt'"><Connection />MQTT 台站</button>
+          <button type="button" :aria-pressed="stationSource === 'jopens'" @click="stationSource = 'jopens'"><DataLine />JOPENS 台站</button>
+        </nav>
+        <Jopens ref="jopensStations" view="stations" v-if="page === 'stations' && stationSource === 'jopens'"
+          :api="api" :projects-for-station="projectsForStation" :station-filters="StationFilters" :file-refresh-seconds="refreshSeconds" />
+        <article v-else class="panel table-panel" :class="{ 'mqtt-stations': page === 'stations' }">
           <template v-if="page === 'stations'">
             <div class="panel-heading station-heading">
-              <h2>台站列表 <span v-if="stationLive" class="badge good">在线 {{ stationLive.online }} 台</span></h2>
-              <ElInput v-model="stationSearch" class="station-search" aria-label="搜索台站" placeholder="按台站编号搜索" clearable />
+              <h2>MQTT 台站列表 <span v-if="stationLive" class="badge good">在线 {{ stationLive.online }} 台</span></h2>
+              <small v-if="liveError" role="status">台站在线状态暂不可用</small>
+              <small v-else><template v-if="stationLive">最近 {{ stationLive.window_seconds }} 秒收到波形包为在线 · </template>实时状态每 {{ realtimeRefreshSeconds }} 秒刷新</small>
             </div>
-            <p v-if="liveError" class="online-window" role="status">台站在线状态暂不可用</p>
-            <p v-else-if="stationLive" class="online-window">最近 {{ stationLive.window_seconds }} 秒收到波形包为在线 · 每 {{ refreshSeconds }} 秒刷新</p>
+            <StationFilters v-model:search="stationSearch" v-model:filter="stationFilter" label="搜索 MQTT 台站" />
           </template>
           <form v-if="page==='files'" class="panel-heading search archive-search" @submit.prevent="searchFiles">
             <label>起始日期 <input v-model="fileFrom" type="date" required /></label>
@@ -1400,9 +1612,16 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             <ElButton type="primary" native-type="submit" :disabled="busy">搜索</ElButton>
             <div class="file-batch-actions">
               <ElButton native-type="button" :type="canCompareWaves ? 'primary' : undefined" :disabled="!canCompareWaves" @click="preview(waveChoices)">对比波形<span v-if="waveChoices.length">（{{ waveChoices.length }}）</span></ElButton>
-              <ElButton native-type="button" :type="waveChoices.length ? 'primary' : undefined" :icon="Download" :disabled="!waveChoices.length" :loading="downloadingFiles" @click="downloadSelected">批量下载</ElButton>
+              <ElButton native-type="button" :type="waveChoices.length ? 'primary' : undefined" :icon="Download" :disabled="!waveChoices.length" :loading="downloadingFiles" @click="downloadSelected">
+                {{ downloadingFiles ? '正在下载' : batches.length && batchIndex === batches.length ? '重新下载' : batches.length > 1 ? '下载第 ' + (batchIndex + 1) + ' 批' : '批量下载' }}
+              </ElButton>
+              <ElButton v-if="downloadingFiles" native-type="button" @click="cancelBatch">取消下载</ElButton>
             </div>
           </form>
+          <p v-if="page === 'files' && waveChoices.length" class="settings-note" role="status">
+            已选 {{ waveChoices.length }} 个文件，约 {{ size(selectedBytes) }} · 已发起 {{ batchIndex }}/{{ batches.length }} 批下载（每包最多 512 MiB，单文件直接下载）
+          </p>
+          <p v-if="page === 'files' && batchError" class="failure" role="alert">{{ batchError }}</p>
           <div v-if="page === 'files' && fileQuery.project" class="project-file-filter">
             <span class="badge">项目 {{ fileQuery.project }}</span>
             <button class="link" @click="showProjectFiles('')">查看全部项目</button>
@@ -1467,6 +1686,10 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             </template>
           </footer>
         </article>
+        </template>
+        <KeepAlive>
+          <Jopens view="settings" :review="hourReview" @reviewed="hourReview = null" v-if="page === 'storage' && settingsSection === 'jopens'" :api="api" @dirty="settingsStatus.jopens.dirty = $event" />
+        </KeepAlive>
       </section>
     </main>
     <ElDialog v-if="dialogMounted" class="console-dialog" :class="{ 'wave-dialog': dialog === 'wave' }"
@@ -1526,3 +1749,16 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
     </ElDialog>
   </div>
 </template>
+
+<style>
+.station-filters,.station-filters .choices {display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:13px;color:var(--muted)}
+.station-filters {padding:0 20px 15px}
+.station-filters .el-input {width:240px}
+.station-filters .choices {gap:3px;background:#f2f6fb;padding:3px;border-radius:7px}
+.station-filters .choices button {padding:5px 12px;border:0;border-radius:5px;color:inherit;background:transparent}
+.station-filters .choices button[aria-pressed=true] {color:var(--accent);background:white;box-shadow:0 1px 4px #1839611c;font-weight:600}
+@container(max-width:850px){
+  .station-filters {padding-inline:12px}
+  .station-filters .choices button {padding-inline:8px}
+}
+</style>

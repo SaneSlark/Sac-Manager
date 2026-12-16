@@ -2,34 +2,123 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"sacmanager/internal/config"
 	"sacmanager/internal/wave"
 )
+
+func (s *Server) storageRoutes(api *gin.RouterGroup, client mqttStatus) {
+	api.POST("/storage/confirm-volume", s.confirmArchiveVolume)
+	api.GET("/storage", func(c *gin.Context) {
+		ctx := c.Request.Context()
+		var bytes, files, pending int64
+		var oldest sql.NullInt64
+		if err := s.readDB().QueryRowContext(ctx, `SELECT bytes,files FROM file_storage WHERE id=1`).Scan(&bytes, &files); err != nil {
+			failed(c, err)
+			return
+		}
+		if err := s.readDB().QueryRowContext(ctx, `SELECT COUNT(*),MIN(hour) FROM (
+			SELECT hour FROM wave_direct_hours WHERE project=?1 AND finalized=0 AND hour<?2
+			UNION ALL
+			SELECT h.hour FROM wave_hours h WHERE h.project=?1 AND h.pending_since>0 AND h.hour<?2
+			AND NOT EXISTS (SELECT 1 FROM wave_direct_hours d WHERE d.project=h.project AND d.hour=h.hour
+				AND (d.relative=h.relative OR d.archive_relative=h.relative))
+		)`, s.cfg.Direct.Project, time.Now().UTC().Truncate(time.Hour).Unix()).Scan(&pending, &oldest); err != nil {
+			failed(c, err)
+			return
+		}
+		status, err := os.Stat(s.cfg.Storage)
+		capacity, available, capacityErr := diskSpace(s.cfg.Storage)
+		result := gin.H{"path": s.cfg.Storage, "accessible": err == nil && status.IsDir(), "indexed_bytes": bytes, "files": files, "mqtt_broker": s.mqttBroker, "mqtt_connected": client != nil && client.Subscribed(), "mqtt_transport_connected": client != nil && client.IsConnectionOpen()}
+		if capacityErr == nil {
+			result["capacity"] = capacity
+			result["available"] = available
+		}
+		result["pending_archives"] = pending
+		if oldest.Valid {
+			result["oldest_pending_hour"] = oldest.Int64
+		}
+		var databaseBytes int64
+		for _, filename := range []string{s.cfg.Database, s.cfg.Database + "-wal", s.cfg.Database + "-shm"} {
+			if info, err := os.Stat(filename); err == nil {
+				databaseBytes += info.Size()
+			}
+		}
+		result["database_bytes"] = databaseBytes
+		if total, free, err := diskSpace(filepath.Dir(s.cfg.Database)); err == nil {
+			result["database_capacity"], result["database_available"] = total, free
+			result["database_low_space"] = total > 0 && free < total/10
+		}
+		result["archive_targets"] = s.archiveTargets()
+		result["archive_targets_pending"] = s.archiveTargetsPending()
+		result["archive_late_window"] = s.cfg.Direct.ArchiveLateWindow.String()
+		result["mqtt_max_past"] = s.cfg.Direct.MaxPast.String()
+		c.JSON(200, result)
+	})
+}
+
+func (s *Server) confirmArchiveVolume(c *gin.Context) {
+	var req struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	if c.ShouldBindJSON(&req) != nil || req.Token == "" || s.archives == nil {
+		c.JSON(400, gin.H{"error": "无效的归档确认请求"})
+		return
+	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	if !s.archiveTargetsPending() {
+		for _, target := range s.archiveTargets() {
+			if target.ID != req.ID || target.VolumeToken != req.Token {
+				continue
+			}
+			if err := wave.ConfirmArchiveVolume(c.Request.Context(), s.db, target.Path, req.Token); err != nil {
+				c.JSON(409, gin.H{"error": err.Error()})
+				return
+			}
+			plan := s.archives.active.Load()
+			s.archives.requested.Store(newArchivePlan(plan.targets))
+			select {
+			case s.archives.wake <- struct{}{}:
+			default:
+			}
+			c.Status(204)
+			return
+		}
+	}
+	c.JSON(409, gin.H{"error": "归档状态已变化，请刷新后重新确认"})
+}
 
 const archiveCheckInterval = time.Hour
 
 type archiveTargetStatus struct {
 	config.ArchiveTarget
 	archiveTargetCounts
-	Capacity     uint64 `json:"capacity"`
-	Available    uint64 `json:"available"`
-	Checked      bool   `json:"checked"`
-	Phase        string `json:"phase,omitempty"`
-	LastCheckAt  int64  `json:"last_check_at,omitempty"`
-	NextCheckAt  int64  `json:"next_check_at,omitempty"`
-	LastMovedAt  int64  `json:"last_moved_at,omitempty"`
-	LastBatch    int    `json:"last_batch"`
-	Error        string `json:"error,omitempty"`
-	CountsReady  bool   `json:"counts_ready"`
-	lastActivity time.Time
+	Capacity        uint64 `json:"capacity"`
+	Available       uint64 `json:"available"`
+	Checked         bool   `json:"checked"`
+	Phase           string `json:"phase,omitempty"`
+	LastCheckAt     int64  `json:"last_check_at,omitempty"`
+	NextCheckAt     int64  `json:"next_check_at,omitempty"`
+	LastMovedAt     int64  `json:"last_moved_at,omitempty"`
+	LastBatch       int    `json:"last_batch"`
+	Error           string `json:"error,omitempty"`
+	VolumeToken     string `json:"volume_token,omitempty"`
+	CandidateVolume string `json:"candidate_volume,omitempty"`
+	CountsReady     bool   `json:"counts_ready"`
+	lastActivity    time.Time
 }
 
 type archiveTargetCounts struct {
@@ -83,7 +172,27 @@ func (s *Server) runArchives(ctx context.Context, collector *wave.Collector) {
 		planCtx, cancel := context.WithCancel(ctx)
 		var workers sync.WaitGroup
 		for slot := range plan.targets {
-			workers.Go(func() { s.runArchiveTarget(planCtx, ctx, collector, plan, slot) })
+			recheck := make(chan struct{})
+			workers.Go(func() { s.runArchiveTarget(planCtx, ctx, collector, plan, slot, recheck) })
+			workers.Go(func() {
+				target := plan.targets[slot]
+				for planCtx.Err() == nil {
+					if err := collector.ReconcileArchive(planCtx, target.ID, target.Path); err != nil && planCtx.Err() == nil {
+						if status := plan.health[slot].Load(); status != nil && status.Phase == "idle" {
+							log.Printf("SAC archive check %s: %v", target.ID, err)
+							select {
+							case recheck <- struct{}{}:
+							default:
+							}
+						}
+					}
+					select {
+					case <-planCtx.Done():
+						return
+					case <-time.After(time.Minute):
+					}
+				}
+			})
 		}
 		if len(plan.targets) > 0 {
 			workers.Go(func() { s.refreshArchiveCounts(planCtx, plan) })
@@ -105,7 +214,7 @@ func (s *Server) archiveTargetsPending() bool {
 	return s.archives != nil && s.archives.requested.Load() != s.archives.active.Load()
 }
 
-func (s *Server) runArchiveTarget(ctx, batchCtx context.Context, collector *wave.Collector, plan *archivePlan, slot int) {
+func (s *Server) runArchiveTarget(ctx, batchCtx context.Context, collector *wave.Collector, plan *archivePlan, slot int, recheck <-chan struct{}) {
 	target := plan.targets[slot]
 	delay := time.NewTimer(0)
 	defer delay.Stop()
@@ -115,6 +224,7 @@ func (s *Server) runArchiveTarget(ctx, batchCtx context.Context, collector *wave
 		case <-ctx.Done():
 			return
 		case <-delay.C:
+		case <-recheck:
 		}
 		polling := archiveTargetStatus{ArchiveTarget: target, lastActivity: time.Now()}
 		if recent := plan.health[slot].Load(); recent != nil {
@@ -125,6 +235,7 @@ func (s *Server) runArchiveTarget(ctx, batchCtx context.Context, collector *wave
 		polling.LastCheckAt = polling.lastActivity.Unix()
 		polling.NextCheckAt = 0
 		polling.Error = ""
+		polling.VolumeToken, polling.CandidateVolume = "", ""
 		plan.health[slot].Store(&polling)
 		status, err := runArchiveRound(ctx, batchCtx, collector, plan, slot, polling)
 		if ctx.Err() != nil {
@@ -135,14 +246,23 @@ func (s *Server) runArchiveTarget(ctx, batchCtx context.Context, collector *wave
 		if err != nil {
 			status.Phase = "retry"
 			status.Error = err.Error()
+			var mismatch *wave.VolumeMismatch
+			if errors.As(err, &mismatch) {
+				status.VolumeToken = mismatch.Token
+				status.CandidateVolume = mismatch.Identity
+			}
 			if status.Error != lastError {
 				log.Printf("SAC archive target %s: %v", target.ID, err)
 			}
 		}
 		lastError = status.Error
-		status.NextCheckAt = status.lastActivity.Add(archiveCheckInterval).Unix()
+		interval := archiveCheckInterval
+		if err != nil && !status.Checked {
+			interval = time.Minute
+		}
+		status.NextCheckAt = status.lastActivity.Add(interval).Unix()
 		plan.health[slot].Store(&status)
-		delay.Reset(archiveCheckInterval)
+		delay.Reset(interval)
 	}
 }
 
@@ -150,6 +270,11 @@ func runArchiveRound(ctx, batchCtx context.Context, collector *wave.Collector, p
 	target := plan.targets[slot]
 	reserve := target.MinFreeGiB << 30
 	status.LastBatch = 0
+	status.Checked = false
+	status.Capacity, status.Available = 0, 0
+	if err := collector.PrepareArchive(ctx, target.Path); err != nil {
+		return status, err
+	}
 	var roundErr error
 	for ctx.Err() == nil {
 		// Recheck available space before copying each page of an active round.
@@ -190,7 +315,7 @@ func runArchiveRound(ctx, batchCtx context.Context, collector *wave.Collector, p
 
 func (s *Server) loadArchiveCounts(ctx context.Context, plan *archivePlan) error {
 	targets := plan.targets
-	backlogs, err := wave.ArchiveBacklogs(ctx, s.readDB(), s.cfg.Direct.Project, wave.ArchiveCutoff(time.Now(), s.cfg.Direct.MaxPast), len(targets))
+	backlogs, err := wave.ArchiveBacklogs(ctx, s.readDB(), s.cfg.Direct.Project, wave.ArchiveCutoff(time.Now(), s.cfg.Direct.ArchiveLateWindow), len(targets))
 	if err != nil {
 		return err
 	}

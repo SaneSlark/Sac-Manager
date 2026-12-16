@@ -17,6 +17,7 @@ import (
 )
 
 type message struct {
+	shift    time.Duration // retained across backfill and write retries
 	topic    string
 	payload  []byte
 	ack      func()
@@ -35,6 +36,7 @@ type Collector struct {
 	channelMapping   string
 	rawLayout        string
 	rawLayouts       map[string]string
+	archiveWindow    time.Duration
 	maxPast          time.Duration
 	maxFuture        time.Duration
 	queue            *Queue
@@ -114,7 +116,7 @@ func (c *Collector) noteArrival(topic string, now time.Time) {
 // stationDrops attributes discarded frames to their station so operators can
 // tell a clock-skewed device from a broken one.
 type stationDrops struct {
-	stale, invalid             uint64
+	stale, invalid, empty      uint64
 	staleDetail, invalidDetail string
 }
 
@@ -131,7 +133,7 @@ func NewCollector(db *sql.DB, project, storage, channelMapping, rawLayout string
 		channelMapping: channelMapping,
 		rawLayout:      rawLayout,
 		rawLayouts:     rawLayouts,
-		maxPast:        maxPast,
+		maxPast:        maxPast, archiveWindow: maxPast,
 		maxFuture:      maxFuture,
 		queue:          NewQueue(QueueCapacityBytes),
 		writeRecovery:  NewQueue(writeRecoveryBytes),
@@ -143,6 +145,7 @@ func NewCollector(db *sql.DB, project, storage, channelMapping, rawLayout string
 		arrivals:       make(map[string]arrivalState),
 	}
 	archive.noteCacheGap = collector.requestCachedGap
+	collector.publishFrameCache(time.Now())
 	return collector, nil
 }
 
@@ -183,6 +186,19 @@ func (c *Collector) Submit(ctx context.Context, topic string, payload []byte, ac
 	}
 	if ctx.Err() != nil {
 		c.dropped.Add(1)
+		return
+	}
+	// A zero-byte publish contains no waveform to archive. Account for it
+	// before Push so it cannot be mistaken for queue overflow.
+	if len(payload) == 0 {
+		station, ok := Address(topic)
+		if !ok {
+			station = Station{"?", "?", topic}
+		}
+		c.noteDrop(station, "empty")
+		if ack != nil {
+			ack()
+		}
 		return
 	}
 	received := time.Now()
@@ -236,6 +252,7 @@ func (c *Collector) Run(ctx context.Context) error {
 	}
 	finalizeCtx, stopFinalizer := context.WithCancel(ctx)
 	var workers sync.WaitGroup
+	workers.Go(func() { c.runReports(finalizeCtx, c.persistReport) })
 	workers.Go(func() { c.runFinalization(finalizeCtx, root) })
 	workers.Go(func() { c.runRecentAudit(finalizeCtx, root) })
 	if c.diagnostics != nil {
@@ -277,6 +294,9 @@ func (c *Collector) runFinalization(ctx context.Context, root *os.Root) {
 }
 
 func (c *Collector) decodeMessage(item message, count bool) (Station, []Frame, error) {
+	return c.decodeWithLink(item, count, nil)
+}
+func (c *Collector) decodeWithLink(item message, count bool, link *int32) (Station, []Frame, error) {
 	if count {
 		c.decoded.Add(1)
 	}
@@ -288,7 +308,7 @@ func (c *Collector) decodeMessage(item message, count bool) (Station, []Frame, e
 		}
 		return station, nil, nil
 	}
-	frames, err := Decode(station, item.payload, c.channelMapping, c.layout(station))
+	frames, err := decodeLinked(station, item.payload, c.channelMapping, c.layout(station), link)
 	if err != nil && !errors.Is(err, errRawLayout) {
 		if count {
 			c.invalid.Add(1)
@@ -305,6 +325,7 @@ func (c *Collector) decodeMessage(item message, count bool) (Station, []Frame, e
 			}
 			continue
 		}
+		frame.Start = frame.Start.Add(item.shift)
 		accepted = append(accepted, frame)
 	}
 	if len(accepted) == 0 {
@@ -329,7 +350,9 @@ func (c *Collector) noteDrop(station Station, reason string, details ...string) 
 	if len(details) > 0 {
 		detail = clipDetail(details[0])
 	}
-	if reason == "stale" {
+	if reason == "empty" {
+		entry.empty++
+	} else if reason == "stale" {
 		entry.stale++
 		if detail != "" {
 			entry.staleDetail = detail
@@ -380,6 +403,7 @@ func clipDetail(detail string) string {
 
 type stationDrop struct {
 	Station string `json:"station"`
+	Empty   int64  `json:"empty_payload"`
 	Stale   int64  `json:"stale"`
 	Invalid int64  `json:"invalid"`
 	Detail  string `json:"detail"`
@@ -403,13 +427,26 @@ func (c *Collector) takeDrops() []stationDrop {
 			}
 			detail += entry.invalidDetail
 		}
-		rows = append(rows, stationDrop{Station: key, Stale: int64(entry.stale), Invalid: int64(entry.invalid), Detail: detail})
+		if entry.empty > 0 {
+			if detail != "" {
+				detail += "；"
+			}
+			detail += "空报文：MQTT 消息体为 0 字节，未收到波形数据"
+		}
+		rows = append(rows, stationDrop{Station: key, Empty: int64(entry.empty), Stale: int64(entry.stale), Invalid: int64(entry.invalid), Detail: detail})
 	}
 	sort.Slice(rows, func(i, j int) bool {
-		return rows[i].Stale+rows[i].Invalid > rows[j].Stale+rows[j].Invalid
+		return rows[i].Stale+rows[i].Invalid+rows[i].Empty > rows[j].Stale+rows[j].Invalid+rows[j].Empty
 	})
 	if len(rows) > 20 {
-		rows = rows[:20]
+		// Keep every empty-payload count for the minute total.
+		keep := rows[:20]
+		for _, row := range rows[20:] {
+			if row.Empty > 0 {
+				keep = append(keep, row)
+			}
+		}
+		rows = keep
 	}
 	return rows
 }
@@ -424,7 +461,7 @@ func formatDrops(rows []stationDrop) string {
 	}
 	parts := make([]string, 0, len(shown))
 	for _, entry := range shown {
-		parts = append(parts, fmt.Sprintf("%s(stale=%d,invalid=%d)", entry.Station, entry.Stale, entry.Invalid))
+		parts = append(parts, fmt.Sprintf("%s(stale=%d,invalid=%d,empty_payload=%d)", entry.Station, entry.Stale, entry.Invalid, entry.Empty))
 	}
 	return "dropped_by_station=" + strings.Join(parts, " ")
 }
@@ -446,12 +483,92 @@ type IngestStats struct {
 	AcksDropped    int64 `json:"acks_dropped"`
 	LayoutDeferred int64 `json:"layout_deferred"`
 	LayoutOverflow int64 `json:"layout_overflow"`
+	EmptyPayload   int64 `json:"empty_payload"`
 	QueueBytes     int64 `json:"queue_bytes"`
 	PushMaxMS      int64 `json:"push_max_ms"`
 	PushWaitMS     int64 `json:"push_wait_ms"`
 }
 
-func (c *Collector) report(scheduledAt time.Time, queueDepth int) {
+// Keep counter rotation independent of both the SAC writer and SQLite.
+// The live worker exclusively owns the cache lists and publishes immutable
+// snapshots. The reporter only accesses the snapshot and atomic counters.
+type minuteReport struct {
+	stats                            IngestStats
+	drops                            []stationDrop
+	snapshot                         *FrameCacheSnapshot
+	evicted, replayed, checked, gaps uint64
+}
+
+// CurrentIngestStats reads the open minute without rotating any counters.
+func (c *Collector) CurrentIngestStats() IngestStats {
+	latency := c.queue.Latency()
+	stats := IngestStats{
+		Minute:         time.Now().Truncate(time.Minute).Unix(),
+		Submitted:      int64(c.submitted.Load()),
+		Decoded:        int64(c.decoded.Load()),
+		Written:        int64(c.written.Load()),
+		Invalid:        int64(c.invalid.Load()),
+		Stale:          int64(c.stale.Load()),
+		Dropped:        int64(c.dropped.Load()),
+		AcksDropped:    int64(c.acksDropped.Load()),
+		LayoutDeferred: int64(c.layoutDeferred.Load()),
+		LayoutOverflow: int64(c.layoutOverflow.Load()),
+		QueueBytes:     c.BacklogBytes(),
+		PushMaxMS:      latency.PushMS,
+		PushWaitMS:     latency.WaitMS,
+	}
+	c.dropMu.Lock()
+	for _, entry := range c.dropStats {
+		stats.EmptyPayload += int64(entry.empty)
+	}
+	c.dropMu.Unlock()
+	return stats
+}
+
+func (c *Collector) runReports(ctx context.Context, persist func(minuteReport)) {
+	pending := make(chan minuteReport, 60)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for report := range pending {
+			persist(report)
+		}
+	}()
+	defer func() { close(pending); <-done }()
+
+	// Timestamp each row by the start of the completed wall-clock minute.
+	// A restart within a minute contributes a partial first interval.
+	next := time.Now().Truncate(time.Minute).Add(time.Minute)
+	timer := time.NewTimer(time.Until(next))
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			now := time.Now()
+			if delay := now.Sub(next); delay > time.Second {
+				log.Printf("MQTT minute report delayed by %s, pending=%d", delay, len(pending))
+			}
+			deliverReport(pending, c.takeReport(next.Add(-time.Minute)))
+			next = time.Now().Truncate(time.Minute).Add(time.Minute)
+			timer.Reset(time.Until(next))
+		}
+	}
+}
+
+func deliverReport(pending chan<- minuteReport, report minuteReport) {
+	select {
+	case pending <- report:
+	default:
+		// Never stall SAC ingestion when SQLite is unavailable for a long
+		// time; missing minutes are treated as missing stats.
+		log.Printf("ingest stats queue full (capacity=%d), discarding minute %d", cap(pending), report.stats.Minute)
+	}
+}
+
+func (c *Collector) takeReport(scheduledAt time.Time) minuteReport {
+	queueDepth := c.queue.pendingAcks()
 	latency := c.queue.TakeLatency()
 	stats := IngestStats{
 		// A write can delay handling the tick past a minute boundary.
@@ -470,9 +587,8 @@ func (c *Collector) report(scheduledAt time.Time, queueDepth int) {
 		PushWaitMS:     latency.WaitMS,
 	}
 	qos0 := c.qos0.Swap(0)
-	snapshot := c.publishFrameCache(time.Now())
-	evicted := c.recentFrames.evicted
-	c.recentFrames.evicted = 0
+	snapshot := c.FrameCacheStatus()
+	evicted := c.recentFrames.evicted.Swap(0)
 	replayed := c.cacheReplayed.Swap(0)
 	checked, gaps := c.recentAudit.checked.Swap(0), c.recentAudit.gaps.Swap(0)
 	log.Printf("direct MQTT submitted=%d qos0=%d decoded=%d written=%d invalid=%d stale=%d dropped=%d acks_pending=%d acks_dropped=%d push_max_ms=%d push_wait_ms=%d queue_len=%d queue_bytes=%d queue_capacity=%d sac_write_failures=%d read_gap_max_ms=%d arrival_gaps=%d arrival_max_ms=%d raw_layout_deferred=%d raw_layout_overflow=%d sac_retry_pending=%d sac_retry_bytes=%d sac_retry_recovered=%d sac_retry_dropped=%d frame_cache_bytes=%d frame_cache_packets=%d frame_cache_replayed_windows=%d frame_cache_gap_dropped=%d",
@@ -487,11 +603,18 @@ func (c *Collector) report(scheduledAt time.Time, queueDepth int) {
 		snapshot.SpanSeconds, checked, gaps,
 		c.recentAudit.dropped.Swap(0), c.recentAudit.failures.Swap(0))
 	drops := c.takeDrops()
+	for _, drop := range drops {
+		stats.EmptyPayload += drop.Empty
+	}
 	if summary := formatDrops(drops); summary != "" {
 		log.Print(summary)
 	}
-	c.persistStats(stats, drops)
-	c.persistFrameCacheStats(stats.Minute, snapshot, evicted, replayed, checked, gaps)
+	return minuteReport{stats, drops, snapshot, evicted, replayed, checked, gaps}
+}
+
+func (c *Collector) persistReport(r minuteReport) {
+	c.persistStats(r.stats, r.drops)
+	c.persistFrameCacheStats(r.stats.Minute, r.snapshot, r.evicted, r.replayed, r.checked, r.gaps)
 }
 
 // persistStats writes the minute counters for the web health panel. Storage
@@ -517,10 +640,11 @@ func (c *Collector) persistStats(stats IngestStats, drops []stationDrop) {
 		return
 	}
 	for _, drop := range drops {
-		if _, err := db.Exec(`INSERT INTO wave_ingest_station_stats(minute,station,stale,invalid,detail) VALUES(?,?,?,?,?)
+		if _, err := db.Exec(`INSERT INTO wave_ingest_station_stats(minute,station,stale,invalid,detail,empty_payload) VALUES(?,?,?,?,?,?)
 			ON CONFLICT(minute,station) DO UPDATE SET stale=stale+excluded.stale,invalid=invalid+excluded.invalid,
+			empty_payload=empty_payload+excluded.empty_payload,
 			detail=CASE WHEN excluded.detail<>'' THEN excluded.detail ELSE detail END`,
-			stats.Minute, drop.Station, drop.Stale, drop.Invalid, drop.Detail); err != nil {
+			stats.Minute, drop.Station, drop.Stale, drop.Invalid, drop.Detail, drop.Empty); err != nil {
 			log.Printf("ingest station stats write failed: %v", err)
 			break
 		}

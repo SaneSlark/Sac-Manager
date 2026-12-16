@@ -5,9 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"log"
-	"math"
 	"os"
 	"path"
 	"sort"
@@ -17,7 +15,6 @@ import (
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 	"sacmanager/internal/protocol"
-	"sacmanager/internal/sac"
 )
 
 func (a *Archive) directPathID(relative string) string {
@@ -39,6 +36,13 @@ func (a *Archive) applyDirect(ctx context.Context, root *os.Root, data *segment)
 		if needed {
 			a.publishLocks[i].Lock()
 			defer a.publishLocks[i].Unlock()
+		}
+	}
+	if data.reports != nil {
+		var err error
+		keys, err = a.filterJOPENS(ctx, data, keys)
+		if err != nil || len(keys) == 0 {
+			return err
 		}
 	}
 	paths, err := a.writeDirectSegment(ctx, root, data, keys)
@@ -90,21 +94,9 @@ func (a *Archive) commitDirectMetadata(ctx context.Context, data *segment, keys 
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO projects(id,name) VALUES(?,?)`, a.project, a.project); err != nil {
 		return err
 	}
-	stations, err := tx.PrepareContext(ctx, `INSERT INTO wave_stations VALUES(?,?,?,?,?,?,?) ON CONFLICT(project,node) DO UPDATE SET
-		network=CASE WHEN excluded.last_seen>=last_seen THEN excluded.network ELSE network END,
-		station_group=CASE WHEN excluded.last_seen>=last_seen THEN excluded.station_group ELSE station_group END,
-		last_seen=max(last_seen,excluded.last_seen),last_sample=max(last_sample,excluded.last_sample),frames=frames+excluded.frames`)
-	if err != nil {
+	if err := a.writeStations(ctx, tx, data); err != nil {
 		return err
 	}
-	defer stations.Close()
-	for identity, seen := range data.Nodes {
-		station := seen.Station
-		if _, err := stations.ExecContext(ctx, a.project, identity, station.Network, station.Group, seen.Seen, seen.Sample, seen.Frames); err != nil {
-			return err
-		}
-	}
-
 	hours, err := tx.PrepareContext(ctx, `INSERT INTO wave_hours(project,hour,node,channel,rate,network,station_group,pending_since,arrived,relative,total,correction_ns,retain_history)
 		VALUES(?,?,?,?,?,?,?,0,?,?,?,?,0) ON CONFLICT(project,hour,node,channel,rate) DO UPDATE SET
 		network=excluded.network,station_group=excluded.station_group,pending_since=0,arrived=max(arrived,excluded.arrived),
@@ -124,6 +116,12 @@ func (a *Archive) commitDirectMetadata(ctx context.Context, data *segment, keys 
 		return err
 	}
 	defer markChanged.Close()
+	archiveCleanup, err := tx.PrepareContext(ctx, `INSERT OR REPLACE INTO sac_archive_cleanup(target_id,target_root,target_relative,hour,size,digest,created_at)
+		SELECT target_id,target_root,target_relative,hour,size,digest,? FROM sac_archive_moves WHERE file_id=?`)
+	if err != nil {
+		return err
+	}
+	defer archiveCleanup.Close()
 	clearArchive, err := tx.PrepareContext(ctx, `DELETE FROM sac_archive_moves WHERE file_id=?`)
 	if err != nil {
 		return err
@@ -137,7 +135,7 @@ func (a *Archive) commitDirectMetadata(ctx context.Context, data *segment, keys 
 			continue
 		}
 		station := values.Station
-		base := archiveName(key)
+		base := directBase(key)
 		relative := paths[base]
 		if relative == "" {
 			// The SAC write was skipped after retries: never index a file that
@@ -155,6 +153,9 @@ func (a *Archive) commitDirectMetadata(ctx context.Context, data *segment, keys 
 			}
 			fileID := a.directPathID(base)
 			if _, err := markChanged.ExecContext(ctx, now, fileID); err != nil {
+				return err
+			}
+			if _, err := archiveCleanup.ExecContext(ctx, now, fileID); err != nil {
 				return err
 			}
 			if _, err := clearArchive.ExecContext(ctx, fileID); err != nil {
@@ -183,7 +184,7 @@ func (a *Archive) writeDirectSegment(ctx context.Context, root *os.Root, data *s
 	traces := make(map[string]*trace)
 	var names []string
 	for _, key := range keys {
-		name := archiveName(key)
+		name := directBase(key)
 		group := data.Groups[key]
 		if group == nil {
 			continue
@@ -194,7 +195,7 @@ func (a *Archive) writeDirectSegment(ctx context.Context, root *os.Root, data *s
 			traces[name] = entry
 			names = append(names, name)
 		}
-		entry.batches = append(entry.batches, liveBatch{key: key, station: group.Station, reference: group.Encoded})
+		entry.batches = append(entry.batches, liveBatch{report: data.reports[key], key: key, station: group.Station, reference: group.Encoded})
 	}
 	recordFailed := func(names []string) {
 		if data.failedWrites == nil {
@@ -261,14 +262,15 @@ func (a *Archive) writeDirectSegment(ctx context.Context, root *os.Root, data *s
 					return err
 				}
 				entry := traces[name]
+				base := archiveName(entry.key)
 				var lastErr error
 				for attempt := 0; attempt < attempts; attempt++ {
-					relative, err := locateDirectName(root, name, knownNames[name])
+					relative, err := locateDirectName(root, base, knownNames[name])
 					if err == nil && knownNames[name].archived != "" {
 						err = a.restoreMovedTrace(writeCtx, root, a.directPathID(name), relative)
 					}
 					if err == nil {
-						err = a.writeLiveTrace(root, relative, entry.batches, nil)
+						err = a.writeLiveTrace(root, relative, entry.batches)
 					}
 					if err == nil {
 						resolved[i] = relative
@@ -329,293 +331,123 @@ func orderedDirectKeys(groups map[Key]*batch) []Key {
 	return keys
 }
 
-type directHour struct {
-	hour                   int64
-	node, channel, network string
-	group, relative        string
-	rate                   int
-	names                  directNameState
-	finalized              bool
+const maxDeferredRawRows = 8192
+const rawReplayBatch = 8
+
+type rawReplay struct {
+	digest   string
+	station  Station
+	received time.Time
+	frames   []Frame
+	paths    []string
 }
 
-type directHourCursor struct {
-	hour, rowID int64
+func (s *segment) addRawReplay(digest string, station Station, received time.Time, frames []Frame) {
+	replay := rawReplay{digest: digest, station: station, received: received, frames: frames}
+	for _, frame := range frames {
+		for _, part := range split(frame) {
+			s.addPart(station, part)
+			replay.paths = append(replay.paths, archiveName(part.Key))
+		}
+	}
+	s.rawReplay = append(s.rawReplay, replay)
 }
 
-func (a *Archive) finalizeClosed(ctx context.Context, now time.Time) error {
-	boundary := now.Add(-archiveGrace).UTC().Truncate(time.Hour).Unix()
-	if a.finalizeBoundary != boundary {
-		a.finalizeBoundary = boundary
-		a.finalizeCursor = directHourCursor{}
+func (s *segment) completeRawReplay(writtenPaths map[string]string) {
+	for _, replay := range s.rawReplay {
+		complete := len(replay.paths) > 0
+		for _, name := range replay.paths {
+			if writtenPaths[name] == "" {
+				complete = false
+				break
+			}
+		}
+		if complete {
+			s.noteReception(replay.station, replay.received, replay.frames)
+			s.AppliedRaw = append(s.AppliedRaw, replay.digest)
+		}
 	}
-	return a.finalizeDirectBatch(ctx, now, boundary, &a.finalizeCursor)
 }
 
-// The collector is the sole caller. Keep each pass short enough for live input
-// and defer failures so a damaged file cannot delay the next hour.
-func (a *Archive) finalizeDirectBatch(ctx context.Context, now time.Time, boundary int64, cursor *directHourCursor) error {
-	const batchSize = 32
-	stopAfter := time.Now().Add(100 * time.Millisecond)
-	if cursor.rowID == 0 {
-		cursor.hour = boundary
-	}
-	rows, err := a.reader.QueryContext(ctx, `SELECT rowid,hour,node,channel,rate,network,station_group,relative
-		FROM wave_direct_hours WHERE project=?1 AND finalized=0 AND hour<?2 AND finalize_retry<=?3
-		AND (hour<?4 OR (hour=?4 AND rowid>?5))
-		ORDER BY hour DESC,rowid LIMIT ?6`, a.project, boundary, now.Unix(), cursor.hour, cursor.rowID, batchSize)
-	if err != nil {
-		return err
-	}
-	type candidate struct {
-		rowID int64
-		item  directHour
-	}
-	var pending []candidate
-	for rows.Next() {
-		var entry candidate
-		item := &entry.item
-		if err := rows.Scan(&entry.rowID, &item.hour, &item.node, &item.channel, &item.rate, &item.network, &item.group, &item.relative); err != nil {
-			rows.Close()
+func persistDirectRaw(ctx context.Context, tx *sql.Tx, project string, data *segment) error {
+	data.deferredOverflow = 0
+	if len(data.Deferred) > 0 {
+		var used int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (
+			SELECT 1 FROM wave_raw_pending WHERE project=? AND payload_file='' AND raw_count=0 LIMIT ?)`, project, maxDeferredRawRows).Scan(&used); err != nil {
 			return err
 		}
-		pending = append(pending, entry)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
-	}
-	var failures error
-	for i, entry := range pending {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(failures, err)
+		for i := range data.Deferred {
+			raw := &data.Deferred[i]
+			raw.overflow = false
+			if used >= maxDeferredRawRows {
+				var alreadySaved bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM wave_raw_pending WHERE project=? AND digest=?)`, project, raw.digest).Scan(&alreadySaved); err != nil {
+					return err
+				}
+				if !alreadySaved {
+					raw.overflow = true
+					data.deferredOverflow += raw.receipts
+				}
+				continue
+			}
+			result, err := tx.ExecContext(ctx, `INSERT INTO wave_raw_pending(project,digest,topic,payload,received,payload_file)
+				VALUES(?,?,?,?,?,'') ON CONFLICT(project,digest) DO NOTHING`, project, raw.digest, raw.topic, raw.payload, raw.received.Unix())
+			if err != nil {
+				return err
+			}
+			added, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			used += int(added)
 		}
-		if i > 0 && time.Now().After(stopAfter) {
-			return failures
+	}
+	for _, digest := range data.AppliedRaw {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM wave_raw_pending WHERE project=? AND digest=? AND payload_file=''`, project, digest); err != nil {
+			return err
 		}
-		if a.ingestBusy != nil && a.ingestBusy() {
-			return failures
-		}
-		if err := a.tryFinalizeDirectHour(ctx, entry.item, now); err != nil {
-			failures = errors.Join(failures, fmt.Errorf("finalize %s: %w", entry.item.relative, err))
-		}
-		*cursor = directHourCursor{entry.item.hour, entry.rowID}
-	}
-	if len(pending) < batchSize {
-		*cursor = directHourCursor{}
-	}
-	return failures
-}
-
-func (a *Archive) tryFinalizeDirectHour(ctx context.Context, item directHour, now time.Time) error {
-	lock := a.publishLock(item.hour)
-	if !lock.TryLock() {
-		return nil
-	}
-	defer lock.Unlock()
-	if a.ingestBusy != nil && a.ingestBusy() {
-		return nil
-	}
-	// A late packet may have updated this trace after the scheduler read it.
-	err := a.reader.QueryRowContext(ctx, `SELECT archive_relative,rename_to,finalized FROM wave_direct_hours
-		WHERE project=? AND relative=?`, a.project, item.relative).Scan(&item.names.archived, &item.names.renameTo, &item.finalized)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if item.finalized {
-		return nil
-	}
-	if err := a.finalizeDirectHour(ctx, item, now); err != nil {
-		if errors.Is(err, errFinalizeYield) {
-			return nil
-		}
-		retry := time.Minute
-		if errors.Is(err, os.ErrNotExist) {
-			// The hour never produced a file (dead station or lost hour). New
-			// data resets finalize_retry, so back off instead of retrying every
-			// second and flooding the log.
-			retry = time.Hour
-		}
-		_, saveErr := a.db.ExecContext(ctx, `UPDATE wave_direct_hours SET finalize_retry=? WHERE project=? AND relative=?`,
-			now.Add(retry).Unix(), a.project, item.relative)
-		return errors.Join(err, saveErr)
 	}
 	return nil
 }
 
-func (a *Archive) finalizeDirectHour(ctx context.Context, item directHour, now time.Time) error {
-	if item.rate <= 0 {
-		return fmt.Errorf("invalid SAC sample rate %d", item.rate)
-	}
-
-	root, err := os.OpenRoot(a.storage)
+// This replays the inline records produced by the direct collector.
+func (c *Collector) replayDeferredRaw(ctx context.Context, root *os.Root, cursor int64) (int64, error) {
+	rows, err := c.archive.reader.QueryContext(ctx, `SELECT rowid,digest,topic,payload,received
+		FROM wave_raw_pending WHERE project=? AND payload_file='' AND rowid>? AND typeof(payload)='blob' AND length(payload)=?
+		AND length(CAST(topic AS BLOB))<=? AND typeof(received)='integer'
+		ORDER BY rowid LIMIT ?`, c.archive.project, cursor, rawPacketBytes, protocol.MaxMQTTTopicBytes, rawReplayBatch)
 	if err != nil {
-		return err
+		return cursor, err
 	}
-	defer root.Close()
-	relative, err := resolveDirectName(root, item.relative, item.names)
-	if err != nil {
-		return err
-	}
-	grid := sac.Grid{
-		Station: stationNode(item.node), Channel: item.channel, Network: item.network, Group: item.group,
-		Rate: item.rate, Hour: time.Unix(item.hour, 0).UTC(),
-	}
-	expected := item.rate * 3600
-	fileID := a.directPathID(item.relative)
-	var noteMissing func(int, int)
-	if a.noteCacheGap != nil {
-		station := Station{Network: grid.Network, Group: grid.Group, Node: grid.Station}
-		key := Key{item.hour, station.identity(), item.channel, item.rate}
-		noteMissing = func(from, to int) { a.noteCacheGap(key, from, to) }
-	}
-	facts, err := completeDirectFile(ctx, root, relative, grid, a.ingestBusy, noteMissing)
-	if err != nil {
-		return err
-	}
-	target := directNameWithMissing(item.relative, facts.missing)
-	if relative != target {
-		if _, err := root.Lstat(target); !errors.Is(err, os.ErrNotExist) {
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("SAC rename target is already occupied: %s", target)
+	defer rows.Close()
+	data := newSegment()
+	var last int64
+	for rows.Next() {
+		var item message
+		var digest string
+		var received int64
+		if err := rows.Scan(&last, &digest, &item.topic, &item.payload, &received); err != nil {
+			return cursor, err
 		}
-		if err := a.planDirectRename(ctx, item.relative, relative, item.names.renameTo, target); err != nil {
-			return err
+		item.received = time.Unix(received, 0)
+		station, frames, err := c.decodeMessage(item, false)
+		if err != nil || len(frames) == 0 {
+			continue
 		}
-		if _, err := resolveDirectName(root, item.relative, directNameState{relative, target}); err != nil {
-			return err
+		data.addRawReplay(digest, station, item.received, frames)
+	}
+	if err := rows.Err(); err != nil {
+		return cursor, err
+	}
+	if err := rows.Close(); err != nil {
+		return cursor, err
+	}
+	if len(data.rawReplay) > 0 {
+		if err := c.applyDirect(ctx, root, data); err != nil {
+			return last, err
 		}
+		c.recordWritten(uint64(len(data.AppliedRaw)))
 	}
-
-	tx, err := a.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM files WHERE project=? AND relative IN (?,?) AND source='mqtt-direct' AND id<>?`,
-		a.project, item.relative, relative, fileID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO files(id,project,source,name,relative,station,channel,start,delta,points,size,sha,received)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-		name=excluded.name,relative=excluded.relative,station=excluded.station,channel=excluded.channel,start=excluded.start,
-		delta=excluded.delta,points=excluded.points,size=excluded.size,sha=excluded.sha,received=excluded.received`,
-		fileID, a.project, "mqtt-direct", path.Base(target), target, grid.Station, grid.Channel,
-		grid.Hour.Format(time.RFC3339Nano), 1/float64(grid.Rate), expected, facts.size, "", now.Unix()); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE wave_direct_hours SET finalized=1,archive_relative=?,rename_to='',finalize_retry=0
-		WHERE project=? AND relative=?`, target, a.project, item.relative); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE wave_hours SET relative=?,published=CASE WHEN published=0 THEN ? ELSE published END,
-		pending_since=0,total=?,missing=? WHERE project=? AND hour=? AND channel=? AND rate=?
-		AND substr(node,instr(node,':')+1)=?`, target, now.Unix(), expected, facts.missing,
-		a.project, item.hour, item.channel, item.rate, grid.Station); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-type directFileFacts struct {
-	size    int64
-	missing int
-}
-
-var errFinalizeYield = errors.New("archive finalization is yielding to live input")
-
-func completeDirectFile(ctx context.Context, root *os.Root, relative string, grid sac.Grid, ingestBusy func() bool, noteMissing func(int, int)) (directFileFacts, error) {
-	var facts directFileFacts
-	file, err := root.OpenFile(relative, os.O_RDWR, 0640)
-	if err != nil {
-		return facts, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return facts, err
-	}
-	header, err := sac.ReadPrefix(file, info.Size())
-	if err != nil {
-		return facts, err
-	}
-	expected := grid.Rate * 3600
-	if header.Station != grid.Station || header.Channel != grid.Channel || !header.Start.Equal(grid.Hour) ||
-		math.Abs(header.Delta-1/float64(grid.Rate)) > 1e-7 || header.Points > expected {
-		return facts, fmt.Errorf("%s: %w", relative, errLiveHeader)
-	}
-	missing, err := countMissingSamples(ctx, file, header.Points, ingestBusy, noteMissing)
-	if err != nil {
-		return facts, err
-	}
-	for start := header.Points; start < expected; {
-		if err := ctx.Err(); err != nil {
-			return facts, err
-		}
-		if ingestBusy != nil && ingestBusy() {
-			return facts, errFinalizeYield
-		}
-		end := min(expected, start+32*1024)
-		if err := fillMissing(file, start, end); err != nil {
-			return facts, err
-		}
-		start = end
-	}
-	if header.Points < expected {
-		if err := updateLiveHeader(file, grid, expected); err != nil {
-			return facts, err
-		}
-	}
-	if err := file.Sync(); err != nil {
-		return facts, err
-	}
-	if err := syncStorageDir(root, path.Dir(relative)); err != nil {
-		return facts, err
-	}
-	if noteMissing != nil && header.Points < expected {
-		noteMissing(header.Points, expected)
-	}
-	info, err = file.Stat()
-	if err != nil {
-		return facts, err
-	}
-	return directFileFacts{size: info.Size(), missing: missing + expected - header.Points}, nil
-}
-
-func countMissingSamples(ctx context.Context, samples io.Reader, points int, ingestBusy func() bool, noteMissing func(int, int)) (int, error) {
-	var missing int
-	gapStart := -1
-	var buffer [128 * 1024]byte
-	for remaining := points; remaining > 0; {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		if ingestBusy != nil && ingestBusy() {
-			return 0, errFinalizeYield
-		}
-		count := min(remaining, len(buffer)/4)
-		if _, err := io.ReadFull(samples, buffer[:4*count]); err != nil {
-			return 0, err
-		}
-		for offset := 0; offset < count; offset++ {
-			value := math.Float32frombits(little.Uint32(buffer[offset*4:]))
-			if math.IsNaN(float64(value)) {
-				missing++
-				if noteMissing != nil && gapStart < 0 {
-					gapStart = points - remaining + offset
-				}
-			} else if gapStart >= 0 {
-				noteMissing(gapStart, points-remaining+offset)
-				gapStart = -1
-			}
-		}
-		remaining -= count
-	}
-	if gapStart >= 0 {
-		noteMissing(gapStart, points)
-	}
-	return missing, nil
+	return last, nil
 }

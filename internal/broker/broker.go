@@ -214,8 +214,10 @@ func validateSubscriptions(desired, granted map[string]byte) error {
 	for topic, requested := range desired {
 		if qos, ok := granted[topic]; !ok || qos > 2 {
 			return fmt.Errorf("subscription rejected for %s", topic)
-		} else if qos != requested {
-			return fmt.Errorf("subscription for %s granted QoS %d, requested %d", topic, qos, requested)
+		} else if qos > requested {
+			// MQTT allows a broker to grant a lower QoS than requested, but a
+			// higher grant is invalid and would change delivery semantics.
+			return fmt.Errorf("subscription for %s granted QoS %d above requested %d", topic, qos, requested)
 		}
 	}
 	return nil

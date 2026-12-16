@@ -5,14 +5,10 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
-	"math/rand"
-	"mime"
+	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -22,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"sacmanager/internal/config"
+	"sacmanager/internal/jopens"
 	"sacmanager/internal/protocol"
 	"sacmanager/internal/sac"
 	"sacmanager/internal/wave"
@@ -66,6 +63,9 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 		}
 		c.Next()
 	})
+	if s.jopens != nil {
+		s.jopensRoutes(api.Group("/jopens"))
+	}
 	api.GET("/session", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	api.POST("/admin/shutdown", func(c *gin.Context) {
 		if s.requestShutdown == nil {
@@ -75,243 +75,83 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 		s.requestShutdown()
 		c.JSON(http.StatusAccepted, gin.H{"stopping": true})
 	})
-	api.GET("/mqtt/status", func(c *gin.Context) {
-		subscribed := client != nil && client.Subscribed()
-		c.JSON(http.StatusOK, gin.H{
-			"subscribed": subscribed,
-			"connected":  subscribed || (client != nil && client.IsConnectionOpen()),
-		})
+	s.overviewRoutes(api, client)
+	s.projectRoutes(api)
+	s.healthRoutes(api)
+	s.stationRoutes(api)
+	s.storageRoutes(api, client)
+	s.settingsRoutes(api)
+	s.fileRoutes(api)
+	r.NoRoute(func(c *gin.Context) {
+		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead || strings.HasPrefix(c.Request.URL.Path, "/api/") {
+			c.Status(404)
+			return
+		}
+		// Assets use fixed names, so every response must be revalidated.
+		c.Header("Cache-Control", "no-cache")
+		http.FileServer(http.FS(web)).ServeHTTP(c.Writer, c.Request)
 	})
-	api.GET("/stations/live", func(c *gin.Context) {
-		rows := s.activity.online(time.Now().Add(-s.cfg.OnlineFor))
-		count := len(rows)
-		if c.Query("preview") == "1" && count > 10 {
-			rand.Shuffle(count, func(i, j int) { rows[i], rows[j] = rows[j], rows[i] })
-			rows = rows[:10]
+	return r
+}
+
+func failed(c *gin.Context, err error) {
+	if c.Request != nil {
+		log.Printf("API %s %s: %v", c.Request.Method, c.Request.URL.Path, err)
+	} else {
+		log.Printf("API error: %v", err)
+	}
+	_ = c.Error(err)
+	c.JSON(500, gin.H{"error": "请求失败，请检查服务状态"})
+}
+
+func asInt64(value any) int64 {
+	switch typed := value.(type) {
+	case int64:
+		return typed
+	case int:
+		return int64(typed)
+	case float64:
+		return int64(typed)
+	case []byte:
+		number, _ := strconv.ParseInt(string(typed), 10, 64)
+		return number
+	case string:
+		number, _ := strconv.ParseInt(typed, 10, 64)
+		return number
+	}
+	return 0
+}
+
+func query(ctx context.Context, db *sql.DB, statement string, args ...any) ([]map[string]any, error) {
+	rows, err := db.QueryContext(ctx, statement, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	results := make([]map[string]any, 0)
+	for rows.Next() {
+		values := make([]any, len(columns))
+		ptr := make([]any, len(columns))
+		for i := range values {
+			ptr[i] = &values[i]
 		}
-		c.JSON(http.StatusOK, gin.H{
-			"online": count, "items": rows, "window_seconds": s.cfg.OnlineFor.Seconds(),
-			"mqtt_connected":           client != nil && client.Subscribed(),
-			"mqtt_transport_connected": client != nil && client.IsConnectionOpen(),
-		})
-	})
-	api.GET("/overview", func(c *gin.Context) {
-		result := gin.H{
-			"stations": nil, "today_bytes": nil, "files": nil, "trend": nil,
-			"online_stations":          len(s.activity.online(time.Now().Add(-s.cfg.OnlineFor))),
-			"mqtt_connected":           client != nil && client.Subscribed(),
-			"mqtt_transport_connected": client != nil && client.IsConnectionOpen(),
+		if err = rows.Scan(ptr...); err != nil {
+			return nil, fmt.Errorf("read status: %w", err)
 		}
-		if snapshot := s.overview.Load(); snapshot != nil {
-			result["stations"] = snapshot.stations
-			result["today_bytes"] = snapshot.dayBytes
-			result["files"] = snapshot.files
-			result["trend"] = snapshot.trend
-			result["deferred_raw"] = snapshot.deferredRaw
-			result["archive_updated"] = snapshot.updated
+		row := make(map[string]any, len(columns))
+		for i, key := range columns {
+			row[key] = values[i]
 		}
-		c.JSON(http.StatusOK, result)
-	})
-	api.GET("/projects", s.listProjects)
-	api.PUT("/projects/:id", s.saveProject)
-	api.DELETE("/projects/:id", s.deleteProject)
-	api.GET("/projects/:id/stations", func(c *gin.Context) {
-		id := c.Param("id")
-		if !protocol.ValidName(id) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "项目编号无效"})
-			return
-		}
-		statement := `SELECT ps.station,ps.name FROM project_stations ps
-			JOIN projects p ON p.id=ps.project LEFT JOIN project_numbers n ON n.project=p.id
-			WHERE COALESCE(n.number,p.id)=? AND COALESCE(n.deleted,0)=0 ORDER BY ps.station`
-		args := []any{id}
-		if s.cfg.Direct != nil && id == s.cfg.Direct.Project {
-			liveIDs := make([]string, 0)
-			for _, row := range s.activity.online(time.Now().Add(-s.cfg.OnlineFor)) {
-				liveIDs = append(liveIDs, row.Station)
-			}
-			liveJSON, _ := json.Marshal(liveIDs)
-			args = append(args, string(liveJSON))
-			statement = `WITH observed(station) AS (
-				SELECT substr(node,instr(node,':')+1) FROM wave_stations WHERE project=?1
-				UNION SELECT station FROM file_stations WHERE project=?1 AND files>0
-				UNION SELECT value FROM json_each(?2)
-			) SELECT station,name FROM project_stations WHERE project=?1
-			UNION ALL SELECT station,'' FROM observed o WHERE NOT EXISTS (
-				SELECT 1 FROM project_stations ps LEFT JOIN project_numbers n ON n.project=ps.project
-				WHERE ps.station=o.station AND COALESCE(n.deleted,0)=0
-			) ORDER BY station`
-		}
-		results, err := query(c.Request.Context(), s.readDB(), statement, args...)
-		if err != nil {
-			failed(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, results)
-	})
-	api.PUT("/projects/:id/stations/:station", func(c *gin.Context) {
-		id, station := c.Param("id"), c.Param("station")
-		var row struct {
-			Name string `json:"name"`
-		}
-		if !protocol.ValidName(id) || !protocol.ValidName(station) || c.ShouldBindJSON(&row) != nil ||
-			strings.TrimSpace(row.Name) == "" || len(row.Name) > 128 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "项目编号、台站编号或名称无效"})
-			return
-		}
-		result, err := s.db.ExecContext(c.Request.Context(), `INSERT INTO project_stations(project,station,name)
-			SELECT p.id,?,? FROM projects p LEFT JOIN project_numbers n ON n.project=p.id
-			WHERE COALESCE(n.number,p.id)=? AND COALESCE(n.deleted,0)=0
-			ON CONFLICT(project,station) DO UPDATE SET name=excluded.name`, station, strings.TrimSpace(row.Name), id)
-		if err != nil {
-			failed(c, err)
-			return
-		}
-		if count, _ := result.RowsAffected(); count == 0 {
-			c.JSON(http.StatusNotFound, gin.H{"error": "项目不存在"})
-			return
-		}
-		c.Status(http.StatusNoContent)
-	})
-	api.GET("/ingest/health", func(c *gin.Context) {
-		ctx := c.Request.Context()
-		currentMinute := time.Now().Truncate(time.Minute).Unix()
-		history, err := query(ctx, s.reader, `SELECT minute,submitted,decoded,written,invalid,stale,dropped,
-			acks_dropped,layout_deferred,layout_overflow,queue_bytes,push_max_ms,push_wait_ms
-			FROM wave_ingest_stats WHERE minute BETWEEN ? AND ? ORDER BY minute DESC LIMIT ?`,
-			currentMinute-healthHistoryMinutes*60, currentMinute, healthHistoryMinutes)
-		if err != nil {
-			failed(c, err)
-			return
-		}
-		latest := map[string]any{}
-		if len(history) > 0 {
-			latest = history[0]
-		}
-		windowEnd := max(currentMinute-60, asInt64(latest["minute"]))
-		cacheCutoff := windowEnd - (healthHistoryMinutes-1)*60
-		cacheHistory, err := query(ctx, s.reader, `SELECT minute,bytes,capacity_bytes,packets,span_seconds,
-			evicted,replayed_windows,checked_windows,gaps FROM wave_frame_cache_stats
-			WHERE minute BETWEEN ? AND ? ORDER BY minute DESC LIMIT ?`, cacheCutoff, windowEnd, healthHistoryMinutes)
-		if err != nil {
-			failed(c, err)
-			return
-		}
-		var cacheCurrent *wave.FrameCacheSnapshot
-		if s.frameCacheStatus != nil {
-			cacheCurrent = s.frameCacheStatus()
-		}
-		stationCutoff := windowEnd - (healthStationsMinutes-1)*60
-		stations, err := query(ctx, s.reader, `WITH recent AS (
-			SELECT station,minute,stale,invalid,detail FROM wave_ingest_station_stats WHERE minute BETWEEN ? AND ?
-		), ranked AS (
-			SELECT station,SUM(stale) AS stale,SUM(invalid) AS invalid,SUM(stale+invalid) AS total
-			FROM recent GROUP BY station ORDER BY total DESC,station LIMIT 8
-		)
-		SELECT r.station,r.stale,r.invalid,r.total,COALESCE((SELECT d.detail FROM recent d
-			WHERE d.station=r.station AND d.detail<>'' ORDER BY d.minute DESC LIMIT 1),'') AS detail
-		FROM ranked r ORDER BY r.total DESC,r.station`, stationCutoff, windowEnd)
-		if err != nil {
-			failed(c, err)
-			return
-		}
-		alert := asInt64(latest["dropped"])
-		// The ingest queue is memory only: a deep backlog means the archive
-		// writer is falling behind, and a crash would lose what is queued.
-		stall := asInt64(latest["queue_bytes"]) >= ingestQueueWarnBytes || asInt64(latest["push_max_ms"]) >= ingestStallMS
-		c.JSON(http.StatusOK, gin.H{
-			"latest": latest, "history": history, "stations": stations,
-			"frame_cache": gin.H{"current": cacheCurrent, "history": cacheHistory},
-			"alert":       alert > 0, "stall": stall, "window_minutes": healthHistoryMinutes,
-			"window_end_minute": windowEnd,
-			"queue_warn_bytes":  ingestQueueWarnBytes, "push_warn_ms": ingestStallMS,
-		})
-	})
-	api.GET("/stations/projects", func(c *gin.Context) {
-		ctx, db := c.Request.Context(), s.readDB()
-		var defaultProjectName string
-		if err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT name FROM projects WHERE id=?1), ?1)`, s.cfg.Direct.Project).Scan(&defaultProjectName); err != nil {
-			failed(c, err)
-			return
-		}
-		assignments, err := query(ctx, db, `SELECT ps.station,p.name AS project_name
-			FROM project_stations ps JOIN projects p ON p.id=ps.project
-			LEFT JOIN project_numbers n ON n.project=p.id WHERE COALESCE(n.deleted,0)=0
-			ORDER BY ps.station,p.id`)
-		if err != nil {
-			failed(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"default_project_name": defaultProjectName, "assignments": assignments})
-	})
-	api.GET("/stations", func(c *gin.Context) {
-		results, err := query(c.Request.Context(), s.readDB(), `WITH stations AS (
-			SELECT *,substr(node,instr(node,':')+1) AS device FROM wave_stations WHERE project=?
-			) SELECT s.project,s.node AS id,s.device AS station,COALESCE(p.name,'') AS station_name,s.network,s.station_group,
-			(SELECT GROUP_CONCAT(channel) FROM file_stations f WHERE f.project=s.project AND f.station=s.device AND f.files>0) AS channels,
-			(SELECT GROUP_CONCAT(rate,' / ') FROM (
-				SELECT DISTINCT h.rate FROM wave_hours h WHERE h.project=s.project AND h.node=s.node
-				AND h.hour=(SELECT MAX(r.hour) FROM wave_hours r WHERE r.project=s.project AND r.node=s.node)
-				ORDER BY h.rate
-			)) AS sample_rates_hz,
-			(SELECT COALESCE(SUM(files),0) FROM file_stations f WHERE f.project=s.project AND f.station=s.device) AS files,
-			strftime('%Y-%m-%dT%H:%M:%SZ',NULLIF(s.last_sample,0),'unixepoch') AS latest,
-			s.last_seen AS seen,s.frames,s.last_sample,s.last_seen>=? AS online
-			FROM stations s LEFT JOIN project_stations p ON p.project=s.project AND p.station=s.device
-			ORDER BY s.project,s.device,s.network,s.station_group LIMIT 10000`,
-			s.cfg.Direct.Project, time.Now().Add(-s.cfg.OnlineFor).Unix(),
-		)
-		if err != nil {
-			failed(c, err)
-			return
-		}
-		c.JSON(200, results)
-	})
-	api.GET("/storage", func(c *gin.Context) {
-		ctx := c.Request.Context()
-		var bytes, files, pending int64
-		var oldest sql.NullInt64
-		if err := s.readDB().QueryRowContext(ctx, `SELECT bytes,files FROM file_storage WHERE id=1`).Scan(&bytes, &files); err != nil {
-			failed(c, err)
-			return
-		}
-		if err := s.readDB().QueryRowContext(ctx, `SELECT COUNT(*),MIN(hour) FROM (
-			SELECT hour FROM wave_direct_hours WHERE project=?1 AND finalized=0 AND hour<?2
-			UNION ALL
-			SELECT h.hour FROM wave_hours h WHERE h.project=?1 AND h.pending_since>0 AND h.hour<?2
-			AND NOT EXISTS (SELECT 1 FROM wave_direct_hours d WHERE d.project=h.project AND d.hour=h.hour
-				AND (d.relative=h.relative OR d.archive_relative=h.relative))
-		)`, s.cfg.Direct.Project, time.Now().UTC().Truncate(time.Hour).Unix()).Scan(&pending, &oldest); err != nil {
-			failed(c, err)
-			return
-		}
-		status, err := os.Stat(s.cfg.Storage)
-		capacity, available, capacityErr := diskSpace(s.cfg.Storage)
-		result := gin.H{"path": s.cfg.Storage, "accessible": err == nil && status.IsDir(), "indexed_bytes": bytes, "files": files, "mqtt_broker": s.mqttBroker, "mqtt_connected": client != nil && client.Subscribed(), "mqtt_transport_connected": client != nil && client.IsConnectionOpen()}
-		if capacityErr == nil {
-			result["capacity"] = capacity
-			result["available"] = available
-		}
-		result["pending_archives"] = pending
-		if oldest.Valid {
-			result["oldest_pending_hour"] = oldest.Int64
-		}
-		var databaseBytes int64
-		for _, filename := range []string{s.cfg.Database, s.cfg.Database + "-wal", s.cfg.Database + "-shm"} {
-			if info, err := os.Stat(filename); err == nil {
-				databaseBytes += info.Size()
-			}
-		}
-		result["database_bytes"] = databaseBytes
-		if total, free, err := diskSpace(filepath.Dir(s.cfg.Database)); err == nil {
-			result["database_capacity"], result["database_available"] = total, free
-			result["database_low_space"] = total > 0 && free < total/10
-		}
-		result["archive_targets"] = s.archiveTargets()
-		result["archive_targets_pending"] = s.archiveTargetsPending()
-		result["archive_late_window"] = s.cfg.Direct.MaxPast.String()
-		c.JSON(200, result)
-	})
+		results = append(results, row)
+	}
+	return results, rows.Err()
+}
+
+func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 	api.GET("/settings", func(c *gin.Context) {
 		if s.cfg.ConfigPath == "" {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "当前服务未启用可编辑的配置文件"})
@@ -326,7 +166,8 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 		c.JSON(200, gin.H{
 			"storage":             pending.Storage,
 			"archive_targets":     pending.ArchiveTargets,
-			"archive_late_window": settings.MaxPast.String(),
+			"archive_late_window": settings.ArchiveLateWindow.String(),
+			"mqtt_max_past":       settings.MaxPast.String(),
 			"frame_cache_mib":     pending.FrameCacheMiB,
 			"config_file":         pending.ConfigPath,
 			"mqtt_broker":         settings.MQTT.Broker,
@@ -339,6 +180,7 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 		var request struct {
 			Storage           *string                 `json:"storage"`
 			ArchiveTargets    *[]config.ArchiveTarget `json:"archive_targets"`
+			MQTTMaxPast       *string                 `json:"mqtt_max_past"`
 			ArchiveLateWindow *string                 `json:"archive_late_window"`
 			FrameCacheMiB     *config.FrameCacheMiB   `json:"frame_cache_mib"`
 			MQTTBroker        *string                 `json:"mqtt_broker"`
@@ -386,10 +228,18 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 		if request.ArchiveLateWindow != nil {
 			lateWindow, err := time.ParseDuration(strings.TrimSpace(*request.ArchiveLateWindow))
 			if err != nil || lateWindow < time.Hour {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "迟到补写窗口至少为 1 小时，例如 24h"})
+				c.JSON(http.StatusBadRequest, gin.H{"error": "归档等待期至少为 1 小时，例如 24h"})
 				return
 			}
-			pending.Direct.MaxPast = lateWindow
+			pending.Direct.ArchiveLateWindow = lateWindow
+		}
+		if request.MQTTMaxPast != nil {
+			d, err := time.ParseDuration(strings.TrimSpace(*request.MQTTMaxPast))
+			if err != nil || d < time.Hour {
+				c.JSON(400, gin.H{"error": "MQTT 接收时限至少为 1 小时"})
+				return
+			}
+			pending.Direct.MaxPast = d
 		}
 		if request.FrameCacheMiB != nil {
 			if !request.FrameCacheMiB.Valid() {
@@ -400,8 +250,7 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 		}
 		if request.MQTTBroker != nil {
 			brokerAddress := strings.TrimSpace(*request.MQTTBroker)
-			brokerURL, err := url.Parse(brokerAddress)
-			if err != nil || brokerURL.Scheme == "" || brokerURL.Host == "" {
+			if !config.ValidMQTTBroker(brokerAddress) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "MQTT Broker 地址无效，例如 tcp://192.168.1.119:1885"})
 				return
 			}
@@ -484,225 +333,136 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 			"archive_targets_applied": archiveUpdated && !archivePending, "archive_targets_pending": archivePending,
 		})
 	})
-	api.GET("/files", s.listFiles)
-	api.POST("/files/batch-download", s.downloadFiles)
-	api.GET("/files/:id/download", func(c *gin.Context) {
-		f, name, ok := s.openFile(c, c.Param("id"), false)
-		if !ok {
-			return
-		}
-		defer f.Close()
-		info, err := f.Stat()
+}
+
+func (s *Server) jopensRoutes(g *gin.RouterGroup) {
+	m := s.jopens
+	g.GET("", func(c *gin.Context) { c.JSON(200, m.Status()) })
+	g.GET("/status", func(c *gin.Context) {
+		s := m.Status()
+		hour, err := m.LastHour(c.Request.Context(), s.Config, time.Now())
+		c.JSON(200, struct {
+			Hour      *wave.JOPENSHour `json:"hour"`
+			HourError bool             `json:"hour_error"`
+			Manual    jopens.Progress  `json:"manual"`
+			Shared    int              `json:"shared"`
+			jopens.StreamStatus
+			jopens.Health
+			Integrity jopens.IntegrityStatus `json:"integrity"`
+			Auto      jopens.Progress        `json:"auto"`
+			Selected  int                    `json:"scheduled_count"`
+			Interval  int                    `json:"interval"`
+			Delay     int                    `json:"delay"`
+		}{hour, err != nil, s.History, s.Config.SharedCount(), s.Stream, m.Health(), s.Integrity, s.Auto, len(s.Config.Scheduled), s.Config.Interval, s.Config.Delay})
+	})
+	g.GET("/file-counts", func(c *gin.Context) {
+		counts, err := m.FileCounts(c.Request.Context())
 		if err != nil {
 			failed(c, err)
 			return
 		}
-		c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
-		c.Header("Content-Type", "application/octet-stream")
-		http.ServeContent(c.Writer, c.Request, name, info.ModTime(), f)
+		c.JSON(200, counts)
 	})
-	api.GET("/files/:id/waveform", func(c *gin.Context) {
-		interval, useTrace := c.GetQuery("interval_ms")
-		method, hasMethod := c.GetQuery("sampling")
-		var intervalMS int
-		if useTrace || hasMethod {
-			var err error
-			intervalMS, err = strconv.Atoi(interval)
-			if err != nil || intervalMS < 1 || intervalMS > 60000 || (method != "decimate" && method != "extrema") {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "降采样参数无效"})
-				return
-			}
-		}
-		f, _, ok := s.openFile(c, c.Param("id"), true)
-		if !ok {
-			return
-		}
-		defer f.Close()
-		h, err := sac.Read(f.File)
+	g.GET("/stations", func(c *gin.Context) {
+		c.JSON(200, m.Stations())
+	})
+	g.GET("/repairs", func(c *gin.Context) {
+		page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+		result, err := m.Tasks(c.Request.Context(), c.Query("search"), c.DefaultQuery("state", "all"), page)
 		if err != nil {
-			c.JSON(422, gin.H{"error": err.Error()})
+			c.JSON(400, gin.H{"error": err.Error()})
 			return
 		}
-		if useTrace {
-			trace, err := sac.Resample(c.Request.Context(), f, h, intervalMS, method)
-			if err != nil {
-				if c.Request.Context().Err() == nil {
-					failed(c, err)
-				}
-				return
-			}
-			c.JSON(http.StatusOK, gin.H{"header": h, "trace": trace})
+		c.JSON(200, result)
+	})
+	g.POST("/repairs/retry", func(c *gin.Context) {
+		var body struct {
+			Tasks []jopens.TaskKey `json:"tasks"`
+		}
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(400, gin.H{"error": "无效的任务选择"})
 			return
 		}
-		bins, err := sac.Envelope(f.File, h, 800)
+		if err := m.RetryTasks(c.Request.Context(), body.Tasks); err != nil {
+			c.JSON(409, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(202, gin.H{"queued": len(body.Tasks)})
+	})
+	g.PUT("/login", func(c *gin.Context) {
+		var cfg jopens.Config
+		if err := c.ShouldBindJSON(&cfg); err != nil {
+			c.JSON(400, gin.H{"error": "登录参数错误"})
+			return
+		}
+		if err := m.CheckLogin(c.Request.Context(), cfg); err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(200, gin.H{"ok": true})
+	})
+	g.PUT("", func(c *gin.Context) {
+		var cfg jopens.Config
+		if err := c.ShouldBindJSON(&cfg); err != nil {
+			c.JSON(400, gin.H{"error": "配置格式错误"})
+			return
+		}
+		if err := m.Update(c.Request.Context(), cfg); err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(200, m.Status())
+	})
+	g.PUT("/menu", func(c *gin.Context) {
+		var in struct {
+			Address string `json:"address"`
+		}
+		if err := c.ShouldBindJSON(&in); err != nil {
+			c.JSON(400, gin.H{"error": "地址格式错误"})
+			return
+		}
+		ids, err := jopens.Menu(c.Request.Context(), in.Address)
 		if err != nil {
-			failed(c, err)
+			c.JSON(400, gin.H{"error": err.Error()})
 			return
 		}
-		c.JSON(200, gin.H{"header": h, "bins": bins})
+		c.JSON(200, ids)
 	})
-	r.NoRoute(func(c *gin.Context) {
-		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead || strings.HasPrefix(c.Request.URL.Path, "/api/") {
-			c.Status(404)
+	g.PUT("/history", func(c *gin.Context) {
+		var in struct {
+			Config jopens.Config `json:"config"`
+			Begin  string        `json:"begin"`
+			End    string        `json:"end"`
+		}
+		if err := c.ShouldBindJSON(&in); err != nil {
+			c.JSON(400, gin.H{"error": "补采参数错误"})
 			return
 		}
-		// Assets use fixed names, so every response must be revalidated.
-		c.Header("Cache-Control", "no-cache")
-		http.FileServer(http.FS(web)).ServeHTTP(c.Writer, c.Request)
+		begin, err1 := time.ParseInLocation(time.DateTime, in.Begin, sac.China)
+		end, err2 := time.ParseInLocation(time.DateTime, in.End, sac.China)
+		if err1 != nil || err2 != nil {
+			c.JSON(400, gin.H{"error": "请填写起止时间"})
+			return
+		}
+		if err := m.History(in.Config, begin, end); err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(202, m.Status())
 	})
-	return r
-}
-
-func failed(c *gin.Context, err error) {
-	_ = c.Error(err)
-	c.JSON(500, gin.H{"error": "请求失败，请检查服务状态"})
-}
-
-const (
-	healthHistoryMinutes  = 60
-	healthStationsMinutes = 10
-	// ingestStallMS is the enqueue latency that indicates the MQTT callback was
-	// held up; ingestQueueWarnBytes is the backlog at which the archive writer
-	// is falling behind the memory queue.
-	ingestStallMS        = 500
-	ingestQueueWarnBytes = 64 << 20
-)
-
-func asInt64(value any) int64 {
-	switch typed := value.(type) {
-	case int64:
-		return typed
-	case int:
-		return int64(typed)
-	case float64:
-		return int64(typed)
-	case []byte:
-		number, _ := strconv.ParseInt(string(typed), 10, 64)
-		return number
-	case string:
-		number, _ := strconv.ParseInt(typed, 10, 64)
-		return number
-	}
-	return 0
-}
-
-type openArchiveFile struct {
-	*os.File
-	release func()
-}
-
-func (f openArchiveFile) Close() error {
-	if f.release != nil {
-		defer f.release()
-	}
-	return f.File.Close()
-}
-
-func openSACAt(rootPath, relative string) (*os.File, error) {
-	root, err := os.OpenRoot(rootPath)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	return root.Open(relative)
-}
-
-func (s *Server) openFile(c *gin.Context, id string, waveform bool) (*openArchiveFile, string, bool) {
-	if !protocol.ValidID(id) {
-		c.Status(404)
-		return nil, "", false
-	}
-	if s.catalog == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SAC 文件索引暂不可用"})
-		return nil, "", false
-	}
-	file, err := s.catalog.get(id)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			c.Status(404)
-		} else {
-			failed(c, err)
+	g.POST("/history/resume", func(c *gin.Context) {
+		if err := m.ResumeHistory(); err != nil {
+			c.JSON(409, gin.H{"error": err.Error()})
+			return
 		}
-		return nil, "", false
-	}
-	name, relative := file.Name, file.Relative
-	f, err := openSACAt(s.cfg.Storage, relative)
-	if err != nil {
-		// The Bolt catalog follows SQLite asynchronously after a local rename.
-		var updatedName, updatedRelative, archiveRoot, archiveRelative string
-		lookupErr := s.readDB().QueryRowContext(c.Request.Context(), `SELECT f.name,f.relative,
-			COALESCE(m.target_root,''),COALESCE(m.target_relative,'') FROM files f
-			LEFT JOIN sac_archive_moves m ON m.file_id=f.id WHERE f.id=?`, id).
-			Scan(&updatedName, &updatedRelative, &archiveRoot, &archiveRelative)
-		if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
-			failed(c, lookupErr)
-			return nil, "", false
+		c.JSON(202, m.Status())
+	})
+	g.DELETE("/history/checkpoint", func(c *gin.Context) {
+		if err := m.DiscardHistory(); err != nil {
+			c.JSON(409, gin.H{"error": err.Error()})
+			return
 		}
-		if lookupErr == nil && updatedRelative != relative {
-			f, err = openSACAt(s.cfg.Storage, updatedRelative)
-			name = updatedName
-		}
-		if err != nil && archiveRoot != "" {
-			release, ok := s.acquireArchiveRead(archiveRoot, waveform)
-			if !ok {
-				c.JSON(http.StatusTooManyRequests, gin.H{"error": "该归档位置正在处理其他读取请求"})
-				return nil, "", false
-			}
-			f, err = openSACAt(archiveRoot, archiveRelative)
-			if err != nil {
-				release()
-				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "该文件所在的归档位置暂不可用"})
-				return nil, "", false
-			}
-			return &openArchiveFile{f, release}, updatedName, true
-		}
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		c.Status(http.StatusNotFound)
-		return nil, "", false
-	}
-	if err != nil {
-		failed(c, err)
-		return nil, "", false
-	}
-	var release func()
-	if waveform {
-		var ok bool
-		release, ok = s.acquireArchiveRead(s.cfg.Storage, true)
-		if !ok {
-			f.Close()
-			c.JSON(http.StatusTooManyRequests, gin.H{"error": "正在读取另一个本地波形，请稍后重试"})
-			return nil, "", false
-		}
-	}
-	return &openArchiveFile{f, release}, name, true
-}
-
-func query(ctx context.Context, db *sql.DB, statement string, args ...any) ([]map[string]any, error) {
-	rows, err := db.QueryContext(ctx, statement, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	columns, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-	results := make([]map[string]any, 0)
-	for rows.Next() {
-		values := make([]any, len(columns))
-		ptr := make([]any, len(columns))
-		for i := range values {
-			ptr[i] = &values[i]
-		}
-		if err = rows.Scan(ptr...); err != nil {
-			return nil, fmt.Errorf("read status: %w", err)
-		}
-		row := make(map[string]any, len(columns))
-		for i, key := range columns {
-			row[key] = values[i]
-		}
-		results = append(results, row)
-	}
-	return results, rows.Err()
+		c.JSON(200, m.Status())
+	})
+	g.DELETE("/history", func(c *gin.Context) { m.StopHistory(); c.JSON(200, m.Status()) })
 }

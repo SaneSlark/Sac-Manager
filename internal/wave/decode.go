@@ -62,6 +62,10 @@ func Address(topic string) (Station, bool) {
 // Decode follows protocol 0.0.7B with the 16-byte SID and omitted Steim-2
 // padding observed in deployed firmware. Other device commands carry no samples.
 func Decode(station Station, packet []byte, mapping, layout string) ([]Frame, error) {
+	return decodeLinked(station, packet, mapping, layout, nil)
+}
+
+func decodeLinked(station Station, packet []byte, mapping, layout string, link *int32) ([]Frame, error) {
 	if len(packet) < 2 || packet[0] != 0x55 || (packet[1] != 0 && packet[1] != 0x80) {
 		return nil, nil
 	}
@@ -72,7 +76,7 @@ func Decode(station Station, packet []byte, mapping, layout string) ([]Frame, er
 	if len(packet) == rawPacketBytes && !(body[0] == 'M' && body[1] == 'S' && body[2] == 3) {
 		return decodeRaw(station, body, mapping, layout)
 	}
-	frame, err := decodeMiniSEED(station, body, mapping)
+	frame, err := decodeMiniSEED(station, body, mapping, link)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +106,7 @@ func validatePacket(packet []byte) error {
 	return nil
 }
 
-func decodeMiniSEED(station Station, b []byte, mapping string) (Frame, error) {
+func decodeMiniSEED(station Station, b []byte, mapping string, link *int32) (Frame, error) {
 	var result Frame
 	if len(b) < 44 || b[0] != 'M' || b[1] != 'S' || b[2] != 3 || b[15] != 11 {
 		return result, fmt.Errorf("MiniSEED 3/Steim-2 头无效")
@@ -127,7 +131,7 @@ func decodeMiniSEED(station Station, b []byte, mapping string) (Frame, error) {
 	if err != nil {
 		return result, err
 	}
-	samples, err := steim2(b[offset:], count)
+	samples, err := steim2(b[offset:], count, link)
 	if err != nil {
 		return result, err
 	}
@@ -232,7 +236,7 @@ func utc(year int, month time.Month, day, hour, minute, second, nanos int) (time
 	return t, nil
 }
 
-func steim2(data []byte, count int) ([]int32, error) {
+func steim2(data []byte, count int, link *int32) ([]int32, error) {
 	last := int32(binary.BigEndian.Uint32(data[8:12]))
 	value := int32(binary.BigEndian.Uint32(data[4:8]))
 	values := make([]int32, 1, count)
@@ -276,11 +280,14 @@ func steim2(data []byte, count int) ([]int32, error) {
 				return nil, fmt.Errorf("Steim-2 控制字无效")
 			}
 			for i := fields - 1; i >= 0 && len(values) < count; i-- {
+				change := int32((word>>uint(i*bits))<<uint(32-bits)) >> uint(32-bits)
 				if skipFirst {
 					skipFirst = false
+					if link != nil {
+						*link = change
+					}
 					continue
 				}
-				change := int32((word>>uint(i*bits))<<uint(32-bits)) >> uint(32-bits)
 				value += change
 				values = append(values, value)
 			}
@@ -290,4 +297,47 @@ func steim2(data []byte, count int) ([]int32, error) {
 		return nil, fmt.Errorf("Steim-2 样本数或积分常数不匹配")
 	}
 	return values, nil
+}
+
+type Key struct {
+	Hour          int64
+	Node, Channel string
+	Rate          int
+}
+type Part struct {
+	Key        Key
+	Index      int
+	Samples    []int32
+	Locked     bool
+	Correction int64
+}
+
+// split rounds the first timestamp to the nearest UTC-hour sample tick. The
+// remaining samples are spaced by the rate, including across an hour boundary.
+func split(f Frame) []Part {
+	hour, index, offset := sampleGrid(f.Start, f.Rate)
+	correction := SampleOffset(index, f.Rate).Nanoseconds() - offset
+	if correction < 0 {
+		correction = -correction
+	}
+	n := f.Rate * 3600
+	var output []Part
+	for first := 0; first < len(f.Samples); {
+		if index == n {
+			hour = hour.Add(time.Hour)
+			index = 0
+		}
+		count := min(n-index, len(f.Samples)-first)
+		output = append(output, Part{Key{hour.Unix(), f.Station.identity(), f.Channel, f.Rate}, index, f.Samples[first : first+count], f.Locked, correction})
+		first += count
+		index += count
+	}
+	return output
+}
+
+func sampleGrid(start time.Time, rate int) (time.Time, int, int64) {
+	hour := start.UTC().Truncate(time.Hour)
+	offset := start.Sub(hour).Nanoseconds()
+	index := int(SampleIndex(time.Duration(offset), rate))
+	return hour, index, offset
 }

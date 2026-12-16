@@ -47,10 +47,10 @@ func TestCollectorResizesFrameCacheDuringQoS0Acquisition(t *testing.T) {
 	submit := func(i int) {
 		collector.Submit(ctx, "0/0/180101AB/U", cachedRAWPacket(start.Add(time.Duration(i*384)*time.Millisecond), i*1000), nil)
 	}
-	waitForPackets := func(want int) *FrameCacheSnapshot {
+	waitForPackets := func(want int, minWritten uint64) *FrameCacheSnapshot {
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			if cache := collector.FrameCacheStatus(); cache != nil && cache.Packets == want && collector.written.Load() >= 3 {
+			if cache := collector.FrameCacheStatus(); cache != nil && cache.Packets == want && collector.written.Load() >= minWritten {
 				return cache
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -73,7 +73,7 @@ func TestCollectorResizesFrameCacheDuringQoS0Acquisition(t *testing.T) {
 	for i := range 3 {
 		submit(i)
 	}
-	before := waitForPackets(3)
+	before := waitForPackets(3, 3)
 	if shrunk := resize(before.Bytes - 1); shrunk.Packets != 2 || shrunk.Bytes > shrunk.CapacityBytes {
 		t.Fatalf("shrunk cache = %+v", shrunk)
 	}
@@ -81,7 +81,7 @@ func TestCollectorResizesFrameCacheDuringQoS0Acquisition(t *testing.T) {
 		t.Fatalf("growing cache did not preserve existing frames: %+v", grown)
 	}
 	submit(3)
-	waitForPackets(3)
+	waitForPackets(3, 4)
 	if collector.written.Load() != 4 || collector.dropped.Load() != 0 {
 		t.Fatalf("written=%d dropped=%d", collector.written.Load(), collector.dropped.Load())
 	}

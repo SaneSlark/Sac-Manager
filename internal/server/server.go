@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,7 @@ import (
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"sacmanager/internal/broker"
 	"sacmanager/internal/config"
+	"sacmanager/internal/jopens"
 	"sacmanager/internal/protocol"
 	"sacmanager/internal/state"
 	"sacmanager/internal/wave"
@@ -38,14 +40,17 @@ CREATE TABLE IF NOT EXISTS wave_cleanup(relative TEXT PRIMARY KEY);
 `
 
 type Server struct {
+	jopens           *jopens.Manager
 	cfg              config.Server
 	db               *sql.DB
 	reader           *sql.DB
 	mqttBroker       string
 	catalog          *fileCatalog
 	settingsMu       sync.Mutex
+	downloadMu       sync.Mutex
 	requestShutdown  func()
 	frameCacheStatus func() *wave.FrameCacheSnapshot
+	ingestStatus     func() wave.IngestStats
 	resizeFrameCache func(int64) <-chan struct{}
 	activity         stationActivity
 	overview         atomic.Pointer[archiveOverview]
@@ -111,14 +116,33 @@ func Run(ctx context.Context, cfg config.Server, web fs.FS) (runErr error) {
 	if err != nil {
 		return err
 	}
+	collector.SetArchiveWindow(direct.ArchiveLateWindow)
 	collector.SetArchiveReader(reader)
 	s := &Server{cfg: cfg, db: db, reader: reader, mqttBroker: direct.MQTT.Broker, catalog: catalog,
-		frameCacheStatus: collector.FrameCacheStatus, resizeFrameCache: collector.ResizeFrameCache,
-		archives: newArchiveManager(cfg.ArchiveTargets)}
+		frameCacheStatus: collector.FrameCacheStatus, ingestStatus: collector.CurrentIngestStats,
+		resizeFrameCache: collector.ResizeFrameCache, archives: newArchiveManager(cfg.ArchiveTargets)}
 	s.activity.seen = make(map[wave.Station]int64)
 	s.activity.pending = make(chan activityPacket, 256)
 	stop, cancel := context.WithCancel(ctx)
 	defer cancel()
+	s.jopens, err = jopens.NewWithCollector(stop, db, collector, func() error {
+		total, free, err := diskSpace(cfg.Storage)
+		if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		reserve := min(total/10, 24<<30)
+		if free < reserve {
+			return fmt.Errorf("本地可用 %.1f GiB，需保留 %.1f GiB", float64(free)/(1<<30), float64(reserve)/(1<<30))
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("initialize JOPENS: %w", err)
+	}
+	defer s.jopens.Close()
 	subscriptions := make(map[string]byte, len(direct.Topics))
 	for _, topic := range direct.Topics {
 		subscriptions[topic] = direct.SubscriptionQoS()

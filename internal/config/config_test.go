@@ -8,6 +8,19 @@ import (
 	"time"
 )
 
+func TestMQTTBrokerAddresses(t *testing.T) {
+	for _, address := range []string{"tcp://host:1883", "mqtt://[::1]:1883", "host:1883", ":1883", "mqtts://host:8883", "wss://host/mqtt", "ws://host:8080/mqtt?q=1", "unix:///run/mqtt.sock"} {
+		if !ValidMQTTBroker(address) {
+			t.Errorf("rejected %q", address)
+		}
+	}
+	for _, address := range []string{"", "http://host:1883", "tcp://host", "tcp://:1883", "tcp://host:0", "tls://host:65536", "ws://host:", "unix://", "unix://host/ignored", "mqtt://host:1883/path"} {
+		if ValidMQTTBroker(address) {
+			t.Errorf("accepted %q", address)
+		}
+	}
+}
+
 func TestNormalizeArchiveTargetNumbers(t *testing.T) {
 	dir := t.TempDir()
 	for _, tc := range []struct {
@@ -30,6 +43,17 @@ func TestNormalizeArchiveTargetNumbers(t *testing.T) {
 		} else if err != nil || len(result) != 2 || result[1].ID != "2_nas" {
 			t.Fatalf("valid IDs returned %+v: %v", result, err)
 		}
+	}
+}
+
+func TestLoadServerRejectsMultipleYAMLDocuments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.yaml")
+	if err := os.WriteFile(path, []byte("id: center\n---\nid: other\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := LoadServer(path)
+	if err == nil || !strings.Contains(err.Error(), "multiple YAML documents") {
+		t.Fatalf("multiple documents error=%v", err)
 	}
 }
 

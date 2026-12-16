@@ -23,6 +23,13 @@ func ArchiveCutoff(now time.Time, maxPast time.Duration) int64 {
 	return now.Add(-maxPast).Add(-2 * time.Hour).UTC().Truncate(time.Hour).Unix()
 }
 
+// SetArchiveWindow runs before the archive workers start.
+func (c *Collector) SetArchiveWindow(d time.Duration) {
+	if d > 0 {
+		c.archiveWindow = d
+	}
+}
+
 const archiveBatchSize = 24
 
 var errArchiveCandidate = errors.New("暂时无法归档 SAC 文件")
@@ -102,6 +109,9 @@ func (c *Collector) ArchiveTo(ctx context.Context, targetID, targetPath string, 
 		return 0, false, err
 	}
 	defer local.Close()
+	if err := ensureDirectory(ctx, a.reader, targetPath); err != nil {
+		return 0, false, err
+	}
 	target, err := os.OpenRoot(targetPath)
 	if err != nil {
 		return 0, false, err
@@ -121,14 +131,15 @@ func (c *Collector) ArchiveTo(ctx context.Context, targetID, targetPath string, 
 	if err := a.checkArchiveRoot(ctx, target, targetPath); err != nil {
 		return 0, false, err
 	}
-	cleanupErr := a.retryArchiveCleanup(ctx, local, target, targetID, targetPath)
+	cleanupErr := errors.Join(a.retryArchiveCleanup(ctx, local, target, targetID, targetPath),
+		a.retryObsoleteArchiveCleanup(ctx, target, targetPath))
 	cursor := scan.cursor
 	if cursor.rowID == 0 {
 		cursor.hour = math.MinInt64
 	}
 	rows, err := a.reader.QueryContext(ctx, `SELECT f.id,d.relative,f.relative,d.rowid,d.hour,f.size,f.received`+
 		archiveCandidates+` AND d.rowid % ?3=?4 AND (d.hour,d.rowid)>(?5,?6) ORDER BY d.hour,d.rowid LIMIT ?7`,
-		a.project, ArchiveCutoff(time.Now(), c.maxPast), count, slot, cursor.hour, cursor.rowID, archiveBatchSize)
+		a.project, ArchiveCutoff(time.Now(), c.archiveWindow), count, slot, cursor.hour, cursor.rowID, archiveBatchSize)
 	if err != nil {
 		return 0, false, err
 	}
@@ -171,46 +182,6 @@ func (c *Collector) ArchiveTo(ctx context.Context, targetID, targetPath string, 
 	return moved, len(files) == archiveBatchSize, cleanupErr
 }
 
-func (a *Archive) checkArchiveRoot(ctx context.Context, target *os.Root, targetPath string) error {
-	const markerPath = ".sac-archive-volume"
-	var expected string
-	err := a.reader.QueryRowContext(ctx, `SELECT marker FROM sac_archive_roots WHERE root=?`, targetPath).Scan(&expected)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	marker, readErr := target.ReadFile(markerPath)
-	if err == nil {
-		if readErr != nil || string(marker) != expected {
-			return errors.New("归档位置标识不匹配，请检查原存储是否已挂载")
-		}
-		return nil
-	}
-	if errors.Is(readErr, os.ErrNotExist) {
-		marker = []byte(rand.Text())
-		file, err := target.OpenFile(markerPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0640)
-		if err != nil {
-			return err
-		}
-		_, err = file.Write(marker)
-		if err == nil {
-			err = file.Sync()
-		}
-		if err = errors.Join(err, file.Close()); err != nil {
-			return err
-		}
-		if err := syncStorageDir(target, "."); err != nil {
-			return err
-		}
-	} else if readErr != nil {
-		return readErr
-	}
-	if len(marker) != len(rand.Text()) {
-		return errors.New("归档位置标识无效")
-	}
-	_, err = a.db.ExecContext(ctx, `INSERT INTO sac_archive_roots(root,marker) VALUES(?,?)`, targetPath, string(marker))
-	return err
-}
-
 func (a *Archive) archiveTrace(ctx context.Context, local, target *os.Root, targetID, targetPath string, file archiveTransfer, usable uint64) (bool, error) {
 	info, err := local.Lstat(file.relative)
 	if errors.Is(err, os.ErrNotExist) {
@@ -242,14 +213,42 @@ func (a *Archive) archiveTrace(ctx context.Context, local, target *os.Root, targ
 		return false, nil
 	}
 	dest := filepath.ToSlash(file.relative)
-	digest, err := publishSACCopy(ctx, source, target, dest, file.size, "")
+	lock := a.publishLock(file.hour)
+	lock.Lock()
+	err = a.clearObsoleteCopy(ctx, target, targetPath, dest)
+	lock.Unlock()
+	if err != nil {
+		source.Close()
+		return false, err
+	}
+	digest, created, err := publishSACCopy(ctx, source, target, dest, file.size, "")
 	source.Close()
 	if err != nil {
 		return false, err
 	}
-	lock := a.publishLock(file.hour)
+	if err := verifyVolume(ctx, a.reader, target, targetPath); err != nil {
+		return false, err
+	}
 	lock.Lock()
-	defer lock.Unlock()
+	committed, moveErr := a.recordArchiveMove(ctx, local, targetID, targetPath, file, dest, digest, info)
+	// Keep late writers out until they can either see the retained local
+	// file or restore the committed remote copy, never an intermediate state.
+	if committed {
+		defer lock.Unlock()
+		return true, a.removeArchiveSource(ctx, local, file.id, file.relative, file.size, info.ModTime().UnixNano())
+	}
+	lock.Unlock()
+	if created != nil {
+		discardErr := a.discardUnrecordedCopy(ctx, target, targetPath, dest, file.size, digest, created)
+		return false, errors.Join(moveErr, discardErr)
+	}
+	return false, moveErr
+}
+
+// recordArchiveMove serializes with late writes for the same hour. Caller holds
+// the publish lock. A false result with nil error means the local file changed
+// or the index no longer permits this move.
+func (a *Archive) recordArchiveMove(ctx context.Context, local *os.Root, targetID, targetPath string, file archiveTransfer, dest, digest string, info os.FileInfo) (bool, error) {
 	current, err := local.Lstat(file.relative)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -283,10 +282,137 @@ func (a *Archive) archiveTrace(ctx context.Context, local, target *os.Root, targ
 	if _, err := tx.ExecContext(ctx, `UPDATE wave_direct_hours SET archived_storage=1 WHERE project=? AND relative=?`, a.project, file.base); err != nil {
 		return false, err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sac_archive_cleanup WHERE target_root=? AND target_relative=?`, targetPath, dest); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
-	return true, a.removeArchiveSource(ctx, local, file.id, file.relative, file.size, info.ModTime().UnixNano())
+	return true, nil
+}
+
+// clearObsoleteCopy removes a stale archived file that was superseded by a
+// late rewrite before a new copy is published under the same path.
+func (a *Archive) clearObsoleteCopy(ctx context.Context, target *os.Root, targetPath, dest string) error {
+	var size int64
+	var digest string
+	err := a.reader.QueryRowContext(ctx, `SELECT size,digest FROM sac_archive_cleanup WHERE target_root=? AND target_relative=?`, targetPath, dest).Scan(&size, &digest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := verifyVolume(ctx, a.reader, target, targetPath); err != nil {
+		return err
+	}
+	switch err := verifySACCopy(ctx, target, dest, size, digest); {
+	case err == nil:
+		if err := target.Remove(dest); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := syncStorageDir(target, path.Dir(dest)); err != nil {
+			return err
+		}
+	case errors.Is(err, os.ErrNotExist):
+	default:
+		return fmt.Errorf("%w %s: 旧归档副本校验失败: %v", errArchiveCandidate, dest, err)
+	}
+	_, err = a.db.ExecContext(ctx, `DELETE FROM sac_archive_cleanup WHERE target_root=? AND target_relative=? AND digest=?`, targetPath, dest, digest)
+	return err
+}
+
+// discardUnrecordedCopy removes a verified copy when the move could not be
+// recorded. An active move always wins, so a committed move is never deleted.
+func (a *Archive) discardUnrecordedCopy(ctx context.Context, target *os.Root, targetPath, dest string, size int64, digest string, created os.FileInfo) error {
+	var active bool
+	if err := a.reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sac_archive_moves WHERE target_root=? AND target_relative=?)`, targetPath, dest).Scan(&active); err != nil {
+		return err
+	}
+	if active {
+		return nil
+	}
+	if err := verifySACCopy(ctx, target, dest, size, digest); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	current, err := target.Lstat(dest)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && !os.SameFile(created, current)) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := target.Remove(dest); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := syncStorageDir(target, path.Dir(dest)); err != nil {
+		return err
+	}
+	_, err = a.db.ExecContext(ctx, `DELETE FROM sac_archive_cleanup WHERE target_root=? AND target_relative=? AND digest=?`, targetPath, dest, digest)
+	return err
+}
+
+// retryObsoleteArchiveCleanup removes old remote copies that were replaced by
+// late rewrites. A copy reused by a newer move is left alone.
+func (a *Archive) retryObsoleteArchiveCleanup(ctx context.Context, target *os.Root, targetPath string) error {
+	rows, err := a.reader.QueryContext(ctx, `SELECT target_relative,hour,size,digest FROM sac_archive_cleanup WHERE target_root=? LIMIT ?`, targetPath, archiveBatchSize)
+	if err != nil {
+		return err
+	}
+	type obsolete struct {
+		relative   string
+		hour, size int64
+		digest     string
+	}
+	var files []obsolete
+	for rows.Next() {
+		var file obsolete
+		if err := rows.Scan(&file.relative, &file.hour, &file.size, &file.digest); err != nil {
+			rows.Close()
+			return err
+		}
+		files = append(files, file)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(files) == 0 {
+		return err
+	}
+	var cleanupErr error
+	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(cleanupErr, err)
+		}
+		lock := a.publishLock(file.hour)
+		lock.Lock()
+		var active bool
+		err := a.reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sac_archive_moves WHERE target_root=? AND target_relative=?)`, targetPath, file.relative).Scan(&active)
+		if err == nil && active {
+			_, err = a.db.ExecContext(ctx, `DELETE FROM sac_archive_cleanup WHERE target_root=? AND target_relative=?`, targetPath, file.relative)
+		} else if err == nil {
+			if err = verifyVolume(ctx, a.reader, target, targetPath); err == nil {
+				switch verifyErr := verifySACCopy(ctx, target, file.relative, file.size, file.digest); {
+				case verifyErr == nil:
+					if err = target.Remove(file.relative); err == nil || errors.Is(err, os.ErrNotExist) {
+						err = syncStorageDir(target, path.Dir(file.relative))
+					}
+					if err == nil {
+						_, err = a.db.ExecContext(ctx, `DELETE FROM sac_archive_cleanup WHERE target_root=? AND target_relative=? AND digest=?`, targetPath, file.relative, file.digest)
+					}
+				case errors.Is(verifyErr, os.ErrNotExist):
+					_, err = a.db.ExecContext(ctx, `DELETE FROM sac_archive_cleanup WHERE target_root=? AND target_relative=? AND digest=?`, targetPath, file.relative, file.digest)
+				default:
+					err = fmt.Errorf("%w %s: 旧归档副本校验失败: %v", errArchiveCandidate, file.relative, verifyErr)
+				}
+			}
+		}
+		lock.Unlock()
+		if err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
+	}
+	return cleanupErr
 }
 
 func (a *Archive) removeArchiveSource(ctx context.Context, local *os.Root, id, relative string, size, modified int64) error {
@@ -334,6 +460,9 @@ func (a *Archive) retryArchiveCleanup(ctx context.Context, local, target *os.Roo
 			cleanupErr = errors.Join(cleanupErr, err)
 			continue
 		}
+		if err := verifyVolume(ctx, a.reader, target, root); err != nil {
+			return err
+		}
 		lock := a.publishLock(file.hour)
 		lock.Lock()
 		var unchanged bool
@@ -363,17 +492,12 @@ func (a *Archive) restoreMovedTrace(ctx context.Context, local *os.Root, id, rel
 	if err != nil {
 		return err
 	}
-	target, err := os.OpenRoot(file.target)
-	if err != nil {
-		return err
-	}
-	defer target.Close()
-	source, err := target.Open(file.remote)
+	source, err := OpenArchiveFile(ctx, a.db, file.target, file.remote)
 	if err != nil {
 		return err
 	}
 	defer source.Close()
-	_, err = publishSACCopy(ctx, source, local, relative, file.size, file.digest)
+	_, _, err = publishSACCopy(ctx, source, local, relative, file.size, file.digest)
 	return err
 }
 
@@ -389,22 +513,22 @@ func (r cancellableSACReader) Read(data []byte) (int, error) {
 	return r.Reader.Read(data)
 }
 
-func publishSACCopy(ctx context.Context, source io.ReadSeeker, target *os.Root, dest string, size int64, expected string) (string, error) {
+func publishSACCopy(ctx context.Context, source io.ReadSeeker, target *os.Root, dest string, size int64, expected string) (string, os.FileInfo, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	dir := path.Dir(dest)
 	if err := target.MkdirAll(dir, 0750); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	temp := path.Join(dir, ".sac-copy-"+rand.Text()+".tmp")
-	digest, err := writeSACCopy(ctx, source, target, temp, size, expected)
+	digest, created, err := writeSACCopy(ctx, source, target, temp, size, expected)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer target.Remove(temp)
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	// Linking the verified copy publishes it without replacing another archive.
 	err = target.Link(temp, dest)
@@ -412,30 +536,31 @@ func publishSACCopy(ctx context.Context, source io.ReadSeeker, target *os.Root, 
 		// Some network filesystems cannot create hard links. Drop the temporary
 		// copy first to keep peak space at one file, then create the name exclusively.
 		if err := target.Remove(temp); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if _, err := source.Seek(0, io.SeekStart); err != nil {
-			return "", err
+			return "", nil, err
 		}
-		_, err = writeSACCopy(ctx, source, target, dest, size, digest)
+		_, created, err = writeSACCopy(ctx, source, target, dest, size, digest)
 	}
 	if errors.Is(err, os.ErrExist) {
+		created = nil // Identical destination belongs to its original creator.
 		if err := verifySACCopy(ctx, target, dest, size, digest); err != nil {
 			if ctx.Err() != nil {
-				return "", ctx.Err()
+				return "", nil, ctx.Err()
 			}
-			return "", fmt.Errorf("%w，目标已有同名文件 %s: %w", errArchiveCandidate, dest, err)
+			return "", nil, fmt.Errorf("%w，目标已有同名文件 %s: %w", errArchiveCandidate, dest, err)
 		}
 	} else if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return digest, syncStorageDir(target, dir)
+	return digest, created, syncStorageDir(target, dir)
 }
 
-func writeSACCopy(ctx context.Context, source io.Reader, target *os.Root, name string, size int64, expected string) (string, error) {
+func writeSACCopy(ctx context.Context, source io.Reader, target *os.Root, name string, size int64, expected string) (string, os.FileInfo, error) {
 	out, err := target.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0640)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	hash := sha256.New()
 	n, err := io.Copy(io.MultiWriter(out, hash), cancellableSACReader{ctx, source})
@@ -446,13 +571,17 @@ func writeSACCopy(ctx context.Context, source io.Reader, target *os.Root, name s
 	if err == nil {
 		err = out.Sync()
 	}
+	var created os.FileInfo
+	if err == nil {
+		created, err = out.Stat()
+	}
 	if err = errors.Join(err, out.Close()); err == nil {
 		err = verifySACCopy(ctx, target, name, size, digest)
 	}
 	if err != nil {
-		return "", errors.Join(err, target.Remove(name))
+		return "", nil, errors.Join(err, target.Remove(name))
 	}
-	return digest, nil
+	return digest, created, nil
 }
 
 func verifySACCopy(ctx context.Context, root *os.Root, relative string, size int64, digest string) error {
@@ -470,4 +599,127 @@ func verifySACCopy(ctx context.Context, root *os.Root, relative string, size int
 		return fmt.Errorf("SAC 文件校验失败：%s", relative)
 	}
 	return nil
+}
+
+func (c *Collector) ReconcileArchive(ctx context.Context, id, path string) error {
+	a := c.archive
+	if err := ensureDirectory(ctx, a.reader, path); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	verify := func() error { return verifyVolume(ctx, a.reader, root, path) }
+	if err := verify(); err != nil {
+		return err
+	}
+	local, err := os.OpenRoot(a.storage)
+	if err != nil {
+		return err
+	}
+	defer local.Close()
+	const page = 256
+	var cursor int64
+	for {
+		rows, err := a.reader.QueryContext(ctx, `SELECT rowid,file_id,base_relative,local_relative,target_relative,hour,digest
+  FROM sac_archive_moves WHERE target_id=? AND target_root=? AND project=? AND local_removed=1 AND rowid>? ORDER BY rowid LIMIT ?`, id, path, a.project, cursor, page)
+		if err != nil {
+			return err
+		}
+		var files []retainedArchive
+		for rows.Next() {
+			var f retainedArchive
+			if err := rows.Scan(&cursor, &f.id, &f.base, &f.relative, &f.remote, &f.hour, &f.digest); err != nil {
+				rows.Close()
+				return err
+			}
+			files = append(files, f)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		var missing []retainedArchive
+		for _, f := range files {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if _, err := root.Lstat(f.remote); errors.Is(err, os.ErrNotExist) {
+				missing = append(missing, f)
+			} else if err != nil {
+				return err
+			}
+		}
+		if len(missing) > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+			}
+			if err := verify(); err != nil {
+				return err
+			}
+			if err := a.forgetMissing(ctx, root, local, path, missing); err != nil {
+				return err
+			}
+		}
+		if len(files) < page {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func (a *Archive) forgetMissing(ctx context.Context, root, local *os.Root, path string, files []retainedArchive) error {
+	// Keep filesystem calls outside SQLite transactions and publication locks.
+	// A concurrent late write invalidates the move in the same DB transaction.
+	var confirmed []retainedArchive
+	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := root.Lstat(f.remote); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if _, err := local.Lstat(f.relative); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		confirmed = append(confirmed, f)
+	}
+	if len(confirmed) == 0 {
+		return nil
+	}
+	if err := verifyVolume(ctx, a.reader, root, path); err != nil {
+		return err
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, f := range confirmed {
+		res, err := tx.ExecContext(ctx, `DELETE FROM sac_archive_moves WHERE file_id=? AND target_root=? AND target_relative=? AND digest=? AND local_removed=1`, f.id, path, f.remote, f.digest)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM files WHERE id=? AND project=? AND relative=? AND source='mqtt-direct'`, f.id, a.project, f.relative); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE wave_direct_hours SET archived_storage=0 WHERE project=? AND relative=? AND archive_relative=? AND finalized=1`, a.project, f.base, f.relative); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

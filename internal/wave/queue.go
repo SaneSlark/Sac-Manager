@@ -1,6 +1,10 @@
 package wave
 
 import (
+	"context"
+	"errors"
+	"log"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -166,6 +170,17 @@ func (q *Queue) Capacity() int64 {
 	return q.maxBytes
 }
 
+// Latency returns the current minute's worst enqueue duration without resetting it.
+func (q *Queue) Latency() QueueLatency {
+	if q == nil {
+		return QueueLatency{}
+	}
+	return QueueLatency{
+		PushMS: q.pushMax.Load() / int64(time.Millisecond),
+		WaitMS: q.waitMax.Load() / int64(time.Millisecond),
+	}
+}
+
 // TakeLatency returns the worst enqueue duration since the previous call.
 func (q *Queue) TakeLatency() QueueLatency {
 	if q == nil {
@@ -186,4 +201,392 @@ func (q *Queue) Seal() {
 	q.mu.Lock()
 	q.closed = true
 	q.mu.Unlock()
+}
+
+const (
+	realtimeWindow    = 30 * time.Second
+	realtimeClockLead = 5 * time.Second
+	realtimeBatchSize = 1024
+	queueTurnSize     = 256
+	maxLiveSamples    = 16 * 1024 * 1024
+	backfillBatchSize = 32
+	backfillQueueSize = 128
+	liveFlushInterval = 750 * time.Millisecond
+	archiveGrace      = 2 * time.Minute
+)
+
+func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
+	c.publishFrameCache(time.Now())
+	flushTicker := time.NewTicker(liveFlushInterval)
+	defer flushTicker.Stop()
+
+	realtime := newSegment()
+	receipts := make([]writeReceipt, 0, realtimeBatchSize)
+	backfill := make([]message, 0, backfillQueueSize)
+	var rawCursor int64
+	var nextRawReplay time.Time
+	var nextWriteRetry time.Time
+	lastFlush := time.Now()
+	flushRealtime := func(writeCtx context.Context) error {
+		if len(receipts) == 0 {
+			return nil
+		}
+		c.liveWriting.Store(true)
+		defer c.liveWriting.Store(false)
+		if err := c.applyDirect(writeCtx, root, realtime); err != nil {
+			return err
+		}
+		c.finishSACBatch(realtime, receipts)
+		c.layoutDeferred.Add(uint64(realtime.deferredReceipts - realtime.deferredOverflow))
+		c.layoutOverflow.Add(uint64(realtime.deferredOverflow))
+		c.dropped.Add(uint64(realtime.deferredOverflow))
+		clear(receipts)
+		receipts = receipts[:0]
+		realtime = newSegment()
+		lastFlush = time.Now()
+		return nil
+	}
+	flushBackfill := func(writeCtx context.Context, limit int) error {
+		count := min(len(backfill), max(limit, 1))
+		if count == 0 {
+			return nil
+		}
+		data := newSegment()
+		receipts := make([]writeReceipt, count)
+		for i, item := range backfill[:count] {
+			station, frames, err := c.decodeMessage(item, false)
+			if err != nil {
+				return err
+			}
+			data.add(station, item.received, frames)
+			receipts[i] = writeReceipt{item: item}
+		}
+		if err := c.applyDirect(writeCtx, root, data); err != nil {
+			return err
+		}
+		c.finishSACBatch(data, receipts)
+		copy(backfill, backfill[count:])
+		clear(backfill[len(backfill)-count:])
+		backfill = backfill[:len(backfill)-count]
+		return nil
+	}
+	clocks := make(mqttClocks)
+	consume := func(item message, writeCtx context.Context) error {
+		var link int32
+		station, frames, err := c.decodeWithLink(item, true, &link)
+		receipt := writeReceipt{item: item}
+		if errors.Is(err, errRawLayout) {
+			receipt.rawDigest = realtime.deferRaw(item, station, item.received)
+			realtime.deferredReceipts++
+			receipts = append(receipts, receipt)
+			if len(receipts) >= realtimeBatchSize || realtime.bytes >= maxLiveSamples {
+				return flushRealtime(writeCtx)
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if len(frames) == 0 {
+			if item.ack != nil {
+				item.ack()
+			}
+			return nil
+		}
+		if len(frames) == 1 && string(item.payload[8:11]) == "MS\x03" {
+			item.shift = clocks.align(&frames[0], link, little.Uint32(item.payload[36:40]))
+			receipt.item = item
+		}
+		c.recentAudit.note(c.recentFrames.add(station, item.payload, item.received, frames))
+		if c.diagnostics != nil {
+			c.diagnostics.noteDecoded(frames)
+		}
+		latest := frames[0].Start
+		for _, frame := range frames {
+			end := frame.Start.Add(SampleOffset(len(frame.Samples)-1, frame.Rate))
+			if end.After(latest) {
+				latest = end
+			}
+		}
+		if latest.Before(item.received.Add(-realtimeWindow)) || latest.After(item.received.Add(realtimeClockLead)) {
+			backfill = append(backfill, item)
+			// Keep the out-of-order backlog bounded: draining it faster than the
+			// flush ticker would is what stops an unlucky station set from
+			// growing memory without limit.
+			if len(backfill) >= backfillQueueSize {
+				if err := flushRealtime(writeCtx); err != nil {
+					return err
+				}
+				return flushBackfill(writeCtx, min(len(backfill), backfillQueueLimit))
+			}
+			return nil
+		}
+		realtime.add(station, item.received, frames)
+		receipts = append(receipts, receipt)
+		if len(receipts) >= realtimeBatchSize || realtime.bytes >= maxLiveSamples {
+			return flushRealtime(writeCtx)
+		}
+		return nil
+	}
+	// Yield even when publishers keep the queue nonempty. A turn is not a
+	// disk batch: keep partially filled batches across turns.
+	consumeQueue := func(writeCtx context.Context) error {
+		for range queueTurnSize {
+			if err := writeCtx.Err(); err != nil {
+				return err
+			}
+			record, ok := c.queue.Next()
+			if !ok {
+				return nil
+			}
+			if c.frameCacheResize.Load() != nil {
+				c.maintainFrameCache()
+			}
+			if err := consume(record.message, writeCtx); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	drain := func() error {
+		c.submitMu.Lock()
+		c.closed = true
+		c.submitConditionLocked()
+		c.submitMu.Unlock()
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		defer func() {
+			if left := c.writeRecovery.Len(); left > 0 {
+				c.loseFailedWrites(uint64(left))
+				log.Printf("SAC write recovery stopped with %d packets still pending", left)
+			}
+		}()
+		c.submitMu.Lock()
+		for c.submitters > 0 {
+			c.submitCond.Wait()
+		}
+		c.submitMu.Unlock()
+		c.queue.Seal()
+		for {
+			if err := consumeQueue(shutdownCtx); err != nil {
+				return err
+			}
+			if c.queue.Len() > 0 {
+				continue
+			}
+			if err := flushRealtime(shutdownCtx); err != nil {
+				return err
+			}
+			for len(backfill) > 0 {
+				if err := flushBackfill(shutdownCtx, backfillBatchSize); err != nil {
+					return err
+				}
+			}
+			if c.queue.Len() > 0 {
+				continue
+			}
+			// Give each pending packet one final attempt, within the shutdown deadline.
+			for left := c.writeRecovery.Len(); left > 0; left -= writeRecoveryBatchSize {
+				if err := c.retryFailedWrites(shutdownCtx, root, left); err != nil {
+					return err
+				}
+			}
+			if err := c.replayCachedGaps(shutdownCtx, root); err != nil {
+				log.Printf("SAC cached gap replay during shutdown: %v", err)
+			}
+			return nil
+		}
+	}
+
+	for {
+		if err := consumeQueue(ctx); err != nil {
+			if ctx.Err() != nil {
+				return drain()
+			}
+			return err
+		}
+		// Give a due maintenance tick priority over the coalesced wakeup.
+		// Never wait for another publish while there is work in the queue.
+		var now time.Time
+		select {
+		case now = <-flushTicker.C:
+		default:
+			if c.queue.Len() > 0 {
+				c.maintainFrameCache()
+				continue
+			}
+			select {
+			case <-c.notify:
+				continue
+			case <-c.frameCacheWake:
+				c.maintainFrameCache()
+				continue
+			case now = <-flushTicker.C:
+			case <-ctx.Done():
+				return drain()
+			}
+		}
+		c.publishFrameCache(time.Now())
+		c.recentAudit.rotate(now)
+		var err error
+		if c.queue.Len() == 0 || time.Since(lastFlush) >= liveFlushInterval {
+			err = flushRealtime(ctx)
+		}
+		pending := len(backfill)
+		if err == nil && pending < backfillQueueLimit {
+			err = flushBackfill(ctx, backfillBatchSize)
+		}
+		if err == nil && c.writeRecovery.Len() > 0 && c.BacklogBytes() < writeRecoveryIngestMax && !now.Before(nextWriteRetry) {
+			retryCtx, cancel := context.WithTimeout(ctx, liveFlushInterval)
+			retryErr := c.retryFailedWrites(retryCtx, root, writeRecoveryBatchSize)
+			cancel()
+			if retryErr != nil && ctx.Err() == nil {
+				log.Printf("SAC write recovery: %v", retryErr)
+			}
+			nextWriteRetry = now.Add(writeRecoveryInterval)
+		}
+		if err == nil && len(c.cachedGaps) > 0 && c.BacklogBytes() < writeRecoveryIngestMax {
+			replayCtx, cancel := context.WithTimeout(ctx, liveFlushInterval)
+			replayErr := c.replayCachedGaps(replayCtx, root)
+			cancel()
+			if replayErr != nil && ctx.Err() == nil {
+				log.Printf("SAC cached gap replay: %v", replayErr)
+			}
+		}
+		if err == nil && pending < backfillQueueLimit && (c.rawLayout != "" || len(c.rawLayouts) > 0) && !now.Before(nextRawReplay) {
+			cursor, replayErr := c.replayDeferredRaw(ctx, root, rawCursor)
+			if replayErr != nil && ctx.Err() == nil {
+				log.Printf("deferred RAW backlog: %v", replayErr)
+			}
+			if replayErr != nil || cursor == 0 {
+				nextRawReplay = now.Add(10 * time.Second)
+			}
+			rawCursor = cursor
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return drain()
+			}
+			return err
+		}
+	}
+}
+
+const (
+	writeRecoveryBytes     = 16 << 20
+	writeRecoveryBatchSize = 32
+	writeRecoveryInterval  = 2 * time.Second
+	writeRecoveryIngestMax = 4 << 20
+)
+
+type writeReceipt struct {
+	item      message
+	rawDigest string
+}
+
+func (c *Collector) finishSACBatch(data *segment, receipts []writeReceipt) uint64 {
+	var written uint64
+	for _, receipt := range receipts {
+		item := receipt.item
+		if receipt.rawDigest != "" {
+			if data.Deferred[data.rawDigests[receipt.rawDigest]].overflow {
+				if item.ack != nil {
+					c.acksDropped.Add(1)
+				}
+				continue
+			}
+		} else if c.touchesFailedSAC(data, item) {
+			if item.ack != nil {
+				// The broker still owns the QoS 1 delivery.
+				c.dropped.Add(1)
+				c.acksDropped.Add(1)
+			} else {
+				c.keepFailedWrite(item)
+			}
+			continue
+		} else {
+			written++
+		}
+		if item.ack != nil {
+			item.ack()
+		}
+	}
+	c.recordWritten(written)
+	return written
+}
+
+func (c *Collector) touchesFailedSAC(data *segment, item message) bool {
+	if len(data.failedWrites) == 0 {
+		return false
+	}
+	station, ok := Address(item.topic)
+	failedFiles := data.failedWrites[station.Node]
+	if !ok || len(failedFiles) == 0 {
+		return false
+	}
+	// Decode again only for stations whose files failed. The original queue payload
+	// and receive time are retained until the write outcome is known.
+	_, frames, _ := c.decodeMessage(item, false)
+	for _, frame := range frames {
+		for _, part := range split(frame) {
+			if _, failed := failedFiles[archiveName(part.Key)]; failed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *Collector) keepFailedWrite(item message) {
+	if !c.writeRecovery.Push(item) {
+		c.loseFailedWrites(1)
+	}
+}
+
+func (c *Collector) loseFailedWrites(count uint64) {
+	c.dropped.Add(count)
+	c.recoveryLost.Add(count)
+}
+
+func (c *Collector) retryFailedWrites(ctx context.Context, root *os.Root, limit int) error {
+	if c.writeRecovery.Len() == 0 {
+		return nil
+	}
+	var batch [writeRecoveryBatchSize]writeReceipt
+	receipts := batch[:0]
+	data := newSegment()
+	data.retryingWrites = true
+	for range min(writeRecoveryBatchSize, limit) {
+		record, ok := c.writeRecovery.Next()
+		if !ok {
+			break
+		}
+		item := record.message
+		station, frames, err := c.decodeMessage(item, false)
+		if err != nil || len(frames) == 0 {
+			c.loseFailedWrites(1)
+			continue
+		}
+		receipts = append(receipts, writeReceipt{item: item})
+		// The first pass already counted the station reception. Existing SAC
+		// values survive replay, even if another component already succeeded.
+		for _, frame := range frames {
+			for _, part := range split(frame) {
+				data.addPart(station, part)
+			}
+		}
+	}
+	if len(receipts) == 0 {
+		return nil
+	}
+	c.liveWriting.Store(true)
+	defer c.liveWriting.Store(false)
+	if err := c.applyDirect(ctx, root, data); err != nil {
+		for _, receipt := range receipts {
+			c.keepFailedWrite(receipt.item)
+		}
+		return err
+	}
+	c.writeRecovered.Add(c.finishSACBatch(data, receipts))
+	return nil
 }

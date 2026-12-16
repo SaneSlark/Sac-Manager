@@ -303,6 +303,8 @@
 .project-file-filter { padding: 0 20px 12px; }
 .settings-navigation {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   gap: 4px;
   margin-bottom: 16px;
   padding: 4px;
@@ -358,8 +360,7 @@
 .settings-edit-fields label { min-width: 0; }
 .settings-config.interactive-form { gap: 0; }
 .settings-config > section + section { border-top: 1px solid var(--border); }
-.settings-buffer-fields { grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)); }
-.settings-mqtt-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.settings-buffer-fields, .settings-mqtt-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 .settings-field-wide { grid-column: 1 / -1; }
 .settings-mqtt-fields textarea { width: 100%; resize: vertical; }
 .settings-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px 12px; padding: 12px 20px; border-top: 1px solid var(--border); }
@@ -464,7 +465,12 @@
 .overview-cards { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .mqtt-metric small { display: inline-block; }
 .station-heading, .settings-heading { flex-wrap: wrap; }
+.mqtt-stations { container-type: inline-size; }
+.station-heading small { margin-left: auto; color: var(--muted); font-size: 11px; }
 .config-path { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.status-heading { flex-wrap: wrap; gap: 8px 12px; }
+.status-heading h2 { margin-right: auto; font-size: 15px; }
+.status-heading .config-path { margin-left: 6px; font-size: 12px; font-weight: 400; line-height: 1.5; }
 .panel-empty { padding: 16px 20px; color: var(--muted); }
 .table-panel td .actions { align-items: center; }
 
@@ -547,7 +553,6 @@
   .project-list ul { max-height: 184px; }
   .settings-archive-cards { grid-template-columns: minmax(0, 1fr); }
   .archive-target-fields { grid-template-columns: minmax(0, 1fr); }
-  .settings-buffer-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 600px) {
@@ -566,7 +571,7 @@
   .project-summary-metrics svg { display: none; }
   .project-summary-metrics dd { font-size: 16px; }
   .project-station-editor { margin: 0 12px 12px; }
-  .settings-navigation { display: flex; }
+  .settings-navigation { display: flex; flex-wrap: wrap; }
   .settings-navigation button { flex: 1; padding: 8px 5px; font-size: 13px; gap: 4px; }
   .settings-navigation svg { flex-basis: 12px; width: 12px; height: 12px; }
   .settings-metrics { gap: 10px; }

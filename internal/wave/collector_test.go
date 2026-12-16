@@ -2,7 +2,6 @@ package wave
 
 import (
 	"context"
-	"database/sql"
 	"encoding/binary"
 	"errors"
 	"os"
@@ -61,6 +60,11 @@ func TestCollectorAcknowledgesDurablePacketAndWritesDirectSAC(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var sampleNS, seenNS int64
+	if err := db.QueryRow("SELECT sample_ns,seen_ns FROM wave_station_times").Scan(&sampleNS, &seenNS); err != nil ||
+		sampleNS != start.Add(383*4*time.Millisecond).UnixNano() || seenNS < start.UnixNano() {
+		t.Fatal("station timestamps", sampleNS, seenNS, err)
+	}
 	file, err := os.Open(filepath.Join(storage, filepath.FromSlash(relative)))
 	if err != nil {
 		t.Fatal(err)
@@ -316,170 +320,15 @@ func TestCollectorWritesRealtimeBeforeQueuedBackfill(t *testing.T) {
 	}
 }
 
-func TestIncompleteArchiveSurvivesRestartAndReleasesBatchesAfterCompletion(t *testing.T) {
-	dir := t.TempDir()
-	storage := filepath.Join(dir, "storage")
-	if err := os.Mkdir(storage, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	open := func() (*sql.DB, *Archive) {
-		db, err := state.Open(filepath.Join(dir, "manager.db"), archiveTestSchema)
-		if err != nil {
-			t.Fatal(err)
-		}
-		archive, err := NewArchive(db, "field", storage)
-		if err != nil {
-			db.Close()
-			t.Fatal(err)
-		}
-		return db, archive
-	}
-	db, archive := open()
-	ctx := context.Background()
-	start := time.Date(2026, 6, 5, 20, 0, 0, 0, time.UTC)
-	now := start.Add(2 * time.Hour)
-	station := Station{"AA", "F00A", "180101AB"}
-	appendFrames := func(a *Archive, id string, first int, value int32) {
-		samples := make([]int32, 1800)
-		for i := range samples {
-			samples[i] = value
-		}
-		seg := newSegment()
-		seg.add(station, now, []Frame{{station, "EHZ", start.Add(time.Duration(first) * time.Second), 1, true, samples}})
-		if _, err := a.stage(ctx, id, seg, now.Unix()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	verify := func(db *sql.DB, wantMissing, wantBatches int) string {
-		var missing, batches int
-		var name string
-		if err := db.QueryRow(`SELECT missing,relative FROM wave_hours`).Scan(&missing, &name); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.QueryRow(`SELECT COUNT(*) FROM wave_batches`).Scan(&batches); err != nil {
-			t.Fatal(err)
-		}
-		if missing != wantMissing || batches != wantBatches {
-			t.Fatalf("missing=%d batches=%d, want %d %d", missing, batches, wantMissing, wantBatches)
-		}
-		return filepath.Join(storage, filepath.FromSlash(name))
-	}
-	appendFrames(archive, "initial", 0, 17)
-	if err := archive.exportDue(ctx, now, 0, 0, 32); err != nil {
-		t.Fatal(err)
-	}
-	partial := verify(db, 1800, 1)
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(partial); err != nil {
-		t.Fatal(err)
-	}
-
-	db, archive = open()
-	defer db.Close()
-	if err := archive.recoverIncomplete(ctx, now); err != nil {
-		t.Fatal(err)
-	}
-	if err := archive.exportDue(ctx, now, 0, 0, 32); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(partial); err != nil {
-		t.Fatalf("missing SAC was not recovered after restart: %v", err)
-	}
-	verify(db, 1800, 1)
-
-	appendFrames(archive, "duplicate", 0, 17)
-	if err := archive.exportDue(ctx, now, 0, 0, 32); err != nil {
-		t.Fatal(err)
-	}
-	verify(db, 1800, 1)
-	appendFrames(archive, "late", 1800, -23)
-	if err := archive.exportDue(ctx, now, 0, 0, 32); err != nil {
-		t.Fatal(err)
-	}
-	complete := verify(db, 0, 0)
-	if !strings.HasSuffix(complete, "_1Hz_3600.sac") {
-		t.Fatalf("wrong final file %s", complete)
-	}
-	if complete != partial {
-		t.Fatalf("SAC path changed during repair: %q -> %q", partial, complete)
-	}
-	file, err := os.Open(complete)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	_, values, err := sac.ReadGrid(file, 632+3600*4, 3600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, v := range values {
-		want := float32(17)
-		if i >= 1800 {
-			want = -23
-		}
-		if v != want {
-			t.Fatalf("sample %d = %v, want %v", i, v, want)
-		}
-	}
-}
-
 func TestArchiveNameIsStableAsMissingCountChanges(t *testing.T) {
-	state := hourState{Key: Key{
+	key := Key{
 		Hour:    time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC).Unix(),
 		Node:    "1A1800A0",
 		Channel: "EHZ",
 		Rate:    1000,
-	}}
-	if got, want := archiveName(state.Key), "2026-12-07/14/20261207.140000_1A1800A0_EHZ_1000Hz_3600000.sac"; got != want {
+	}
+	if got, want := archiveName(key), "2026-12-07/14/20261207.140000_1A1800A0_EHZ_1000Hz_3600000.sac"; got != want {
 		t.Fatalf("archive filename %q, want %q", got, want)
-	}
-}
-
-func TestArchivePublishesAtHourBoundaryWithZeroQuietDelay(t *testing.T) {
-	dir := t.TempDir()
-	storage := filepath.Join(dir, "storage")
-	if err := os.Mkdir(storage, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	db, err := state.Open(filepath.Join(dir, "manager.db"), archiveTestSchema)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	archive, err := NewArchive(db, "field", storage)
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
-	station, ok := Address("AA/F00A/180101AB/U")
-	if !ok {
-		t.Fatal("invalid station test topic")
-	}
-	frames, err := Decode(station, raw24Packet(start), "collector", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	data := newSegment()
-	data.add(station, time.Now(), frames)
-	if _, err := archive.stage(context.Background(), "hour-boundary", data, start.Unix()+300); err != nil {
-		t.Fatal(err)
-	}
-
-	boundary := start.Add(time.Hour)
-	if _, err := db.Exec(`UPDATE wave_hours SET arrived=? WHERE project='field'`, boundary.Unix()); err != nil {
-		t.Fatal(err)
-	}
-	if err := archive.exportDue(context.Background(), boundary, 0, 0, 32); err != nil {
-		t.Fatal(err)
-	}
-	var files int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM files WHERE source='mqtt-direct'`).Scan(&files); err != nil {
-		t.Fatal(err)
-	}
-	if files != 1 {
-		t.Fatalf("hour boundary produced %d SAC files, want 1", files)
 	}
 }
 
@@ -599,6 +448,21 @@ func TestBrokenTraceIsSkippedWithoutStoppingTheWriter(t *testing.T) {
 	}
 }
 
+func TestReportDeliveryNeverBlocks(t *testing.T) {
+	pending := make(chan minuteReport, 1)
+	pending <- minuteReport{}
+	done := make(chan struct{})
+	go func() {
+		deliverReport(pending, minuteReport{stats: IngestStats{Minute: 61}})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("report delivery blocked on a full queue")
+	}
+}
+
 func TestStaleDetailTemplate(t *testing.T) {
 	received := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
 	cases := []struct {
@@ -612,6 +476,38 @@ func TestStaleDetailTemplate(t *testing.T) {
 		if got := staleDetail(Frame{Start: tc.start}, received); got != tc.want {
 			t.Errorf("staleDetail(%s)=%q, want %q", tc.start, got, tc.want)
 		}
+	}
+}
+
+func TestEmptyPayloadStationDetail(t *testing.T) {
+	dir := t.TempDir()
+	db, err := state.Open(filepath.Join(dir, "manager.db"), archiveTestSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE wave_ingest_station_stats(minute INTEGER,station TEXT,stale INTEGER,invalid INTEGER,detail TEXT,PRIMARY KEY(minute,station));
+		INSERT INTO wave_ingest_station_stats VALUES(60,'old',1,0,'old')`); err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewCollector(db, "field", dir, "collector", "", nil, time.Hour, time.Minute, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	acks := 0
+	for range 71 {
+		c.Submit(t.Context(), "0/0/19010047/U", nil, nil)
+	}
+	c.Submit(t.Context(), "0/0/19010047/U", nil, func() { acks++ })
+	if acks != 1 || c.queue.Len() != 0 || c.dropped.Load() != 0 || c.invalid.Load() != 0 || c.submitted.Load() != 0 {
+		t.Fatal("empty publish counted as waveform or queue loss")
+	}
+	c.persistReport(c.takeReport(time.Unix(120, 0)))
+	var count, old int
+	var detail string
+	if err := db.QueryRow(`SELECT empty_payload,detail,(SELECT empty_payload FROM wave_ingest_station_stats WHERE station='old') FROM wave_ingest_station_stats WHERE station='0/0/19010047'`).Scan(&count, &detail, &old); err != nil || count != 72 || old != 0 || !strings.Contains(detail, "0 字节") || len(c.takeDrops()) != 0 {
+		t.Fatal(err, count, old, detail)
 	}
 }
 
@@ -641,14 +537,24 @@ func TestReportPersistsIngestStats(t *testing.T) {
 	collector.queue.waitMax.Store(int64(37 * time.Millisecond))
 	collector.noteDrop(Station{"0", "0", "191B00AA"}, "stale", "时间落后 1.0天")
 	collector.noteDrop(Station{"0", "0", "191B00AA"}, "invalid", "解码失败：bad")
+	collector.noteDrop(Station{"0", "0", "191B00AA"}, "empty")
+	current := collector.CurrentIngestStats()
+	if current.Submitted != 120 || current.Decoded != 118 || current.Written != 110 || current.Invalid != 2 ||
+		current.Stale != 3 || current.Dropped != 4 || current.EmptyPayload != 1 || current.PushMaxMS != 742 || current.PushWaitMS != 37 {
+		t.Fatalf("current ingest stats = %+v", current)
+	}
+	if again := collector.CurrentIngestStats(); again.Submitted != 120 || again.PushMaxMS != 742 {
+		t.Fatalf("current ingest snapshot reset counters: %+v", again)
+	}
 	collector.recentFrames.bytes = 8192
 	collector.recentFrames.packets = 8
-	collector.recentFrames.evicted = 3
+	collector.recentFrames.evicted.Store(3)
+	collector.publishFrameCache(time.Now())
 	collector.cacheReplayed.Store(2)
 	collector.recentAudit.checked.Store(8)
 	collector.recentAudit.gaps.Store(2)
 	scheduledAt := time.Now().Truncate(time.Minute).Add(-2*time.Second - time.Minute)
-	collector.report(scheduledAt, 7)
+	collector.persistReport(collector.takeReport(scheduledAt))
 	wantMinute := scheduledAt.Truncate(time.Minute).Unix()
 
 	var cacheBytes, cacheLimit, packets, evicted, replayed, checked, gaps int64
@@ -677,23 +583,23 @@ func TestReportPersistsIngestStats(t *testing.T) {
 	if minute != wantMinute {
 		t.Fatalf("minute = %d, want scheduled minute %d", minute, wantMinute)
 	}
-	var stationStale, stationInvalid int64
+	var stationStale, stationInvalid, stationEmpty int64
 	var stationDetail string
-	if err := db.QueryRow(`SELECT stale,invalid,detail FROM wave_ingest_station_stats WHERE station=?`, "0/0/191B00AA").
-		Scan(&stationStale, &stationInvalid, &stationDetail); err != nil {
+	if err := db.QueryRow(`SELECT stale,invalid,empty_payload,detail FROM wave_ingest_station_stats WHERE station=?`, "0/0/191B00AA").
+		Scan(&stationStale, &stationInvalid, &stationEmpty, &stationDetail); err != nil {
 		t.Fatal(err)
 	}
-	if stationStale != 1 || stationInvalid != 1 {
-		t.Fatalf("station drops stale=%d invalid=%d", stationStale, stationInvalid)
+	if stationStale != 1 || stationInvalid != 1 || stationEmpty != 1 {
+		t.Fatalf("station drops stale=%d invalid=%d empty=%d", stationStale, stationInvalid, stationEmpty)
 	}
-	if stationDetail != "时间落后 1.0天；解码失败：bad" {
+	if stationDetail != "时间落后 1.0天；解码失败：bad；空报文：MQTT 消息体为 0 字节，未收到波形数据" {
 		t.Fatalf("station detail=%q", stationDetail)
 	}
 	if collector.submitted.Load() != 0 || collector.stale.Load() != 0 {
 		t.Fatal("report did not reset the counters")
 	}
 	collector.submitted.Store(91)
-	collector.report(scheduledAt.Add(time.Minute), 0)
+	collector.persistReport(collector.takeReport(scheduledAt.Add(time.Minute)))
 	for i, want := range []int64{120, 91} {
 		var got int64
 		if err := db.QueryRow(`SELECT submitted FROM wave_ingest_stats WHERE minute=?`, wantMinute+int64(i)*60).Scan(&got); err != nil || got != want {

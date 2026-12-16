@@ -33,7 +33,7 @@ func TestSACCopyConcurrentWritersPreserveExistingFile(t *testing.T) {
 	for _, payload := range []string{"first", "other"} {
 		go func() {
 			<-start
-			_, err := publishSACCopy(ctx, bytes.NewReader([]byte(payload)), root, name, int64(len(payload)), "")
+			_, _, err := publishSACCopy(ctx, bytes.NewReader([]byte(payload)), root, name, int64(len(payload)), "")
 			results <- result{payload: payload, err: err}
 		}()
 	}
@@ -54,7 +54,7 @@ func TestSACCopyConcurrentWritersPreserveExistingFile(t *testing.T) {
 	if err != nil || winner == "" || string(payload) != winner {
 		t.Fatalf("stored %q, winner %q, error=%v", payload, winner, err)
 	}
-	if _, err := publishSACCopy(ctx, bytes.NewReader(payload), root, name, int64(len(payload)), ""); err != nil {
+	if _, _, err := publishSACCopy(ctx, bytes.NewReader(payload), root, name, int64(len(payload)), ""); err != nil {
 		t.Fatalf("retry with identical data failed: %v", err)
 	}
 }
@@ -305,5 +305,204 @@ func TestMovedSACRehydratesForLateSamples(t *testing.T) {
 	var archived int
 	if err := db.QueryRow("SELECT COUNT(*) FROM sac_archive_moves").Scan(&archived); err != nil || archived != 0 {
 		t.Fatalf("old archive pointer not cleared: count=%d err=%v", archived, err)
+	}
+}
+
+func TestLateRewriteCleansObsoleteArchiveCopy(t *testing.T) {
+	ctx := context.Background()
+	buffer, destination := t.TempDir(), t.TempDir()
+	db, err := state.Open(filepath.Join(buffer, "manager.db"), archiveTestSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	collector, err := NewCollector(db, "field", buffer, "collector", "", nil, time.Hour, time.Minute, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collector.Close()
+	archive := collector.archive
+	root, err := os.OpenRoot(buffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	now := time.Now()
+	start := now.Add(-6 * time.Hour).UTC().Truncate(time.Hour)
+	station := Station{"0", "0", "191B000A"}
+	key := Key{start.Unix(), station.Node, "EHZ", 1}
+	segment := newSegment()
+	segment.addPart(station, Part{Key: key, Index: 0, Samples: []int32{17}})
+	if err := archive.applyDirect(ctx, root, segment); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.finalizeClosed(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if moved, _, err := collector.ArchiveTo(ctx, "target", destination, 0, 1, 1<<20); moved != 1 || err != nil {
+		t.Fatalf("moved %d: %v", moved, err)
+	}
+	oldName := directNameWithMissing(archiveName(key), 3599)
+	oldRemote := filepath.Join(destination, filepath.FromSlash(oldName))
+	if _, err := os.Stat(oldRemote); err != nil {
+		t.Fatal(err)
+	}
+
+	late := newSegment()
+	late.addPart(station, Part{Key: key, Index: 1, Samples: []int32{23}})
+	if err := archive.applyDirect(ctx, root, late); err != nil {
+		t.Fatal(err)
+	}
+	var cleanup, moves int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sac_archive_cleanup WHERE target_root=? AND target_relative=?`, destination, oldName).Scan(&cleanup); err != nil || cleanup != 1 {
+		t.Fatalf("cleanup rows=%d error=%v", cleanup, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sac_archive_moves`).Scan(&moves); err != nil || moves != 0 {
+		t.Fatalf("active moves=%d error=%v", moves, err)
+	}
+	if err := archive.finalizeClosed(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if moved, _, err := collector.ArchiveTo(ctx, "target", destination, 0, 1, 1<<20); moved != 1 || err != nil {
+		t.Fatalf("re-archive moved %d: %v", moved, err)
+	}
+	if _, err := os.Stat(oldRemote); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("obsolete archive copy was not removed: %v", err)
+	}
+	newName := directNameWithMissing(archiveName(key), 3598)
+	if _, err := os.Stat(filepath.Join(destination, filepath.FromSlash(newName))); err != nil {
+		t.Fatalf("new archive copy missing: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sac_archive_cleanup`).Scan(&cleanup); err != nil || cleanup != 0 {
+		t.Fatalf("cleanup rows after re-archive=%d error=%v", cleanup, err)
+	}
+}
+
+func TestArchiveCleanupRequiresVerifiedVolume(t *testing.T) {
+	local, target := t.TempDir(), t.TempDir()
+	db, err := state.Open(filepath.Join(local, "manager.db"), archiveTestSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c, err := NewCollector(db, "field", local, "collector", "", nil, time.Hour, time.Minute, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := t.Context()
+	if _, _, err := c.ArchiveTo(ctx, "dest", target, 0, 1, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"missing", "present", "local"} {
+		if _, err := db.Exec("INSERT INTO files(id,project,source,relative,size,received) VALUES(?,'field','mqtt-direct',?,1,0)", name, name); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO sac_archive_moves VALUES(?,'field',?,?,0,'dest',?,?,1,0,'hash',1)", name, name, name, target, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{filepath.Join(target, "present"), filepath.Join(local, "local")} {
+		if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved, err := recordedVolume(ctx, db, target)
+	if err != nil || saved == "" {
+		t.Fatal(saved, err)
+	}
+	if _, err := os.Stat(filepath.Join(target, legacyMarker)); !os.IsNotExist(err) {
+		t.Fatal("unexpected marker", err)
+	}
+	count := func(want int) {
+		for _, table := range []string{"files", "sac_archive_moves"} {
+			var n int
+			if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil || n != want {
+				t.Fatal(table, n, err)
+			}
+		}
+	}
+	if _, err := db.Exec("UPDATE sac_archive_volumes SET identity='wrong'"); err != nil {
+		t.Fatal(err)
+	}
+	if c.ReconcileArchive(ctx, "dest", target) == nil {
+		t.Fatal("wrong volume accepted")
+	}
+	count(3)
+	if _, err := db.Exec("UPDATE sac_archive_volumes SET identity=?", saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ReconcileArchive(ctx, "dest", target); err != nil {
+		t.Fatal(err)
+	}
+	count(2)
+}
+
+func TestReconcileRemovedClosedSACFiles(t *testing.T) {
+	dir := t.TempDir()
+	storage := filepath.Join(dir, "storage")
+	if err := os.Mkdir(storage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	db, err := state.Open(filepath.Join(dir, "manager.db"), archiveTestSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	archive, err := NewArchive(db, "field", storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 9, 1, 30, 0, 0, time.UTC)
+	current := now.Truncate(time.Hour).Unix()
+	previous := current - 3600
+	seed := func(id, project, relative string, hour int64, finalized bool, renameTo string) {
+		t.Helper()
+		base := strings.TrimSuffix(relative, "_0.sac") + ".sac"
+		if _, err := db.Exec(`INSERT INTO wave_direct_hours(project,hour,node,channel,rate,network,station_group,relative,finalized,archive_relative,rename_to)
+			VALUES(?,?,'AA/0:1','EHZ',1000,'AA','0',?,?,?,?)`, project, hour, base, finalized, relative, renameTo); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO files(id,project,source,relative) VALUES(?,?,'mqtt-direct',?)`, id, project, relative); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("deleted", "field", "2026-12-09/08/deleted_0.sac", previous, true, "")
+	seed("live", "field", "2026-12-09/09/live_0.sac", current, false, "")
+	seed("renaming", "field", "2026-12-09/08/renaming_0.sac", previous, true, "2026-12-09/08/renaming_1.sac")
+	seed("late", "field", "2026-12-09/08/late_0.sac", previous, true, "")
+	seed("restored", "field", "2026-12-09/08/restored_0.sac", previous, true, "")
+	seed("other", "another", "2026-12-09/08/deleted_0.sac", previous, true, "")
+	ctx := context.Background()
+	if _, err := archive.reconcileDirectFiles(ctx, root, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(archive.reconcileMissing) != 3 {
+		t.Fatalf("want three missing candidates on the first check, got %d", len(archive.reconcileMissing))
+	}
+	if _, err := db.Exec(`UPDATE wave_direct_hours SET finalized=0 WHERE relative='2026-12-09/08/late.sac'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.MkdirAll("2026-12-09/08", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile("2026-12-09/08/restored_0.sac", []byte("restored"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := archive.reconcileDirectFiles(ctx, root, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var indexed, hours int
+	if err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM files),(SELECT COUNT(*) FROM wave_direct_hours)`).Scan(&indexed, &hours); err != nil || indexed != 5 || hours != 6 {
+		t.Fatalf("files=%d hours=%d error=%v", indexed, hours, err)
+	}
+	var deleted int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM files WHERE id='deleted'`).Scan(&deleted); err != nil || deleted != 0 {
+		t.Fatalf("deleted trace still listed: %d, error=%v", deleted, err)
 	}
 }

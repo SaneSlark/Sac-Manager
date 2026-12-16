@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +22,41 @@ type MQTT struct {
 	Broker   string `yaml:"broker"`
 	Username string `yaml:"username"`
 	Password string `yaml:"password"`
+}
+
+// ValidMQTTBroker accepts the same shorthand as Paho AddBroker.
+func ValidMQTTBroker(address string) bool {
+	if strings.HasPrefix(address, ":") {
+		address = "127.0.0.1" + address
+	}
+	if !strings.Contains(address, "://") {
+		address = "tcp://" + address
+	}
+	u, err := url.Parse(address)
+	if err != nil || u.Fragment != "" {
+		return false
+	}
+	if u.Scheme == "unix" {
+		return u.RawQuery == "" && (u.Host == "" && len(u.Path) > 1 && strings.HasPrefix(u.Path, "/") ||
+			u.Host != "" && u.Path == "")
+	}
+	if u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	switch u.Scheme {
+	case "ws", "wss":
+		if u.Port() == "" {
+			return true
+		}
+	case "mqtt", "tcp", "ssl", "tls", "mqtts", "mqtt+ssl", "tcps":
+		if (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+			return false
+		}
+	default:
+		return false
+	}
+	port, err := strconv.ParseUint(u.Port(), 10, 16)
+	return err == nil && port > 0
 }
 
 type AdminAuth struct {
@@ -111,15 +150,16 @@ func pathWithin(parent, child string) bool {
 }
 
 type Direct struct {
-	MQTT           MQTT              `yaml:"mqtt"`
-	Project        string            `yaml:"project"`
-	Topics         []string          `yaml:"topics"`
-	QoS            *byte             `yaml:"qos,omitempty"`
-	ChannelMapping string            `yaml:"channel_mapping"`
-	RawLayout      string            `yaml:"raw_layout"`
-	RawLayouts     map[string]string `yaml:"raw_layouts"`
-	MaxPast        time.Duration     `yaml:"max_past"`
-	MaxFuture      time.Duration     `yaml:"max_future"`
+	MQTT              MQTT              `yaml:"mqtt"`
+	Project           string            `yaml:"project"`
+	Topics            []string          `yaml:"topics"`
+	QoS               *byte             `yaml:"qos,omitempty"`
+	ChannelMapping    string            `yaml:"channel_mapping"`
+	RawLayout         string            `yaml:"raw_layout"`
+	RawLayouts        map[string]string `yaml:"raw_layouts"`
+	ArchiveLateWindow time.Duration     `yaml:"archive_late_window,omitempty"`
+	MaxPast           time.Duration     `yaml:"max_past"`
+	MaxFuture         time.Duration     `yaml:"max_future"`
 }
 
 func (d *Direct) SubscriptionQoS() byte {
@@ -143,6 +183,14 @@ func read(path string, dest any) (func(string) string, error) {
 	parser := yaml.NewDecoder(bytes.NewReader(data))
 	parser.KnownFields(true)
 	if err := parser.Decode(dest); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	var extra any
+	switch err := parser.Decode(&extra); {
+	case errors.Is(err, io.EOF):
+	case err == nil:
+		return nil, fmt.Errorf("%s: multiple YAML documents are not supported", path)
+	default:
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return func(value string) string {
@@ -185,8 +233,8 @@ func LoadServer(path string) (Server, error) {
 	if direct.SubscriptionQoS() > 1 {
 		return cfg, errors.New("direct.qos must be 0 or 1")
 	}
-	if direct.MQTT.Broker == "" {
-		return cfg, errors.New("direct.mqtt.broker is required")
+	if !ValidMQTTBroker(direct.MQTT.Broker) {
+		return cfg, errors.New("invalid direct.mqtt.broker address or transport")
 	}
 	if direct.Project == "" {
 		direct.Project = "Default"
@@ -205,7 +253,10 @@ func LoadServer(path string) (Server, error) {
 	if direct.MaxFuture == 0 {
 		direct.MaxFuture = 5 * time.Minute
 	}
-	if direct.MaxPast < time.Hour || direct.MaxFuture < 0 {
+	if direct.ArchiveLateWindow == 0 {
+		direct.ArchiveLateWindow = direct.MaxPast
+	}
+	if direct.ArchiveLateWindow < time.Hour || direct.MaxPast < time.Hour || direct.MaxFuture < 0 {
 		return cfg, errors.New("invalid direct collection time windows")
 	}
 	if direct.ChannelMapping == "" {
@@ -293,6 +344,11 @@ func SaveSystemSettings(cfg Server) error {
 	if err := setSequence(direct, "topics", cfg.Direct.Topics); err != nil {
 		return err
 	}
+	if cfg.Direct.ArchiveLateWindow > 0 {
+		if err := setScalar(direct, "archive_late_window", cfg.Direct.ArchiveLateWindow.String()); err != nil {
+			return err
+		}
+	}
 	if cfg.Direct.MaxPast > 0 && (cfg.Direct.MaxPast != 30*24*time.Hour || mappingValue(direct, "max_past") != nil) {
 		if err := setScalar(direct, "max_past", cfg.Direct.MaxPast.String()); err != nil {
 			return err
@@ -324,7 +380,17 @@ func SaveSystemSettings(cfg Server) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(tempPath, cfg.ConfigPath)
+	if err = os.Rename(tempPath, cfg.ConfigPath); err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir, err := os.Open(filepath.Dir(cfg.ConfigPath))
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
 }
 
 func mappingValue(node *yaml.Node, key string) *yaml.Node {

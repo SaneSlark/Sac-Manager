@@ -124,10 +124,13 @@ func serveSubscriptionTest(ctx context.Context, listener net.Listener, requested
 
 func TestRejectedOrMissingSubscriptionIsNotReady(t *testing.T) {
 	desired := map[string]byte{"+/+/+/U": 1, "ide/+/+/+/U": 1}
-	for _, granted := range []map[string]byte{{"+/+/+/U": 1}, {"+/+/+/U": 1, "ide/+/+/+/U": 128}, {"+/+/+/U": 1, "ide/+/+/+/U": 0}} {
+	for _, granted := range []map[string]byte{{"+/+/+/U": 1}, {"+/+/+/U": 1, "ide/+/+/+/U": 128}} {
 		if err := validateSubscriptions(desired, granted); err == nil {
-			t.Fatalf("accepted incomplete grants: %v", granted)
+			t.Fatalf("accepted missing or rejected grants: %v", granted)
 		}
+	}
+	if err := validateSubscriptions(desired, map[string]byte{"+/+/+/U": 1, "ide/+/+/+/U": 0}); err != nil {
+		t.Fatalf("broker-downgraded QoS should be accepted: %v", err)
 	}
 	if err := validateSubscriptions(map[string]byte{"+/+/+/U": 0}, map[string]byte{"+/+/+/U": 1}); err == nil {
 		t.Fatal("a higher grant should not be treated as the configured QoS 0")
