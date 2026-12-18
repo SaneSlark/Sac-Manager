@@ -2,12 +2,14 @@ package broker
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +20,8 @@ import (
 )
 
 type Session struct {
+	failed  atomic.Bool
+	initial chan error
 	mqtt.Client
 	generation       atomic.Uint64
 	ready            atomic.Uint64
@@ -65,6 +69,41 @@ func (s *Session) Subscribed() bool {
 	return ready != 0 && s.IsConnectionOpen() && ready == s.generation.Load()
 }
 
+func (s *Session) Phase() string {
+	if s.Subscribed() {
+		return "subscribed"
+	}
+	if s.failed.Load() {
+		return "failed"
+	}
+	return "connecting"
+}
+func (s *Session) report(err error) {
+	s.failed.Store(err != nil)
+	select {
+	case s.initial <- err:
+	default:
+	}
+}
+func (s *Session) WaitReady() error {
+	select {
+	case err := <-s.initial:
+		if err == nil && !s.Subscribed() {
+			return errors.New("MQTT 连接已断开")
+		}
+		return err
+	case <-time.After(12 * time.Second):
+		return errors.New("MQTT 连接或订阅超时")
+	}
+}
+func connectionFailure(err error) error {
+	reason := strings.ToLower(err.Error())
+	if strings.Contains(reason, "authoriz") || strings.Contains(reason, "username") || strings.Contains(reason, "password") {
+		return errors.New("MQTT 认证失败，请检查用户名和密码")
+	}
+	return errors.New("MQTT 连接失败，请检查地址、网络和 TLS 设置")
+}
+
 const subscriptionRetry = 3 * time.Second
 
 func New(ctx context.Context, db *sql.DB, cfg config.MQTT, id string, subscriptions map[string]byte, handler mqtt.MessageHandler) (*Session, error) {
@@ -83,9 +122,16 @@ func NewTransient(ctx context.Context, cfg config.MQTT, id string, subscriptions
 }
 
 func connect(ctx context.Context, cfg config.MQTT, id string, subscriptions map[string]byte, handler mqtt.MessageHandler, setSubscriptions func(context.Context, mqtt.Client) error, cleanSession bool) *Session {
-	session := &Session{clockStart: time.Now()}
+	session := &Session{clockStart: time.Now(), initial: make(chan error, 1)}
+
 	var reconcileMu sync.Mutex
 	opts := mqtt.NewClientOptions().AddBroker(cfg.Broker).SetClientID(id).SetProtocolVersion(4)
+	opts.SetConnectTimeout(5 * time.Second)
+	opts.SetConnectionNotificationHandler(func(_ mqtt.Client, n mqtt.ConnectionNotification) {
+		if failure, ok := n.(mqtt.ConnectionNotificationFailed); ok && failure.Reason != nil {
+			session.report(connectionFailure(failure.Reason))
+		}
+	})
 	opts.SetCustomOpenConnectionFn(func(uri *url.URL, options mqtt.ClientOptions) (net.Conn, error) {
 		return openLimitedConnection(uri, options, func() { session.publishRead.Add(1) },
 			func(bytes int) { session.transportBytes.Add(uint64(bytes)) })
@@ -115,12 +161,15 @@ func connect(ctx context.Context, cfg config.MQTT, id string, subscriptions map[
 		}
 	})
 	opts.SetReconnectingHandler(func(_ mqtt.Client, _ *mqtt.ClientOptions) {
+		session.failed.Store(false)
 		session.generation.Add(1)
 	})
 	opts.SetConnectionLostHandler(func(_ mqtt.Client, err error) {
+		session.failed.Store(false)
 		log.Printf("MQTT disconnected: %v", err)
 	})
 	opts.SetOnConnectHandler(func(client mqtt.Client) {
+		session.failed.Store(false)
 		connection := session.generation.Add(1)
 		for {
 			reconcileMu.Lock()
@@ -131,12 +180,14 @@ func connect(ctx context.Context, cfg config.MQTT, id string, subscriptions map[
 			err := setSubscriptions(ctx, client)
 			if err == nil && connection == session.generation.Load() && client.IsConnectionOpen() {
 				session.ready.Store(connection)
+				session.report(nil)
 				log.Printf("MQTT subscribed as %s", id)
 			}
 			reconcileMu.Unlock()
 			if err == nil || ctx.Err() != nil || connection != session.generation.Load() || !client.IsConnectionOpen() {
 				return
 			}
+			session.report(errors.New("MQTT 订阅失败，请检查主题权限与 QoS"))
 			log.Printf("MQTT subscriptions for %s: %v; retrying", id, err)
 			select {
 			case <-ctx.Done():
@@ -166,10 +217,6 @@ func reconcile(ctx context.Context, db *sql.DB, client mqtt.Client, endpoint, id
 	}
 	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
-	}
-	if len(known) == 0 {
-		// Older versions did not track subscriptions. Reconcile their default filters once.
-		known = []string{"+/+/+/U", "ide/+/+/+/U"}
 	}
 	var removed []string
 	for _, topic := range known {
@@ -232,4 +279,24 @@ func waitToken(ctx context.Context, token mqtt.Token) error {
 	case <-token.Done():
 		return token.Error()
 	}
+}
+
+// TestConnection uses a disposable session so the active collector retains
+// its client ID, subscriptions and outstanding acknowledgments.
+func TestConnection(ctx context.Context, cfg config.MQTT) error {
+	opts := mqtt.NewClientOptions().AddBroker(cfg.Broker).SetProtocolVersion(4).
+		SetClientID("sac-test-" + rand.Text()[:14]).SetCleanSession(true).
+		SetAutoReconnect(false).SetConnectRetry(false).SetConnectTimeout(5 * time.Second).
+		SetUsername(cfg.Username).SetPassword(cfg.Password)
+	opts.SetCustomOpenConnectionFn(func(uri *url.URL, options mqtt.ClientOptions) (net.Conn, error) {
+		return openLimitedConnection(uri, options, func() {}, func(int) {})
+	})
+	client := mqtt.NewClient(opts)
+	token := client.Connect()
+	defer client.Disconnect(100)
+	if err := waitToken(ctx, token); err != nil {
+		reason := connectionFailure(err)
+		return reason
+	}
+	return nil
 }

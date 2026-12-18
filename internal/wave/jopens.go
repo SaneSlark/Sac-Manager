@@ -16,7 +16,7 @@ import (
 
 type WriteReport struct {
 	Added      int64 `json:"added"`
-	Conflicts  int64 `json:"conflicts"`
+	Conflicts  int64 `json:"-"`
 	Duplicates int64 `json:"duplicates"`
 	Skipped    int64 `json:"skipped"`
 }
@@ -30,12 +30,6 @@ func (r *WriteReport) Add(v WriteReport) {
 }
 
 type reportKey struct{}
-type conflictKey struct{}
-
-// WithChannelConflicts attributes SAC value mismatches to full channel IDs.
-func WithChannelConflicts(ctx context.Context, counts map[string]int64) context.Context {
-	return context.WithValue(ctx, conflictKey{}, counts)
-}
 
 func WithWriteReport(ctx context.Context, r *WriteReport) context.Context {
 	return context.WithValue(ctx, reportKey{}, r)
@@ -107,15 +101,9 @@ func (c *Collector) SaveJOPENS(ctx context.Context, frames []Frame) error {
 	if err = c.archive.applyDirect(ctx, root, data); err != nil {
 		return err
 	}
-	r, _ := ctx.Value(reportKey{}).(*WriteReport)
-	conflicts, _ := ctx.Value(conflictKey{}).(map[string]int64)
-	for k, v := range data.reports {
-		if r != nil {
+	if r, _ := ctx.Value(reportKey{}).(*WriteReport); r != nil {
+		for _, v := range data.reports {
 			r.Add(*v)
-		}
-		if conflicts != nil && v.Conflicts > 0 {
-			s := data.Groups[k].Station
-			conflicts[strings.Join([]string{s.Network, s.Node, s.Group, k.Channel}, ".")] += v.Conflicts
 		}
 	}
 	if len(data.failedWrites) > 0 {
@@ -297,8 +285,10 @@ func (a *Archive) inspectJOPENSTrace(ctx context.Context, id string, station Sta
 	return nil
 }
 
-func (c *Collector) RepairBusy() bool                 { return c.BacklogBytes() >= backlogBusyBytes }
-func (c *Collector) RepairCutoff(now time.Time) int64 { return ArchiveCutoff(now, c.archiveWindow) }
+func (c *Collector) RepairBusy() bool { return c.BacklogBytes() >= backlogBusyBytes }
+func (c *Collector) RepairCutoff(now time.Time) int64 {
+	return ArchiveCutoff(now, c.currentPolicy().archiveWindow)
+}
 
 // The normal hour finalizer already counted NaNs over the entire file.
 // A closed hour with no gaps needs no additional AWS work.

@@ -10,7 +10,7 @@ import (
 	"sacmanager/internal/state"
 )
 
-func TestArchiveVolumeMigration(t *testing.T) {
+func TestArchiveVolumeBinding(t *testing.T) {
 	ctx := t.Context()
 	local := t.TempDir()
 	db, err := state.Open(filepath.Join(local, "test.db"), archiveTestSchema)
@@ -18,7 +18,7 @@ func TestArchiveVolumeMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	c, err := NewCollector(db, "field", local, "collector", "", nil, time.Hour, time.Minute, 1<<30)
+	c, err := NewCollector(db, "field", local, nil, time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,32 +31,13 @@ func TestArchiveVolumeMigration(t *testing.T) {
 	if err := os.MkdirAll(target, 0750); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec("INSERT INTO sac_archive_roots VALUES(?,?)", target, "known"); err != nil {
-		t.Fatal(err)
-	}
 	var mismatch *VolumeMismatch
-	if err := c.PrepareArchive(ctx, target); !errors.As(err, &mismatch) {
-		t.Fatal("lost legacy marker accepted", err)
-	}
-	marker := filepath.Join(target, legacyMarker)
-	if err := os.WriteFile(marker, []byte("wrong"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.PrepareArchive(ctx, target); !errors.As(err, &mismatch) {
-		t.Fatal("other legacy marker accepted", err)
-	}
-	if err := os.WriteFile(marker, []byte("known"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	if err := c.PrepareArchive(ctx, target); err != nil {
 		t.Fatal(err)
 	}
 	expected, err := recordedVolume(ctx, db, target)
 	if err != nil || expected == "" {
 		t.Fatal(err)
-	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatal("legacy marker remained")
 	}
 	if err := os.Remove(target); err != nil {
 		t.Fatal(err)
@@ -104,10 +85,7 @@ func TestArchiveVolumeMigration(t *testing.T) {
 	if _, err := OpenArchiveFile(ctx, db, retired, "test.sac"); err == nil {
 		t.Fatal("unregistered read accepted")
 	}
-	if _, err := db.Exec("INSERT INTO sac_archive_roots VALUES(?,?)", retired, "known"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(retired, legacyMarker), []byte("known"), 0600); err != nil {
+	if err := c.PrepareArchive(ctx, retired); err != nil {
 		t.Fatal(err)
 	}
 	file, err := OpenArchiveFile(ctx, db, retired, "test.sac")

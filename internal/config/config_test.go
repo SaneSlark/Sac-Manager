@@ -8,6 +8,47 @@ import (
 	"time"
 )
 
+func TestDurationText(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		time.Second: "1s", time.Minute: "1m", time.Hour: "1h",
+		90 * time.Second: "90s", 90 * time.Minute: "90m",
+		24 * time.Hour: "24h", 720 * time.Hour: "720h", 5 * time.Minute: "5m",
+		1500 * time.Millisecond: "1.5s", time.Nanosecond: "0.000000001s",
+	} {
+		if got := DurationText(d); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestInitialStorageSettings(t *testing.T) {
+	for _, docker := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "configs", "server.yaml")
+		cfg, _, err := Initialize(path, docker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Base(cfg.Database) != "manager.db" || cfg.FrameCacheMiB != 1024 || cfg.Direct.ArchiveLateWindow != 24*time.Hour {
+			t.Fatalf("unexpected storage defaults for docker=%t", docker)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(raw), "MemoryCache: 1024") {
+			t.Fatalf("unexpected YAML storage keys for docker=%t: %v", docker, err)
+		}
+		for _, field := range []string{"online: 1m", "archivetime: 24h", "max_past: 720h", "max_future: 5m"} {
+			if !strings.Contains(string(raw), field+"\n") {
+				t.Errorf("missing %q", field)
+			}
+		}
+		cfg.Direct.ArchiveLateWindow = 90 * time.Minute
+		cfg.Direct.MaxFuture = 90 * time.Second
+		saved, err := RenderSettings(cfg)
+		if err != nil || !strings.Contains(string(saved), "archivetime: 90m\n") || !strings.Contains(string(saved), "max_future: 90s\n") {
+			t.Fatalf("single-unit save failed: %v", err)
+		}
+	}
+}
+
 func TestMQTTBrokerAddresses(t *testing.T) {
 	for _, address := range []string{"tcp://host:1883", "mqtt://[::1]:1883", "host:1883", ":1883", "mqtts://host:8883", "wss://host/mqtt", "ws://host:8080/mqtt?q=1", "unix:///run/mqtt.sock"} {
 		if !ValidMQTTBroker(address) {
@@ -130,7 +171,7 @@ direct:
 	}
 	cfg.Storage = filepath.Join(dir, "new-storage")
 	cfg.Direct.MQTT = MQTT{Broker: "tcp://broker.example:1885", Username: "new-user", Password: "new-password"}
-	cfg.Direct.Topics = []string{"+/+/+/U", "ide/+/+/+/U"}
+	cfg.Direct.Topics = []string{"+/+/+/U", "AA/+/+/U"}
 	if err := SaveSystemSettings(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +188,7 @@ direct:
 	if updated.Storage != cfg.Storage || updated.Direct.MQTT != cfg.Direct.MQTT {
 		t.Fatalf("settings were not persisted: storage=%q MQTT=%+v", updated.Storage, updated.Direct.MQTT)
 	}
-	if len(updated.Direct.Topics) != 2 || updated.Direct.Topics[0] != "+/+/+/U" || updated.Direct.Topics[1] != "ide/+/+/+/U" {
+	if len(updated.Direct.Topics) != 2 || updated.Direct.Topics[0] != "+/+/+/U" || updated.Direct.Topics[1] != "AA/+/+/U" {
 		t.Fatalf("unexpected topics: %#v", updated.Direct.Topics)
 	}
 	if updated.Admin.Username != "web-admin" || updated.Admin.Password != "web-password" || updated.Listen != "127.0.0.1:8080" {

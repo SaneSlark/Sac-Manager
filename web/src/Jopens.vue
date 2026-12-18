@@ -107,7 +107,7 @@ const lastRound = computed(() => rounds.value.at(-1))
 const clock = (seconds, precise = false) => new Date((seconds + 28800) * 1000).toISOString().slice(11, precise ? 19 : 16)
 const duration = seconds => seconds && seconds % 60 === 0 ? seconds / 60 + ' 分钟' : seconds + ' 秒'
 function number(value) { return value == null ? '—' : value.toLocaleString('zh-CN') }
-const countLabels = [['samples','接收'],['added','新增'],['duplicates','重复'],['conflicts','冲突']]
+const countLabels = [['samples','接收'],['added','新增'],['duplicates','重复']]
 const legend = [['good','有收数'], ['warning','重连或重试'], ['danger','解码或写入失败'], ['idle','无收数'], ['missing','无统计']]
 function countTip(row) {
   return countLabels.map(([key,label]) => label + ' ' + number(row[key])).join(' · ')
@@ -189,7 +189,6 @@ defineExpose({ refreshCounts })
 const menu = ref([])
 const stats = ref({})
 const filter = ref('all')
-const onlyConflicts = ref(false)
 const page = ref(1)
 const loading = ref(false)
 const menuError = ref('')
@@ -232,18 +231,15 @@ const rows = computed(() => [...new Set([...menu.value, ...Object.keys(stats.val
 }))
 const stationCountAll = computed(() => new Set(rows.value.map(row => row.station)).size)
 const onlineStationCount = computed(() => new Set(rows.value.filter(row => row.online).map(row => row.station)).size)
-const matching = computed(() => {
-  const term = search.value.trim().toUpperCase()
-  return term ? rows.value.filter(row => row.id.includes(term)) : rows.value
-})
 const filtered = computed(() => {
-  const result = filter.value === 'all' ? matching.value : matching.value.filter(row => row[filter.value])
-  return onlyConflicts.value ? result.filter(r => r.live?.conflicts > 0).sort((a,b) => b.live.conflicts - a.live.conflicts) : result
+  const term = search.value.trim().toUpperCase()
+  const matching = term ? rows.value.filter(row => row.id.includes(term)) : rows.value
+  return filter.value === 'all' ? matching : matching.filter(row => row[filter.value])
 })
 const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize)))
 const shown = computed(() => filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize))
 if (props.view === 'stations') {
-  watch([search, filter, onlyConflicts], () => { page.value = 1 })
+  watch([search, filter], () => { page.value = 1 })
   watch(pages, n => { page.value = Math.min(page.value, n) })
 }
 
@@ -444,7 +440,6 @@ async function action(kind) {
     <div class="panel-heading status-heading">
       <h2>JOPENS 运行状态 <span class="config-path">每 3 秒更新 · 近 60 分钟</span></h2>
 
-      <slot />
     </div>
     <p v-if="error" class="failure" role="alert">{{ error }}</p>
     <div v-else-if="data" class="modes">
@@ -465,7 +460,7 @@ async function action(kind) {
         <dl class="feed-counts">
           <div v-for="[key,label] in countLabels" :key="key">
             <dt>{{ label }}</dt>
-            <dd :class="{loss:key==='conflicts' && feed.counts?.conflicts}">{{ number(feed.counts?.[key]) }}</dd>
+            <dd>{{ number(feed.counts?.[key]) }}</dd>
           </div>
         </dl>
         <div class="chart-heading">
@@ -581,7 +576,6 @@ async function action(kind) {
     <div class="panel-heading">
       <h2>JOPENS 台站列表 <span v-if="config && !error" class="badge good" title="同一台网下，任一实时通道在线即计为一台">在线 {{ onlineStationCount }} 台</span></h2>
       <span>{{ stationCountAll }} 台 · {{ rows.length }} 个通道</span>
-      <label><input type="checkbox" v-model="onlyConflicts" />仅看本小时有冲突的通道</label>
       <small>实时状态每 3 秒刷新 · 文件数每 {{ fileRefreshSeconds }} 秒刷新</small>
     </div>
     <component :is="stationFilters" v-model:search="search" v-model:filter="filter" label="搜索 JOPENS 台站" />
@@ -593,7 +587,6 @@ async function action(kind) {
           <th>项目</th>
           <th :title="'按最近 ' + (config?.timeout ?? '—') + ' 秒的实时收数判断'">状态</th>
           <th>位置码</th><th>分量</th><th>采样率</th><th>采集模式</th>
-          <th title="本小时实时写入时与已有 SAC 值不同的采样点次数，保留原值">冲突点次</th>
           <th title="当前通道已封存且仍在索引中的 SAC 文件，包含已转存文件">SAC 文件数</th>
           <th>最近处理波形时间</th><th>最新数据包时间</th>
         </tr></thead>
@@ -606,12 +599,11 @@ async function action(kind) {
             <td data-label="分量">{{ r.channel }}</td>
             <td data-label="采样率">{{ r.rate ? r.rate + ' Hz' : '—' }}</td>
             <td data-label="采集模式">{{ r.mode }}<span v-if="r.supplement" class="supplement">{{ r.supplement }}</span></td>
-            <td data-label="本小时冲突点次" :class="{loss:r.live?.conflicts}">{{ number(r.live?.conflicts) }}</td>
             <td class="file-count" data-label="SAC 文件数">{{ fileCounts ? number(fileCounts[r.id] ?? 0) : '—' }}</td>
             <td class="timestamp" data-label="最近处理波形时间">{{ r.live?.written || '—' }}</td>
             <td class="timestamp" data-label="最新数据包时间">{{ r.live?.latest || '—' }}</td>
           </tr>
-          <tr v-if="!shown.length"><td colspan="11" class="empty">{{ loading || !config ? '正在获取通道…' : config.address ? '没有匹配的通道' : '请先在系统设置中保存 JOPENS 服务器地址' }}</td></tr>
+          <tr v-if="!shown.length"><td colspan="10" class="empty">{{ loading || !config ? '正在获取通道…' : config.address ? '没有匹配的通道' : '请先在系统设置中保存 JOPENS 服务器地址' }}</td></tr>
         </tbody>
       </table>
     </div>
@@ -754,7 +746,6 @@ async function action(kind) {
               <dl>
                 <div><dt>接收样本</dt><dd>{{ history.samples.toLocaleString() }}</dd></div>
                 <div><dt>新增 / 重复</dt><dd>{{ history.added }} / {{ history.duplicates }}</dd></div>
-                <div><dt>冲突样本</dt><dd>{{ history.conflicts }}</dd></div>
                 <div><dt>跳过完整时段</dt><dd>{{ history.skipped }}</dd></div>
                 <div><dt>失败或缺测次数</dt><dd :class="{ warn: history.failed }">{{ history.failed.toLocaleString() }}</dd></div>
               </dl>
@@ -812,7 +803,7 @@ async function action(kind) {
 .jo-status .scheduled .ingest-chart span {position:absolute;bottom:0}
 .jo-status .ingest-chart > small {margin:auto}
 .jo-status .scheduled .ingest-chart:has(small) {background:#f7f9fc;border-radius:6px}
-.jo-status .feed-counts {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:0;gap:8px}
+.jo-status .feed-counts {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:0;gap:8px}
 .jo-status .feed-counts dd {margin:4px 0 0;font-size:15px;font-weight:650;color:#213d60}
 .jo-status .feed-info {display:grid;gap:7px;margin:10px 0 0;padding-top:12px;border-top:1px solid var(--border)}
 .jo-status .feed-info div {display:flex;justify-content:space-between;align-items:baseline;gap:10px}
@@ -851,7 +842,7 @@ async function action(kind) {
 
 
 .jo-status .cache-metrics dd.unresolved {color:#b42318}
-.jo-status .warn,.jo-status .cache-metrics dd.loss,.jo-status .feed-counts dd.loss {color:#a05200}
+.jo-status .warn,.jo-status .cache-metrics dd.loss {color:#a05200}
 .jo-status .warn {background:#fff1db}
 .jo-status .coverage {font-size:12px;gap:8px 15px;margin-bottom:10px}
 .jo-status .rail {display:flex;width:100%;height:7px;overflow:hidden;border-radius:6px}
@@ -949,7 +940,8 @@ async function action(kind) {
 .jo .range-box { display:grid; align-content:start; gap:14px }
 .jo .quick-ranges { display:grid; grid-template-columns:repeat(5,1fr); gap:7px }
 .jo .quick-ranges button, .jo .range-box select { padding:7px 4px; background:white; color:#29415a; border:1px solid #d6e2f0; border-radius:6px; font:inherit }
-.jo .range-box select { color:#315889; padding:5px 8px }
+.jo .range-box h2 { white-space:nowrap }
+.jo .range-box header > select:last-child { width:auto; margin-left:0; color:#315889; padding:5px 8px }
 .jo .date-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px }
 .jo .date-pair input { width:100%; min-width:0; box-sizing:border-box; color:#29415a; font:inherit }
 .jo .range-box .settings-note { font-size:12px; line-height:1.5 }

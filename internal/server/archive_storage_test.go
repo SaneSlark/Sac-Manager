@@ -59,7 +59,7 @@ direct:
 	if err := initFileSummaries(db); err != nil {
 		t.Fatal(err)
 	}
-	collector, err := wave.NewCollector(db, "field", cfg.Storage, "collector", "", nil, time.Hour, time.Minute, 1<<20)
+	collector, err := wave.NewCollector(db, "field", cfg.Storage, nil, time.Hour, time.Minute, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestMultipleArchiveTargetsBufferAndReadFiles(t *testing.T) {
 	if err := initFileCatalogQueue(db); err != nil {
 		t.Fatal(err)
 	}
-	collector, err := wave.NewCollector(db, "field", local, "collector", "", nil, time.Hour, time.Minute, 1<<30)
+	collector, err := wave.NewCollector(db, "field", local, nil, time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}

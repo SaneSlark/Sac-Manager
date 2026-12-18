@@ -48,20 +48,7 @@ func NewArchive(db *sql.DB, project, storage string) (*Archive, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, err
 	}
-	var hasEmpty bool
-	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('wave_ingest_station_stats') WHERE name='empty_payload')`).Scan(&hasEmpty); err != nil {
-		return nil, err
-	}
-	if !hasEmpty {
-		if _, err := db.Exec(`ALTER TABLE wave_ingest_station_stats ADD COLUMN empty_payload INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return nil, err
-		}
-	}
-	a := &Archive{db: db, reader: db, project: project, storage: storage}
-	if err := a.migrateLegacyRaw(); err != nil {
-		return nil, err
-	}
-	return a, nil
+	return &Archive{db: db, reader: db, project: project, storage: storage}, nil
 }
 
 func archiveName(key Key) string {

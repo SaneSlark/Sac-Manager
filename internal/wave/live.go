@@ -169,14 +169,10 @@ func (a *Archive) prepareLivePaths(ctx context.Context, root *os.Root, keys []Ke
 			if _, err := tx.ExecContext(ctx, `INSERT INTO wave_live_paths(relative,file_id) VALUES(?,?)`, entry.name, entry.id); err != nil {
 				return nil, err
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM wave_cleanup WHERE relative=?`, entry.name); err != nil {
-				return nil, err
-			}
 			continue
 		}
 		result, err := tx.ExecContext(ctx, `INSERT INTO wave_live_paths(relative,file_id) SELECT ?,?
-		 WHERE NOT EXISTS (SELECT 1 FROM files WHERE relative=? COLLATE NOCASE)
-		 AND NOT EXISTS (SELECT 1 FROM wave_cleanup WHERE relative=? COLLATE NOCASE)`, entry.name, entry.id, entry.name, entry.name)
+		 WHERE NOT EXISTS (SELECT 1 FROM files WHERE relative=? COLLATE NOCASE)`, entry.name, entry.id, entry.name)
 		if err != nil {
 			return nil, err
 		}

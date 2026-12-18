@@ -109,7 +109,7 @@ func TestJOPENSContinuousWriteAndCompleteArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	c, err := NewCollector(db, "field", dir, "collector", "", nil, 720*time.Hour, time.Minute, 1<<20)
+	c, err := NewCollector(db, "field", dir, nil, 720*time.Hour, time.Minute, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,9 +131,7 @@ func TestJOPENSContinuousWriteAndCompleteArchive(t *testing.T) {
 	if r := write(4000, []int32{1, 2}); r.Added != 2 {
 		t.Fatal(r)
 	}
-	conflicts := map[string]int64{}
-	ctx = WithChannelConflicts(ctx, conflicts)
-	if r := write(4000, []int32{1, 7, 3}); r.Conflicts != 1 || r.Duplicates != 1 || r.Added != 1 || conflicts["GU.B3001.00.EHE"] != 1 {
+	if r := write(4000, []int32{1, 7, 3}); r.Conflicts != 1 || r.Duplicates != 1 || r.Added != 1 {
 		t.Fatal(r)
 	}
 	key := Key{hour.Unix(), "jopens/" + station.identity(), "EHE", 4000}

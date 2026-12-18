@@ -136,9 +136,6 @@ func newManager(ctx context.Context, db *sql.DB, save func(context.Context, []wa
 	if err != nil {
 		return nil, err
 	}
-	if err := upgradeRepairs(ctx, db); err != nil {
-		return nil, err
-	}
 	m := &Manager{ctx: ctx, db: db, save: save, store: store, HistorySpace: space, inflight: map[string]repairJob{}}
 	var c Config
 	var raw string

@@ -138,7 +138,7 @@ func (d *ingestDiagnostics) run(ctx context.Context, c *Collector) {
 		case notice := <-d.gaps:
 			addLiveGap(pending, notice)
 		case packet := <-d.wireFrames:
-			frames.addWire(packet, c.channelMapping)
+			frames.addWire(packet)
 		case span := <-d.frameSpans:
 			frames.add(span)
 		case <-ticker.C:
@@ -319,7 +319,7 @@ func (h *frameHistory) add(span frameSpan) {
 	h.count = min(h.count+1, len(h.spans))
 }
 
-func (h *frameHistory) addWire(packet wireFrame, mapping string) {
+func (h *frameHistory) addWire(packet wireFrame) {
 	station, ok := Address(packet.topic)
 	if !ok || int(little.Uint16(packet.bytes[4:6])) != packet.size-8 {
 		return
@@ -335,7 +335,7 @@ func (h *frameHistory) addWire(packet wireFrame, mapping string) {
 			length != packet.size-8-offset || count < 1 || count > (length/4-2-(length+63)/64)*7 {
 			return
 		}
-		stamp, rate, channel, err := miniSEEDPosition(body, mapping)
+		stamp, rate, channel, err := miniSEEDPosition(body)
 		if err == nil {
 			framePositions(station.Node, channel, stamp, rate, count, packet.flags, h.add)
 		}
@@ -349,7 +349,7 @@ func (h *frameHistory) addWire(packet wireFrame, mapping string) {
 		return
 	}
 	count := 384 / bits.OnesCount8(body[8]&7)
-	for bit, channel := range rawChannels(mapping) {
+	for bit, channel := range rawChannels {
 		if body[8]&(1<<bit) != 0 {
 			framePositions(station.Node, channel, stamp, rate, count, packet.flags, h.add)
 		}

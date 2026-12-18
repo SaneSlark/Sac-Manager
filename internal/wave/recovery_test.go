@@ -2,9 +2,7 @@ package wave
 
 import (
 	"bytes"
-	"encoding/hex"
 	"errors"
-	"hash/crc32"
 	"math"
 	"os"
 	"path"
@@ -107,81 +105,5 @@ func TestArchiveRollbackOwnership(t *testing.T) {
 	requireRecoveryOK(t, err)
 	if v[0] != 17 || v[1] != 23 {
 		t.Fatal(v[:2])
-	}
-}
-
-func TestLegacyRawMigrationAndReplay(t *testing.T) {
-	dir := t.TempDir()
-	db, err := state.Open(filepath.Join(dir, "manager.db"), archiveTestSchema)
-	requireRecoveryOK(t, err)
-	defer db.Close()
-	_, err = NewArchive(db, "field", dir)
-	requireRecoveryOK(t, err)
-	root, err := os.OpenRoot(dir)
-	requireRecoveryOK(t, err)
-	defer root.Close()
-	const name = ".wave-stage/field/ab/abcd.bin"
-	const topic = "AA/F00A/180101AB/U"
-	station, _ := Address(topic)
-	start := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
-	record := func(stamp time.Time) []byte {
-		payload := raw24Packet(stamp)
-		payload[16] = 3
-		payload[3] -= 2
-		body, err := hex.DecodeString(rawDigest(station, payload))
-		requireRecoveryOK(t, err)
-		body = little.AppendUint64(body, uint64(stamp.UnixNano()))
-		body = little.AppendUint16(body, uint16(len(topic)))
-		body = little.AppendUint32(body, uint32(len(payload)))
-		body = append(body, topic...)
-		body = append(body, payload...)
-		header := little.AppendUint32(nil, uint32(len(body)))
-		return append(little.AppendUint32(header, crc32.Checksum(body, castagnoli)), body...)
-	}
-	packed := append([]byte("prefix"), record(start)...)
-	packed = append(packed, record(start.Add(time.Second))...)
-	requireRecoveryOK(t, root.MkdirAll(path.Dir(name), 0750))
-	packed[len(packed)-1] ^= 1
-	requireRecoveryOK(t, root.WriteFile(name, packed, 0600))
-	_, err = db.Exec(`INSERT INTO wave_raw_pending VALUES('field','segment:abcd','',X'',0,6,2,?)`, name)
-	requireRecoveryOK(t, err)
-	check := func(external, inline int) {
-		t.Helper()
-		var a, b int
-		requireRecoveryOK(t, db.QueryRow("SELECT count(*) FILTER(WHERE payload_file<>''), count(*) FILTER(WHERE payload_file='') FROM wave_raw_pending").Scan(&a, &b))
-		if a != external || b != inline {
-			t.Fatalf("external=%d inline=%d", a, b)
-		}
-	}
-	_, err = NewArchive(db, "field", dir)
-	requireRecoveryOK(t, err)
-	check(1, 0)
-	packed[len(packed)-1] ^= 1
-	requireRecoveryOK(t, root.WriteFile(name, packed, 0600))
-	_, err = db.Exec(`CREATE TRIGGER interrupt_import BEFORE DELETE ON wave_raw_pending BEGIN SELECT RAISE(ABORT,'test rollback'); END`)
-	requireRecoveryOK(t, err)
-	if _, err := NewArchive(db, "field", dir); err == nil {
-		t.Fatal("missing transaction error")
-	}
-	check(1, 0)
-	_, err = db.Exec("DROP TRIGGER interrupt_import")
-	requireRecoveryOK(t, err)
-	for range 2 {
-		_, err = NewArchive(db, "field", dir)
-		requireRecoveryOK(t, err)
-		check(0, 2)
-	}
-	c, err := NewCollector(db, "field", dir, "collector", "blocked", nil, time.Hour, time.Minute, 1<<20)
-	requireRecoveryOK(t, err)
-	_, err = c.replayDeferredRaw(t.Context(), root, 0)
-	requireRecoveryOK(t, err)
-	check(0, 0)
-	var traces int
-	requireRecoveryOK(t, db.QueryRow("SELECT count(*) FROM wave_direct_hours").Scan(&traces))
-	if traces != 2 {
-		t.Fatal(traces)
-	}
-	if original, err := root.ReadFile(name); err != nil || !bytes.Equal(original, packed) {
-		t.Fatal("staging file changed", err)
 	}
 }

@@ -63,7 +63,7 @@ func TestLiveStationsUseRecentMQTTPacketsWithoutDatabase(t *testing.T) {
 	now := time.Now()
 	packet := make([]byte, 8+1164)
 	packet[0], packet[4], packet[5], packet[6] = 0x55, 0x8c, 0x04, 0x1a
-	s.activity.record("ide/F0/F0/AAA/U", packet, now)
+	s.activity.record("ide/F0/F0/EEE/U", packet, now)
 	s.activity.record("F0/F0/AAA/U", packet, now)
 	s.activity.record("0/0/BBB/U", packet, now.Add(-2*time.Minute))
 	s.activity.record("0/0/CCC/U", packet[:8], now)
@@ -186,7 +186,7 @@ direct:
 	if raw, err := os.ReadFile(configPath); err != nil || rejected.Code != http.StatusBadRequest || !bytes.Equal(raw, data) {
 		t.Fatalf("invalid broker status=%d config changed or unreadable: %v", rejected.Code, err)
 	}
-	cacheRequest := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"frame_cache_mib":512}`))
+	cacheRequest := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"MemoryCache":512}`))
 	cacheRequest.SetBasicAuth("web-admin", "web-password")
 	cacheResponse := httptest.NewRecorder()
 	handler.ServeHTTP(cacheResponse, cacheRequest)
@@ -199,9 +199,9 @@ direct:
 	body, err := json.Marshal(map[string]any{
 		"storage": filepath.Join(dir, "new-storage"), "mqtt_broker": "tcp://broker.example:1885",
 		"mqtt_username": "new-user", "mqtt_password": "", "topics": []string{"+/+/+/U"},
-		"archive_targets":     []config.ArchiveTarget{{ID: "nas-a", Path: filepath.Join(dir, "nas-a"), MinFreeGiB: 20}},
-		"archive_late_window": "24h", "mqtt_max_past": "720h",
-		"frame_cache_mib": 1536,
+		"archive_targets": []config.ArchiveTarget{{ID: "nas-a", Path: filepath.Join(dir, "nas-a"), MinFreeGiB: 20}},
+		"archivetime":     "24h", "mqtt_max_past": "720h",
+		"MemoryCache": 1536,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -252,11 +252,14 @@ direct:
 	if _, exists := result["mqtt_password"]; exists {
 		t.Fatal("GET /api/settings exposed the MQTT password")
 	}
-	if result["frame_cache_mib"] != float64(1536) {
-		t.Fatalf("settings response frame cache = %v", result["frame_cache_mib"])
+	if result["MemoryCache"] != float64(1536) {
+		t.Fatalf("settings response frame cache = %v", result["MemoryCache"])
+	}
+	if result["archivetime"] != "24h" || result["mqtt_max_past"] != "720h" || result["max_future"] != "5m" {
+		t.Fatalf("unexpected durations: %v %v %v", result["archivetime"], result["mqtt_max_past"], result["max_future"])
 	}
 	for _, value := range []string{"0", "1.5", "8796093022208"} {
-		request := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"frame_cache_mib":`+value+`}`))
+		request := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"MemoryCache":`+value+`}`))
 		request.SetBasicAuth("web-admin", "web-password")
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request)
@@ -265,7 +268,7 @@ direct:
 		}
 	}
 
-	for _, payload := range []string{`{"archive_late_window":"48h"}`, `{"mqtt_username":"other-user"}`} {
+	for _, payload := range []string{`{"archivetime":"48h"}`, `{"mqtt_username":"other-user"}`} {
 		request := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(payload))
 		request.SetBasicAuth("web-admin", "web-password")
 		response := httptest.NewRecorder()
@@ -429,7 +432,7 @@ func TestDefaultProjectIncludesObservedStations(t *testing.T) {
 	}
 }
 
-func TestStorageCountsClosedDirectAndLegacyBacklogs(t *testing.T) {
+func TestStorageCountsClosedDirectBacklogs(t *testing.T) {
 	dir := t.TempDir()
 	database := filepath.Join(dir, "manager.db")
 	db, err := state.Open(database, schema)
@@ -444,14 +447,10 @@ func TestStorageCountsClosedDirectAndLegacyBacklogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	hour := time.Now().UTC().Truncate(time.Hour)
-	closedHour, legacyHour := hour.Add(-time.Hour).Unix(), hour.Add(-2*time.Hour).Unix()
+	closedHour, finalizedHour := hour.Add(-time.Hour).Unix(), hour.Add(-2*time.Hour).Unix()
 	if _, err := db.Exec(`INSERT INTO wave_direct_hours(project,hour,node,channel,rate,network,station_group,relative,finalized) VALUES
 		('field',?,'1','EHZ',1,'A','B','direct.sac',0),('field',?,'2','EHZ',1,'A','B','current.sac',0),
-		('field',?,'3','EHZ',1,'A','B','done.sac',1)`, closedHour, hour.Unix(), legacyHour); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`INSERT INTO wave_hours(project,hour,node,channel,rate,relative,pending_since) VALUES
-		('field',?,'1','EHZ',1,'direct.sac',1),('field',?,'2','EHZ',1,'legacy.sac',1)`, closedHour, legacyHour); err != nil {
+		('field',?,'3','EHZ',1,'A','B','done.sac',1)`, closedHour, hour.Unix(), finalizedHour); err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{db: db, cfg: config.Server{Database: database, Storage: dir, Direct: &config.Direct{Project: "field"},
@@ -464,7 +463,7 @@ func TestStorageCountsClosedDirectAndLegacyBacklogs(t *testing.T) {
 		Pending int   `json:"pending_archives"`
 		Oldest  int64 `json:"oldest_pending_hour"`
 	}
-	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK || result.Pending != 2 || result.Oldest != legacyHour {
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK || result.Pending != 1 || result.Oldest != closedHour {
 		t.Fatalf("storage status=%d, response=%s, error=%v", response.Code, response.Body, err)
 	}
 }

@@ -22,7 +22,7 @@ import (
 // instead of blocking the reader: a blocked reader loses packets for all
 // stations, an overflowing one loses only what does not fit. A crash loses
 // whatever is still queued (normally well under a second of data); a graceful
-// shutdown drains the queue first, so upgrades lose nothing.
+// shutdown drains the queue first.
 const QueueCapacityBytes = 128 << 20
 
 type queueRecord struct {
@@ -297,7 +297,12 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 			item.shift = clocks.align(&frames[0], link, little.Uint32(item.payload[36:40]))
 			receipt.item = item
 		}
-		c.recentAudit.note(c.recentFrames.add(station, item.payload, item.received, frames))
+		parts := c.recentFrames.add(station, item.payload, item.received, frames)
+		if len(parts) > 0 {
+			policy := c.packetPolicy(item)
+			parts[0].packet.layout = policy.layout(station)
+		}
+		c.recentAudit.note(parts)
 		if c.diagnostics != nil {
 			c.diagnostics.noteDecoded(frames)
 		}
@@ -453,7 +458,11 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 				log.Printf("SAC cached gap replay: %v", replayErr)
 			}
 		}
-		if err == nil && pending < backfillQueueLimit && (c.rawLayout != "" || len(c.rawLayouts) > 0) && !now.Before(nextRawReplay) {
+		policy := c.currentPolicy()
+		// Scan old deferred packets once at startup. Only explicit overrides can
+		// change the result of a later pass over ambiguous packets.
+		canReplay := nextRawReplay.IsZero() || len(policy.rawLayouts) > 0
+		if err == nil && pending < backfillQueueLimit && c.archive.reader != nil && canReplay && !now.Before(nextRawReplay) {
 			cursor, replayErr := c.replayDeferredRaw(ctx, root, rawCursor)
 			if replayErr != nil && ctx.Err() == nil {
 				log.Printf("deferred RAW backlog: %v", replayErr)

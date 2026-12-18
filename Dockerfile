@@ -26,4 +26,8 @@ USER 1000:1000
 FROM runtime AS server
 COPY --from=server-build /bin/SacManager /usr/local/bin/SacManager
 ENTRYPOINT ["SacManager"]
-CMD ["-config", "/config.yaml"]
+ENV SAC_DOCKER=1
+USER root
+RUN install -d -o 1000 -g 1000 /config /data /storage
+USER 1000:1000
+CMD ["-config", "/config/server.docker.yaml"]

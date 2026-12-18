@@ -229,7 +229,7 @@
 }
 .project-picker:hover { background: #eef4f7; }
 .project-picker[aria-pressed="true"] { border-color: #b9d9df; background: #e7f3f4; }
-.project-picker:focus-visible, .project-import summary:focus-visible {
+.project-picker:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -294,10 +294,7 @@
 .project-station-error { margin: 0 24px 12px; color: var(--text-danger); font-size: 13px; }
 .project-station-error .link { margin-top: 6px; }
 .project-pagination > span:first-child { margin-right: auto; }
-.project-detail-footer { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 12px 20px; margin-top: auto; padding: 14px 24px; border-top: 1px solid var(--border); }
-.project-import { flex: 1 1 220px; color: var(--muted); font-size: 13px; }
-.project-import summary { width: fit-content; color: var(--accent); cursor: pointer; }
-.project-import p { margin-top: 8px; }
+.project-detail-footer { display: flex; justify-content: flex-end; margin-top: auto; padding: 14px 24px; border-top: 1px solid var(--border); }
 .link.project-delete { display: inline-flex; align-items: center; gap: 5px; color: var(--text-danger); }
 .project-delete svg { width: 14px; height: 14px; }
 .project-file-filter { padding: 0 20px 12px; }
@@ -1015,4 +1012,9 @@ h2 { color: #152c4f; font-weight: 700; }
   .ingest-metrics > div { padding: 9px; }
   .cache-health { padding: 12px; }
   .cache-trends { grid-template-columns: minmax(0, 1fr); }
+}
+
+.settings-edit-fields select {
+  font: inherit; width: 100%; min-width: 0; padding: 8px; min-height: 34px;
+  color: #29415a; border: 1px solid #cbd7e5; border-radius: 6px; background: white;
 }

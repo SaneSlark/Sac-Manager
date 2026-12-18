@@ -12,15 +12,13 @@ import (
 	"strings"
 )
 
-const legacyMarker = ".sac-archive-volume"
-
 type VolumeMismatch struct {
 	Identity string
 	Token    string
 }
 
 func (*VolumeMismatch) Error() string {
-	return "归档存储身份不匹配或旧标识缺失，已暂停转存和索引清理。请检查挂载，确认换盘后再绑定。"
+	return "归档存储身份不匹配或缺少绑定记录，已暂停转存和索引清理。请检查挂载，确认换盘后再绑定。"
 }
 
 func identify(root *os.Root, dir, suffix string) (string, error) {
@@ -41,6 +39,11 @@ func identify(root *os.Root, dir, suffix string) (string, error) {
 		return "", errors.New("归档目录在检查期间发生变化")
 	}
 	return volumeIdentity(opened, suffix)
+}
+
+// StorageIdentity resolves the mounted volume and path without creating files.
+func StorageIdentity(dir *os.File) (string, error) {
+	return volumeIdentity(dir, "")
 }
 
 func recordedVolume(ctx context.Context, db *sql.DB, path string) (string, error) {
@@ -103,9 +106,7 @@ func (a *Archive) checkArchiveRoot(ctx context.Context, root *os.Root, path stri
 	return bindVolume(ctx, a.db, root, path, "")
 }
 
-// First use binds an existing directory. An upgrade must prove that the old
-// marker matches before replacing it with an OS identity. Confirmation tokens
-// are scoped to the exact path and both old and proposed identities.
+// Confirmation tokens bind the path and both storage identities.
 func bindVolume(ctx context.Context, db *sql.DB, root *os.Root, path, confirmation string) error {
 	actual, err := identify(root, path, "")
 	if err != nil {
@@ -119,36 +120,14 @@ func bindVolume(ctx context.Context, db *sql.DB, root *os.Root, path, confirmati
 	if !fresh && expected == actual {
 		return nil
 	}
-	var marker string
-	legacy := false
+	var unbound bool
 	if fresh {
-		err = db.QueryRowContext(ctx, "SELECT marker FROM sac_archive_roots WHERE root=?", path).Scan(&marker)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sac_archive_moves WHERE target_root=?)", path).Scan(&unbound); err != nil {
 			return err
 		}
-		legacy = err == nil
-		if !legacy {
-			// Never silently adopt old moves whose binding has been lost.
-			if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sac_archive_moves WHERE target_root=?)", path).Scan(&legacy); err != nil {
-				return err
-			}
-		}
 	}
-	matched := false
-	if legacy {
-		info, e := root.Lstat(legacyMarker)
-		if e == nil && info.Mode().IsRegular() && info.Size() == int64(len(marker)) && marker != "" {
-			b, e := root.ReadFile(legacyMarker)
-			if e != nil {
-				return e
-			}
-			matched = string(b) == marker
-		} else if e != nil && !errors.Is(e, os.ErrNotExist) {
-			return e
-		}
-	}
-	if !fresh || legacy && !matched {
-		token := fmt.Sprintf("%x", sha256.Sum256([]byte(path+"\x00"+expected+"\x00"+marker+"\x00"+actual)))
+	if !fresh || unbound {
+		token := fmt.Sprintf("%x", sha256.Sum256([]byte(path+"\x00"+expected+"\x00"+actual)))
 		if confirmation != token {
 			return &VolumeMismatch{actual, token}
 		}
@@ -168,13 +147,6 @@ func bindVolume(ctx context.Context, db *sql.DB, root *os.Root, path, confirmati
 	}
 	if n == 0 {
 		return verifyVolume(ctx, db, root, path)
-	}
-	if matched {
-		if b, e := root.ReadFile(legacyMarker); e == nil && string(b) == marker {
-			if err := root.Remove(legacyMarker); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("数据库已绑定，移除旧归档标识失败：%w", err)
-			}
-		}
 	}
 	return nil
 }
@@ -212,18 +184,7 @@ func OpenArchiveFile(ctx context.Context, db *sql.DB, path, relative string) (*o
 		return nil, err
 	}
 	defer root.Close()
-	// Retired targets are not visited by the archive workers. Migrate them
-	// lazily on first download, but never enroll an unknown path on a read.
 	err = verifyVolume(ctx, db, root, path)
-	if errors.Is(err, sql.ErrNoRows) {
-		var legacy bool
-		if e := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sac_archive_roots WHERE root=?)", path).Scan(&legacy); e != nil {
-			return nil, e
-		}
-		if legacy {
-			err = bindVolume(ctx, db, root, path, "")
-		}
-	}
 	if err != nil {
 		return nil, err
 	}

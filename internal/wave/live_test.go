@@ -129,7 +129,7 @@ func TestLiveIngestDecodesStationAndWritesCurrentSAC(t *testing.T) {
 	now := time.Now().UTC()
 	hour := now.UTC().Truncate(time.Hour).Unix()
 	collector := &Collector{
-		archive: archive, channelMapping: "protocol",
+		archive: archive,
 		maxPast: time.Hour, maxFuture: time.Minute,
 	}
 	buffer := newSegment()

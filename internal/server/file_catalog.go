@@ -379,24 +379,35 @@ func missingPoints(name string) int64 {
 }
 
 func (s *Server) runFileCatalog(ctx context.Context) {
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
-		if err := s.syncFileCatalog(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("SAC metadata catalog update failed: %v", err)
-		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
+			busy, err := s.applyCatalogBatch(ctx)
+			if err != nil && ctx.Err() == nil {
+				log.Printf("SAC metadata catalog update failed: %v", err)
+			}
+			if busy && err == nil {
+				timer.Reset(250 * time.Millisecond)
+			} else {
+				timer.Reset(5 * time.Second)
+			}
 		}
 	}
 }
 
 func (s *Server) syncFileCatalog(ctx context.Context) error {
+	_, err := s.applyCatalogBatch(ctx)
+	return err
+}
+
+func (s *Server) applyCatalogBatch(ctx context.Context) (bool, error) {
 	rows, err := s.readDB().QueryContext(ctx, `SELECT sequence,file_id FROM file_catalog_changes ORDER BY sequence LIMIT 256`)
 	if err != nil {
-		return err
+		return false, err
 	}
 	ids := make(map[string]struct{}, 256)
 	var lastSequence int64
@@ -404,15 +415,15 @@ func (s *Server) syncFileCatalog(ctx context.Context) error {
 		var id string
 		if err := rows.Scan(&lastSequence, &id); err != nil {
 			rows.Close()
-			return err
+			return false, err
 		}
 		ids[id] = struct{}{}
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
+		return false, err
 	}
 	if len(ids) == 0 {
-		return nil
+		return false, nil
 	}
 
 	var upserts []catalogFile
@@ -428,7 +439,7 @@ func (s *Server) syncFileCatalog(ctx context.Context) error {
 		if errors.Is(err, sql.ErrNoRows) {
 			deletes = append(deletes, id)
 		} else if err != nil {
-			return err
+			return false, err
 		} else {
 			if missing.Valid {
 				file.Missing = missing.Int64
@@ -442,18 +453,18 @@ func (s *Server) syncFileCatalog(ctx context.Context) error {
 	// leaves a mismatch, so startup rebuilds using the authoritative SQLite rows.
 	generation := rand.Text()
 	if err := s.catalog.apply(upserts, deletes, generation); err != nil {
-		return err
+		return false, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `DELETE FROM file_catalog_changes WHERE sequence<=?`, lastSequence); err != nil {
-		return err
+		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE file_catalog_state SET generation=? WHERE id=1`, generation); err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit()
+	return true, tx.Commit()
 }

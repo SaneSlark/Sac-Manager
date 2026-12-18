@@ -38,6 +38,9 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       - run: go test ./...
+      - run: go test -race ./internal/server ./internal/broker -run 'LiveSettings|Reload|Buffer|Session|Checkpoint|Concurrent'
+      - name: Browser settings regression
+        run: npm --prefix web run test:settings
       - name: Build release binaries
         if: github.event_name == 'workflow_dispatch'
         shell: bash

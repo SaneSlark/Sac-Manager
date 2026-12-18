@@ -97,9 +97,9 @@ func (a *Archive) commitDirectMetadata(ctx context.Context, data *segment, keys 
 	if err := a.writeStations(ctx, tx, data); err != nil {
 		return err
 	}
-	hours, err := tx.PrepareContext(ctx, `INSERT INTO wave_hours(project,hour,node,channel,rate,network,station_group,pending_since,arrived,relative,total,correction_ns,retain_history)
-		VALUES(?,?,?,?,?,?,?,0,?,?,?,?,0) ON CONFLICT(project,hour,node,channel,rate) DO UPDATE SET
-		network=excluded.network,station_group=excluded.station_group,pending_since=0,arrived=max(arrived,excluded.arrived),
+	hours, err := tx.PrepareContext(ctx, `INSERT INTO wave_hours(project,hour,node,channel,rate,network,station_group,arrived,relative,total,correction_ns)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project,hour,node,channel,rate) DO UPDATE SET
+		network=excluded.network,station_group=excluded.station_group,arrived=max(arrived,excluded.arrived),
 		relative=excluded.relative,total=excluded.total,missing=NULL,correction_ns=max(correction_ns,excluded.correction_ns)`)
 	if err != nil {
 		return err
@@ -374,7 +374,7 @@ func persistDirectRaw(ctx context.Context, tx *sql.Tx, project string, data *seg
 	if len(data.Deferred) > 0 {
 		var used int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (
-			SELECT 1 FROM wave_raw_pending WHERE project=? AND payload_file='' AND raw_count=0 LIMIT ?)`, project, maxDeferredRawRows).Scan(&used); err != nil {
+			SELECT 1 FROM wave_raw_pending WHERE project=? LIMIT ?)`, project, maxDeferredRawRows).Scan(&used); err != nil {
 			return err
 		}
 		for i := range data.Deferred {
@@ -391,8 +391,8 @@ func persistDirectRaw(ctx context.Context, tx *sql.Tx, project string, data *seg
 				}
 				continue
 			}
-			result, err := tx.ExecContext(ctx, `INSERT INTO wave_raw_pending(project,digest,topic,payload,received,payload_file)
-				VALUES(?,?,?,?,?,'') ON CONFLICT(project,digest) DO NOTHING`, project, raw.digest, raw.topic, raw.payload, raw.received.Unix())
+			result, err := tx.ExecContext(ctx, `INSERT INTO wave_raw_pending(project,digest,topic,payload,received)
+				VALUES(?,?,?,?,?) ON CONFLICT(project,digest) DO NOTHING`, project, raw.digest, raw.topic, raw.payload, raw.received.Unix())
 			if err != nil {
 				return err
 			}
@@ -404,7 +404,7 @@ func persistDirectRaw(ctx context.Context, tx *sql.Tx, project string, data *seg
 		}
 	}
 	for _, digest := range data.AppliedRaw {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM wave_raw_pending WHERE project=? AND digest=? AND payload_file=''`, project, digest); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM wave_raw_pending WHERE project=? AND digest=?`, project, digest); err != nil {
 			return err
 		}
 	}
@@ -414,7 +414,7 @@ func persistDirectRaw(ctx context.Context, tx *sql.Tx, project string, data *seg
 // This replays the inline records produced by the direct collector.
 func (c *Collector) replayDeferredRaw(ctx context.Context, root *os.Root, cursor int64) (int64, error) {
 	rows, err := c.archive.reader.QueryContext(ctx, `SELECT rowid,digest,topic,payload,received
-		FROM wave_raw_pending WHERE project=? AND payload_file='' AND rowid>? AND typeof(payload)='blob' AND length(payload)=?
+		FROM wave_raw_pending WHERE project=? AND rowid>? AND typeof(payload)='blob' AND length(payload)=?
 		AND length(CAST(topic AS BLOB))<=? AND typeof(received)='integer'
 		ORDER BY rowid LIMIT ?`, c.archive.project, cursor, rawPacketBytes, protocol.MaxMQTTTopicBytes, rawReplayBatch)
 	if err != nil {

@@ -430,18 +430,6 @@ func (m *Manager) runRepair(ctx context.Context, base string, j repairJob) (bool
 	return report.Skipped == 0, fetchErr
 }
 
-func upgradeRepairs(ctx context.Context, db *sql.DB) error {
-	var exists bool
-	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jopens_repairs') WHERE name='added')").Scan(&exists); err != nil {
-		return err
-	}
-	if !exists {
-		_, err := db.ExecContext(ctx, "ALTER TABLE jopens_repairs ADD COLUMN added INTEGER")
-		return err
-	}
-	return nil
-}
-
 type TaskKey struct {
 	Channel string `json:"channel"`
 	Begin   int64  `json:"begin"`

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -69,7 +68,7 @@ func TestArchiveContinuesAfterCandidateCannotBeCopied(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			collector, err := NewCollector(db, "field", buffer, "collector", "", nil, time.Hour, time.Minute, 1<<20)
+			collector, err := NewCollector(db, "field", buffer, nil, time.Hour, time.Minute, 1<<20)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -156,7 +155,7 @@ func TestArchiveSkipsFullBatchOfTruncatedFilesAndRetriesAfterRepair(t *testing.T
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", buffer, "collector", "", nil, time.Hour, time.Minute, 1<<20)
+	collector, err := NewCollector(db, "field", buffer, nil, time.Hour, time.Minute, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +227,7 @@ func TestMovedSACRehydratesForLateSamples(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", buffer, "collector", "", nil, time.Hour, time.Minute, 1<<30)
+	collector, err := NewCollector(db, "field", buffer, nil, time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,23 +255,12 @@ func TestMovedSACRehydratesForLateSamples(t *testing.T) {
 	}
 	name := directNameWithMissing(archiveName(key), 3599)
 	id := archive.directPathID(archiveName(key))
-	var recorded, digest string
-	if err := db.QueryRow(`SELECT target_relative,digest FROM sac_archive_moves WHERE file_id=?`, id).Scan(&recorded, &digest); err != nil {
+	var recorded string
+	if err := db.QueryRow(`SELECT target_relative FROM sac_archive_moves WHERE file_id=?`, id).Scan(&recorded); err != nil {
 		t.Fatal(err)
 	}
 	if recorded != name {
 		t.Fatalf("recorded archive path %q, want %q", recorded, name)
-	}
-	// An older archive entry must still be resolved using its recorded path.
-	legacy := path.Join("sac-archive", "test", "field", path.Dir(name), id+"-"+digest+".sac")
-	if err := os.MkdirAll(filepath.Join(destination, filepath.FromSlash(path.Dir(legacy))), 0750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(filepath.Join(destination, filepath.FromSlash(recorded)), filepath.Join(destination, filepath.FromSlash(legacy))); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE sac_archive_moves SET target_relative=? WHERE file_id=?`, legacy, id); err != nil {
-		t.Fatal(err)
 	}
 	if _, err := root.Stat(name); !os.IsNotExist(err) {
 		t.Fatalf("local archive remained: %v", err)
@@ -316,7 +304,7 @@ func TestLateRewriteCleansObsoleteArchiveCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", buffer, "collector", "", nil, time.Hour, time.Minute, 1<<30)
+	collector, err := NewCollector(db, "field", buffer, nil, time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +373,7 @@ func TestArchiveCleanupRequiresVerifiedVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	c, err := NewCollector(db, "field", local, "collector", "", nil, time.Hour, time.Minute, 1<<30)
+	c, err := NewCollector(db, "field", local, nil, time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,9 +398,6 @@ func TestArchiveCleanupRequiresVerifiedVolume(t *testing.T) {
 	saved, err := recordedVolume(ctx, db, target)
 	if err != nil || saved == "" {
 		t.Fatal(saved, err)
-	}
-	if _, err := os.Stat(filepath.Join(target, legacyMarker)); !os.IsNotExist(err) {
-		t.Fatal("unexpected marker", err)
 	}
 	count := func(want int) {
 		for _, table := range []string{"files", "sac_archive_moves"} {

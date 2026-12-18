@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
+
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -36,13 +36,13 @@ func TestProjectNumberChangesAndDeletionPreserveArchivedFiles(t *testing.T) {
 	}
 	const filename = "sample.sac"
 	const contents = "SAC download fixture"
-	fileID := protocol.FileID("survey", "sac-file", filename, "")
+	fileID := protocol.FileID("survey", "mqtt-direct", filename, "")
 	if err := os.WriteFile(filepath.Join(dir, filename), []byte(contents), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO projects VALUES('field','Field'),('survey','Survey') ON CONFLICT(id) DO NOTHING;
 		INSERT INTO project_stations VALUES('survey','ST001','Station');
-		INSERT INTO files VALUES(?,'survey','sac-file',?,?,'ST001','EHZ','2026-11-11T00:00:00Z',1,3600,?,'digest',1)`,
+		INSERT INTO files VALUES(?,'survey','mqtt-direct',?,?,'ST001','EHZ','2026-11-11T00:00:00Z',1,3600,?,'digest',1)`,
 		fileID, filename, filename, len(contents)); err != nil {
 		t.Fatal(err)
 	}
@@ -104,9 +104,6 @@ func TestProjectNumberChangesAndDeletionPreserveArchivedFiles(t *testing.T) {
 	request(http.MethodDelete, "projects/mapping", "", http.StatusNoContent)
 	request(http.MethodDelete, "projects/mapping", "", http.StatusNotFound)
 	request(http.MethodPut, "projects/mapping/stations/ST001", `{"name":"Station"}`, http.StatusNotFound)
-	if ids, err := s.stationProjects(context.Background(), "ST001"); err != nil || slices.Contains(ids, "survey") {
-		t.Fatalf("indexer still assigns files to deleted project: %v, %v", ids, err)
-	}
 	if projects := request(http.MethodGet, "projects", "", http.StatusOK); strings.Contains(projects, "mapping") {
 		t.Fatalf("deleted project still listed: %s", projects)
 	}

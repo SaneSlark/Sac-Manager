@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"sacmanager/internal/broker"
 	"sacmanager/internal/config"
 	"sacmanager/internal/jopens"
 	"sacmanager/internal/protocol"
@@ -40,21 +41,33 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 	})
 	r.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
 	api := r.Group("/api")
-	wantedUsername := sha256.Sum256([]byte(s.cfg.Admin.Username))
-	wantedPassword := sha256.Sum256([]byte(s.cfg.Admin.Password))
 	api.Use(func(c *gin.Context) {
+		admin := s.admin.Load()
+		if admin == nil {
+			admin = &s.cfg.Admin
+		}
+		wantedUsername := sha256.Sum256([]byte(admin.Username))
+		wantedPassword := sha256.Sum256([]byte(admin.LoginPassword()))
 		username, password, ok := c.Request.BasicAuth()
 		providedUsername := sha256.Sum256([]byte(username))
 		providedPassword := sha256.Sum256([]byte(password))
 		valid := subtle.ConstantTimeCompare(wantedUsername[:], providedUsername[:]) &
 			subtle.ConstantTimeCompare(wantedPassword[:], providedPassword[:])
-		if !ok || valid != 1 {
+		if !ok || admin.LoginPassword() == "" || valid != 1 {
 			c.AbortWithStatusJSON(401, gin.H{"error": "管理员用户名或密码错误"})
 			return
 		}
 		c.Header("Cache-Control", "no-store")
+		if admin.TemporaryPassword != "" && c.FullPath() != "/api/admin/password" {
+			c.AbortWithStatusJSON(428, gin.H{"error": "首次登录请修改管理员密码"})
+			return
+		}
 		if c.Request.Method == http.MethodPut {
-			const maxBody = 128 * 1024
+			maxBody := int64(128 * 1024)
+			if c.FullPath() == "/api/settings" || c.FullPath() == "/api/jopens" {
+				// Allow large channel lists and per-device layouts.
+				maxBody = (16 << 20) + (16 << 10)
+			}
 			if c.Request.ContentLength > maxBody {
 				c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "请求内容过大"})
 				return
@@ -67,6 +80,31 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 		s.jopensRoutes(api.Group("/jopens"))
 	}
 	api.GET("/session", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	api.PUT("/admin/password", func(c *gin.Context) {
+		var req struct {
+			Username string
+			Password string
+		}
+		if s.control == nil || c.ShouldBindJSON(&req) != nil || len(req.Password) < 8 || len(req.Password) > 1024 || strings.TrimSpace(req.Password) == "" {
+			c.JSON(400, gin.H{"error": "请设置至少 8 位的新密码"})
+			return
+		}
+		cfg := s.control.cfg
+		if req.Password == cfg.Admin.LoginPassword() {
+			c.JSON(400, gin.H{"error": "新密码不能与当前密码相同"})
+			return
+		}
+		if name := strings.TrimSpace(req.Username); name != "" {
+			cfg.Admin.Username = name
+		}
+		cfg.Admin.Password = req.Password
+		cfg.Admin.TemporaryPassword = ""
+		if err := s.control.save(cfg); err != nil {
+			c.JSON(400, gin.H{"error": "无法更新账号，请检查用户名和配置文件权限"})
+			return
+		}
+		c.Status(204)
+	})
 	api.POST("/admin/shutdown", func(c *gin.Context) {
 		if s.requestShutdown == nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "停机暂不可用"})
@@ -151,38 +189,98 @@ func query(ctx context.Context, db *sql.DB, statement string, args ...any) ([]ma
 	return results, rows.Err()
 }
 
+func settingsView(pending config.Server) gin.H {
+	settings := pending.Direct
+	return gin.H{
+		"id":              pending.ID,
+		"listen":          pending.Listen,
+		"database":        pending.Database,
+		"online":          config.DurationText(pending.OnlineFor),
+		"project":         settings.Project,
+		"qos":             settings.SubscriptionQoS(),
+		"raw_layouts":     settings.RawLayouts,
+		"max_future":      config.DurationText(settings.MaxFuture),
+		"storage":         pending.Storage,
+		"archive_targets": pending.ArchiveTargets,
+		"archivetime":     config.DurationText(settings.ArchiveLateWindow),
+		"mqtt_max_past":   config.DurationText(settings.MaxPast),
+		"MemoryCache":     pending.FrameCacheMiB,
+		"mqtt_broker":     settings.MQTT.Broker,
+		"mqtt_username":   settings.MQTT.Username,
+		"topics":          settings.Topics,
+	}
+}
+
 func (s *Server) settingsRoutes(api *gin.RouterGroup) {
+	api.PUT("/settings/mqtt-test", func(c *gin.Context) {
+		var req config.MQTT
+		if s.control == nil || c.ShouldBindJSON(&req) != nil {
+			c.JSON(400, gin.H{"error": "连接参数无效"})
+			return
+		}
+		req.Broker = strings.TrimSpace(req.Broker)
+		req.Username = strings.TrimSpace(req.Username)
+		saved := s.control.cfg.Direct.MQTT
+		if req.Password == "" && req.Broker == saved.Broker && req.Username == saved.Username {
+			req.Password = saved.Password
+		}
+		if !config.ValidMQTTBroker(req.Broker) || req.Username == "" || req.Password == "" || len(req.Username) > 256 || len(req.Password) > 1024 {
+			c.JSON(400, gin.H{"error": "请填写有效的 Broker、用户名和密码。更换地址或用户名后需重新输入密码进行测试。"})
+			return
+		}
+		if err := broker.TestConnection(c.Request.Context(), req); err != nil {
+			c.JSON(502, gin.H{"error": err.Error()})
+			return
+		}
+		c.Status(204)
+	})
 	api.GET("/settings", func(c *gin.Context) {
 		if s.cfg.ConfigPath == "" {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "当前服务未启用可编辑的配置文件"})
 			return
 		}
-		pending, err := config.LoadServer(s.cfg.ConfigPath)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "读取系统设置失败: " + err.Error()})
-			return
+		pending := s.cfg
+		if s.control != nil {
+			pending = s.control.cfg
+		} else {
+			var err error
+			pending, err = config.LoadServer(s.cfg.ConfigPath)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "读取系统设置失败: " + err.Error()})
+				return
+			}
 		}
-		settings := pending.Direct
-		c.JSON(200, gin.H{
-			"storage":             pending.Storage,
-			"archive_targets":     pending.ArchiveTargets,
-			"archive_late_window": settings.ArchiveLateWindow.String(),
-			"mqtt_max_past":       settings.MaxPast.String(),
-			"frame_cache_mib":     pending.FrameCacheMiB,
-			"config_file":         pending.ConfigPath,
-			"mqtt_broker":         settings.MQTT.Broker,
-			"mqtt_username":       settings.MQTT.Username,
-			"mqtt_password_set":   settings.MQTT.Password != "",
-			"topics":              settings.Topics,
-		})
+		view := settingsView(pending)
+		view["admin_username"] = pending.Admin.Username
+		view["config_file"] = pending.ConfigPath
+		view["mqtt_password_set"] = pending.Direct.MQTT.Password != ""
+		if ctl := s.control; ctl != nil {
+			view["revision"] = ctl.revision
+			view["docker"] = os.Getenv("SAC_DOCKER") == "1"
+			view["reload_error"] = ctl.reloadError
+			view["archive_pending"] = s.archiveTargetsPending()
+			if cache := s.frameCacheStatus(); cache != nil {
+				view["cache_pending"] = cache.CapacityBytes != int64(pending.FrameCacheMiB)<<20
+			}
+		}
+		c.JSON(200, view)
 	})
 	api.PUT("/settings", func(c *gin.Context) {
 		var request struct {
+			Revision          *uint64
+			ID                *string
+			Listen            *string
+			Database          *string
+			Online            *string
+			Project           *string
+			QoS               *byte
+			RawLayouts        *map[string]string      `json:"raw_layouts"`
+			MaxFuture         *string                 `json:"max_future"`
 			Storage           *string                 `json:"storage"`
 			ArchiveTargets    *[]config.ArchiveTarget `json:"archive_targets"`
 			MQTTMaxPast       *string                 `json:"mqtt_max_past"`
-			ArchiveLateWindow *string                 `json:"archive_late_window"`
-			FrameCacheMiB     *config.FrameCacheMiB   `json:"frame_cache_mib"`
+			ArchiveLateWindow *string                 `json:"archivetime"`
+			FrameCacheMiB     *config.FrameCacheMiB   `json:"MemoryCache"`
 			MQTTBroker        *string                 `json:"mqtt_broker"`
 			MQTTUsername      *string                 `json:"mqtt_username"`
 			MQTTPassword      *string                 `json:"mqtt_password"`
@@ -196,6 +294,10 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "当前服务未启用可编辑的配置文件"})
 			return
 		}
+		if s.control != nil && request.Revision != nil && *request.Revision != s.control.revision {
+			c.JSON(409, gin.H{"error": "配置已被其他操作修改，请刷新后重试"})
+			return
+		}
 		s.settingsMu.Lock()
 		defer s.settingsMu.Unlock()
 		pending, err := config.LoadServer(s.cfg.ConfigPath)
@@ -206,6 +308,35 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 		if pending.Direct == nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "当前服务未启用 MQTT 采集"})
 			return
+		}
+		assign := func(dest *string, field *string) {
+			if field != nil {
+				*dest = strings.TrimSpace(*field)
+			}
+		}
+		assign(&pending.ID, request.ID)
+		assign(&pending.Listen, request.Listen)
+		assign(&pending.Database, request.Database)
+		assign(&pending.Direct.Project, request.Project)
+		if request.Database != nil && !filepath.IsAbs(pending.Database) {
+			c.JSON(400, gin.H{"error": "数据库路径必须是绝对路径"})
+			return
+		}
+		if request.QoS != nil {
+			pending.Direct.QoS = request.QoS
+		}
+		if request.RawLayouts != nil {
+			pending.Direct.RawLayouts = *request.RawLayouts
+		}
+		for field, dest := range map[*string]*time.Duration{request.Online: &pending.OnlineFor, request.MaxFuture: &pending.Direct.MaxFuture} {
+			if field != nil {
+				d, e := time.ParseDuration(strings.TrimSpace(*field))
+				if e != nil || d <= 0 {
+					c.JSON(400, gin.H{"error": "时间必须为正数，例如 5m"})
+					return
+				}
+				*dest = d
+			}
 		}
 		if request.Storage != nil {
 			storage := strings.TrimSpace(*request.Storage)
@@ -250,15 +381,19 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 		}
 		if request.MQTTBroker != nil {
 			brokerAddress := strings.TrimSpace(*request.MQTTBroker)
-			if !config.ValidMQTTBroker(brokerAddress) {
+			if brokerAddress != "" && !config.ValidMQTTBroker(brokerAddress) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "MQTT Broker 地址无效，例如 tcp://192.168.1.119:1885"})
+				return
+			}
+			if s.control != nil && brokerAddress != "" && brokerAddress != s.control.cfg.Direct.MQTT.Broker && (request.MQTTPassword == nil || *request.MQTTPassword == "") {
+				c.JSON(400, gin.H{"error": "更换 Broker 时请重新输入 MQTT 密码。"})
 				return
 			}
 			pending.Direct.MQTT.Broker = brokerAddress
 		}
 		if request.MQTTUsername != nil {
 			username := strings.TrimSpace(*request.MQTTUsername)
-			if username == "" || len(username) > 256 {
+			if (username == "" && pending.Direct.MQTT.Broker != "") || len(username) > 256 {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "MQTT 用户名无效"})
 				return
 			}
@@ -286,11 +421,34 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 			}
 			pending.Direct.Topics = *request.Topics
 		}
-		if request.Storage != nil {
+		if request.Storage != nil && s.control == nil {
 			if err := os.MkdirAll(pending.Storage, 0750); err != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "无法创建本地缓冲目录: " + err.Error()})
 				return
 			}
+		}
+		if s.control != nil {
+			before := s.control.cfg
+
+			if err := s.control.save(pending); err != nil {
+				c.JSON(400, gin.H{"error": "无法应用设置: " + err.Error()})
+				return
+			}
+			active := s.control.current.server
+			archivePending := active.archiveTargetsPending()
+			archiveChanged := !reflect.DeepEqual(before.ArchiveTargets, pending.ArchiveTargets)
+			cacheChanged := before.FrameCacheMiB != pending.FrameCacheMiB
+			cachePending := false
+			if cacheChanged {
+				snapshot := active.frameCacheStatus()
+				cachePending = snapshot == nil || snapshot.CapacityBytes != int64(pending.FrameCacheMiB)<<20
+			}
+			c.JSON(200, gin.H{
+				"saved": true, "restart_required": false, "revision": s.control.revision,
+				"archive_targets_pending": archivePending, "archive_targets_applied": archiveChanged && !archivePending,
+				"frame_cache_pending": cachePending, "frame_cache_applied": cacheChanged && !cachePending,
+			})
+			return
 		}
 		if err := config.SaveSystemSettings(pending); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "保存系统设置失败: " + err.Error()})
@@ -408,9 +566,11 @@ func (s *Server) jopensRoutes(g *gin.RouterGroup) {
 			return
 		}
 		if err := m.Update(c.Request.Context(), cfg); err != nil {
+			log.Print("configuration jopens rejected")
 			c.JSON(400, gin.H{"error": err.Error()})
 			return
 		}
+		log.Print("configuration jopens applied")
 		c.JSON(200, m.Status())
 	})
 	g.PUT("/menu", func(c *gin.Context) {

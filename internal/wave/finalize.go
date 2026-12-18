@@ -211,7 +211,7 @@ func (a *Archive) finalizeDirectHour(ctx context.Context, item directHour, now t
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE wave_hours SET relative=?,published=CASE WHEN published=0 THEN ? ELSE published END,
-		pending_since=0,total=?,missing=? WHERE project=? AND hour=? AND channel=? AND rate=?
+		total=?,missing=? WHERE project=? AND hour=? AND channel=? AND rate=?
 		AND substr(node,instr(node,':')+1)=? AND (node=? OR relative IN (?,?,?))`, target, now.Unix(), expected, facts.missing,
 		a.project, item.hour, item.channel, item.rate, grid.Station, item.node, item.relative, relative, target); err != nil {
 		return err
@@ -375,8 +375,7 @@ func (a *Archive) planDirectRename(ctx context.Context, base, from, previousTarg
 		archive_relative=CASE WHEN rename_to<>'' THEN ?5 ELSE archive_relative END
 		WHERE project=?2 AND relative=?3 AND rename_to=?6
 		AND NOT EXISTS (SELECT 1 FROM files WHERE relative=?1 COLLATE NOCASE AND id<>?4)
-		AND NOT EXISTS (SELECT 1 FROM wave_live_paths WHERE relative=?1 COLLATE NOCASE AND file_id<>?4)
-		AND NOT EXISTS (SELECT 1 FROM wave_cleanup WHERE relative=?1 COLLATE NOCASE)`, target, a.project, base, a.directPathID(base), from, previousTarget)
+		AND NOT EXISTS (SELECT 1 FROM wave_live_paths WHERE relative=?1 COLLATE NOCASE AND file_id<>?4)`, target, a.project, base, a.directPathID(base), from, previousTarget)
 	if err != nil {
 		return err
 	}

@@ -280,8 +280,6 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 		writeCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer finish()
 		var report wave.WriteReport
-		conflicts := make(map[string]int64)
-		writeCtx = wave.WithChannelConflicts(writeCtx, conflicts)
 		started := time.Now()
 		err := m.save(wave.WithWriteReport(writeCtx, &report), batch)
 		// Reuse the original deadline. SAC checks existing samples again if
@@ -293,7 +291,6 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 			case <-time.After(200 * time.Millisecond):
 				retried = true
 				report = wave.WriteReport{}
-				clear(conflicts)
 				err = m.save(wave.WithWriteReport(writeCtx, &report), batch)
 			}
 		}
@@ -320,11 +317,6 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 		st := &m.status.Stream
 		previous := st.Samples
 		st.WriteReport.Add(report)
-		for id, n := range conflicts {
-			stats := m.liveStats[id]
-			stats.Conflicts += n
-			m.liveStats[id] = stats
-		}
 		st.LastReceived = last.In(sac.China).Format("2006-01-02 15:04:05.000000000")
 		for id, n := range adjusted {
 			counts.Adjusted += n

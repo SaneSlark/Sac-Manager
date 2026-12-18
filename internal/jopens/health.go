@@ -287,23 +287,21 @@ func (m *Manager) rollCounters(now time.Time) {
 			row.Adjusted = 0
 			row.Gaps = 0
 			row.Overlaps = 0
-			row.Conflicts = 0
 			stats[id] = row
 		}
 	}
 }
 
 type ChannelStats struct {
-	Conflicts int64 `json:"conflicts"`
-	Adjusted  int   `json:"adjusted"`
-	Gaps      int64 `json:"gap_samples"`
-	Overlaps  int64 `json:"overlap_samples"`
-	next      time.Time
-	Rate      int    `json:"rate"`
-	Samples   int64  `json:"samples"`
-	Latest    string `json:"latest"`
-	Written   string `json:"written"`
-	Error     string `json:"error,omitempty"`
+	Adjusted int   `json:"adjusted"`
+	Gaps     int64 `json:"gap_samples"`
+	Overlaps int64 `json:"overlap_samples"`
+	next     time.Time
+	Rate     int    `json:"rate"`
+	Samples  int64  `json:"samples"`
+	Latest   string `json:"latest"`
+	Written  string `json:"written"`
+	Error    string `json:"error,omitempty"`
 }
 
 func (s *ChannelStats) noteLive(f wave.Frame, when string) {

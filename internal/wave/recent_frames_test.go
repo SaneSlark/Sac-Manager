@@ -33,10 +33,11 @@ func cachedRAWPacket(stamp time.Time, value int) []byte {
 }
 
 func TestCollectorResizesFrameCacheDuringQoS0Acquisition(t *testing.T) {
-	collector, _, _ := openQoS0TestCollector(t, t.TempDir())
+	collector, _, root := openQoS0TestCollector(t, t.TempDir())
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- collector.Run(ctx) }()
+	// Run the live writer without the minute report resetting written.
+	go func() { done <- collector.runLive(ctx, root) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -97,7 +98,7 @@ func TestPeriodicAuditFindsSilentGapInPreviouslyWrittenSAC(t *testing.T) {
 	data := newSegment()
 	for i := range 4 {
 		payload := cachedRAWPacket(start.Add(time.Duration(i*384)*time.Millisecond), i*1000)
-		frames, err := Decode(station, payload, "collector", "")
+		frames, err := Decode(station, payload, "")
 		if err != nil || len(frames) != 1 {
 			t.Fatalf("fixture frame %d: %v", i, err)
 		}
@@ -180,7 +181,7 @@ func TestRecentFrameCacheEvictsOriginalPayloadAndAllIndexes(t *testing.T) {
 	// One frame spans two UTC-hour files.
 	start := time.Date(2026, 12, 11, 3, 59, 59, 900_000_000, time.UTC)
 	first := cachedRAWPacket(start, 100)
-	frames, err := Decode(station, first, "collector", "")
+	frames, err := Decode(station, first, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +193,7 @@ func TestRecentFrameCacheEvictsOriginalPayloadAndAllIndexes(t *testing.T) {
 	cache.cap = cache.bytes
 	nextStation := Station{"0", "0", "180101AC"}
 	second := cachedRAWPacket(start.Add(time.Second), 200)
-	nextFrames, err := Decode(nextStation, second, "collector", "")
+	nextFrames, err := Decode(nextStation, second, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +224,7 @@ func TestRecentCacheReplaysReceivedFramesThroughSACWriter(t *testing.T) {
 				t.Helper()
 				stamp := start.Add(time.Duration(frame*384) * time.Millisecond)
 				raw := cachedRAWPacket(stamp, sample)
-				frames, err := Decode(station, raw, "collector", "")
+				frames, err := Decode(station, raw, "")
 				if err != nil || len(frames) != 1 || !frames[0].Start.Equal(stamp) {
 					t.Fatalf("wrong fixture for frame %d: %v", frame, err)
 				}

@@ -91,11 +91,11 @@ func TestFrameCoverageDistinguishesReceiveFromDecodeAndWrite(t *testing.T) {
 	var history frameHistory
 	start := qos0TestStart()
 	d := &ingestDiagnostics{wireFrames: make(chan wireFrame, 2), frameSpans: make(chan frameSpan, 4)}
-	topic := "ide/AA/F00A/180101AB/U"
+	topic := "AA/F00A/180101AB/U"
 	payload := raw24Packet(start)
 	d.notePacket(topic, payload, false)
 	clear(payload)
-	history.addWire(<-d.wireFrames, "collector")
+	history.addWire(<-d.wireFrames)
 	station, _ := Address(topic)
 	hour, index, _ := sampleGrid(start, 250)
 	key := Key{hour.Unix(), station.identity(), "EHZ", 250}
@@ -104,7 +104,7 @@ func TestFrameCoverageDistinguishesReceiveFromDecodeAndWrite(t *testing.T) {
 		t.Fatalf("coverage after rejected admission = %v", actual)
 	}
 	d.notePacket(topic, raw24Packet(start), true)
-	history.addWire(<-d.wireFrames, "collector")
+	history.addWire(<-d.wireFrames)
 	frame := Frame{Station: station, Channel: key.Channel, Start: start, Rate: key.Rate, Samples: make([]int32, 384)}
 	d.noteDecoded([]Frame{frame})
 	history.add(<-d.frameSpans)

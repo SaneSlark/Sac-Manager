@@ -15,23 +15,15 @@ const ingestStatsSchema = `CREATE TABLE IF NOT EXISTS wave_ingest_stats(minute I
  queue_bytes INTEGER NOT NULL DEFAULT 0,push_max_ms INTEGER NOT NULL DEFAULT 0,push_wait_ms INTEGER NOT NULL DEFAULT 0);`
 
 const schema = `
-CREATE TABLE IF NOT EXISTS wave_station_times(project TEXT,node TEXT,seen_ns INTEGER NOT NULL,sample_ns INTEGER NOT NULL,
- PRIMARY KEY(project,node));
-CREATE TABLE IF NOT EXISTS wave_stations(project TEXT,node TEXT,network TEXT,station_group TEXT,last_seen INTEGER,last_sample INTEGER DEFAULT 0,
+CREATE TABLE IF NOT EXISTS wave_stations(project TEXT,node TEXT,network TEXT,station_group TEXT,seen_ns INTEGER NOT NULL,sample_ns INTEGER NOT NULL,
  frames INTEGER DEFAULT 0, PRIMARY KEY(project,node));
 CREATE TABLE IF NOT EXISTS wave_hours(project TEXT,hour INTEGER,node TEXT,channel TEXT,rate INTEGER,network TEXT,station_group TEXT,
- pending_since INTEGER DEFAULT 0,arrived INTEGER DEFAULT 0, retry_after INTEGER DEFAULT 0,
- relative TEXT DEFAULT '',sha TEXT DEFAULT '',mask BLOB,total INTEGER,missing INTEGER,unlocked INTEGER DEFAULT 0,
- duplicates INTEGER DEFAULT 0,conflicts INTEGER DEFAULT 0,correction_ns INTEGER DEFAULT 0, published INTEGER DEFAULT 0,error TEXT DEFAULT '',
- applied_batch INTEGER NOT NULL DEFAULT 0, retain_history INTEGER NOT NULL DEFAULT 0,
+ arrived INTEGER DEFAULT 0,relative TEXT DEFAULT '',total INTEGER,missing INTEGER,correction_ns INTEGER DEFAULT 0,published INTEGER DEFAULT 0,
  PRIMARY KEY(project,hour,node,channel,rate));
-CREATE INDEX IF NOT EXISTS wave_hours_due ON wave_hours(project,pending_since,hour,arrived);
 CREATE INDEX IF NOT EXISTS wave_hours_filter ON wave_hours(project,hour DESC,node);
 CREATE INDEX IF NOT EXISTS wave_hours_station_rate ON wave_hours(project,node,hour DESC,rate);
 CREATE INDEX IF NOT EXISTS wave_hours_file ON wave_hours(project,relative);
-CREATE TABLE IF NOT EXISTS wave_raw_pending(project TEXT NOT NULL,digest TEXT NOT NULL,topic TEXT NOT NULL,payload BLOB NOT NULL,received INTEGER NOT NULL,raw_offset INTEGER NOT NULL DEFAULT 0,raw_count INTEGER NOT NULL DEFAULT 0,payload_file TEXT NOT NULL DEFAULT '',PRIMARY KEY(project,digest));
-CREATE INDEX IF NOT EXISTS wave_raw_pending_payload_file ON wave_raw_pending(payload_file) WHERE payload_file<>'';
-CREATE TABLE IF NOT EXISTS wave_cleanup(relative TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS wave_raw_pending(project TEXT NOT NULL,digest TEXT NOT NULL,topic TEXT NOT NULL,payload BLOB NOT NULL,received INTEGER NOT NULL,PRIMARY KEY(project,digest));
 ` + ingestStatsSchema + `
 CREATE TABLE IF NOT EXISTS wave_frame_cache_stats(minute INTEGER PRIMARY KEY,bytes INTEGER NOT NULL,
  capacity_bytes INTEGER NOT NULL,packets INTEGER NOT NULL,span_seconds INTEGER NOT NULL,
@@ -56,7 +48,6 @@ CREATE TABLE IF NOT EXISTS sac_archive_cleanup(
  hour INTEGER NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(target_root,target_relative));
 CREATE INDEX IF NOT EXISTS sac_archive_cleanup_target ON sac_archive_cleanup(target_root);
-CREATE TABLE IF NOT EXISTS sac_archive_roots(root TEXT PRIMARY KEY, marker TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sac_archive_volumes(root TEXT PRIMARY KEY, identity TEXT NOT NULL);`
 
 type batch struct {
@@ -163,28 +154,18 @@ func (s *segment) addPart(station Station, p Part) {
 	}
 }
 
-// Keep legacy seconds for existing readers. Exact timestamps share the same transaction.
 func (a *Archive) writeStations(ctx context.Context, tx *sql.Tx, data *segment) error {
 	stations, err := tx.PrepareContext(ctx, `INSERT INTO wave_stations VALUES(?,?,?,?,?,?,?) ON CONFLICT(project,node) DO UPDATE SET
-		network=CASE WHEN excluded.last_seen>=last_seen THEN excluded.network ELSE network END,
-		station_group=CASE WHEN excluded.last_seen>=last_seen THEN excluded.station_group ELSE station_group END,
-		last_seen=max(last_seen,excluded.last_seen),last_sample=max(last_sample,excluded.last_sample),frames=frames+excluded.frames`)
+		network=CASE WHEN excluded.seen_ns>=seen_ns THEN excluded.network ELSE network END,
+		station_group=CASE WHEN excluded.seen_ns>=seen_ns THEN excluded.station_group ELSE station_group END,
+		seen_ns=max(seen_ns,excluded.seen_ns),sample_ns=max(sample_ns,excluded.sample_ns),frames=frames+excluded.frames`)
 	if err != nil {
 		return err
 	}
 	defer stations.Close()
-	precise, err := tx.PrepareContext(ctx, `INSERT INTO wave_station_times VALUES(?,?,?,?) ON CONFLICT(project,node) DO UPDATE SET
-    seen_ns=max(seen_ns,excluded.seen_ns),sample_ns=max(sample_ns,excluded.sample_ns)`)
-	if err != nil {
-		return err
-	}
-	defer precise.Close()
 	for identity, seen := range data.Nodes {
-		if _, err := precise.ExecContext(ctx, a.project, identity, seen.SeenNS, seen.SampleNS); err != nil {
-			return err
-		}
 		station := seen.Station
-		if _, err := stations.ExecContext(ctx, a.project, identity, station.Network, station.Group, seen.SeenNS/int64(time.Second), seen.SampleNS/int64(time.Second), seen.Frames); err != nil {
+		if _, err := stations.ExecContext(ctx, a.project, identity, station.Network, station.Group, seen.SeenNS, seen.SampleNS, seen.Frames); err != nil {
 			return err
 		}
 	}

@@ -28,19 +28,14 @@ func (s *Server) storageRoutes(api *gin.RouterGroup, client mqttStatus) {
 			failed(c, err)
 			return
 		}
-		if err := s.readDB().QueryRowContext(ctx, `SELECT COUNT(*),MIN(hour) FROM (
-			SELECT hour FROM wave_direct_hours WHERE project=?1 AND finalized=0 AND hour<?2
-			UNION ALL
-			SELECT h.hour FROM wave_hours h WHERE h.project=?1 AND h.pending_since>0 AND h.hour<?2
-			AND NOT EXISTS (SELECT 1 FROM wave_direct_hours d WHERE d.project=h.project AND d.hour=h.hour
-				AND (d.relative=h.relative OR d.archive_relative=h.relative))
-		)`, s.cfg.Direct.Project, time.Now().UTC().Truncate(time.Hour).Unix()).Scan(&pending, &oldest); err != nil {
+		if err := s.readDB().QueryRowContext(ctx, `SELECT COUNT(*),MIN(hour) FROM wave_direct_hours
+			WHERE project=? AND finalized=0 AND hour<?`, s.cfg.Direct.Project, time.Now().UTC().Truncate(time.Hour).Unix()).Scan(&pending, &oldest); err != nil {
 			failed(c, err)
 			return
 		}
 		status, err := os.Stat(s.cfg.Storage)
 		capacity, available, capacityErr := diskSpace(s.cfg.Storage)
-		result := gin.H{"path": s.cfg.Storage, "accessible": err == nil && status.IsDir(), "indexed_bytes": bytes, "files": files, "mqtt_broker": s.mqttBroker, "mqtt_connected": client != nil && client.Subscribed(), "mqtt_transport_connected": client != nil && client.IsConnectionOpen()}
+		result := gin.H{"path": s.cfg.Storage, "accessible": err == nil && status.IsDir(), "indexed_bytes": bytes, "files": files, "mqtt_broker": s.brokerAddress(), "mqtt_connected": client != nil && client.Subscribed(), "mqtt_transport_connected": client != nil && client.IsConnectionOpen()}
 		if capacityErr == nil {
 			result["capacity"] = capacity
 			result["available"] = available
@@ -62,8 +57,8 @@ func (s *Server) storageRoutes(api *gin.RouterGroup, client mqttStatus) {
 		}
 		result["archive_targets"] = s.archiveTargets()
 		result["archive_targets_pending"] = s.archiveTargetsPending()
-		result["archive_late_window"] = s.cfg.Direct.ArchiveLateWindow.String()
-		result["mqtt_max_past"] = s.cfg.Direct.MaxPast.String()
+		result["archivetime"] = config.DurationText(s.runtimeConfig().Direct.ArchiveLateWindow)
+		result["mqtt_max_past"] = config.DurationText(s.runtimeConfig().Direct.MaxPast)
 		c.JSON(200, result)
 	})
 }
@@ -189,7 +184,7 @@ func (s *Server) runArchives(ctx context.Context, collector *wave.Collector) {
 					select {
 					case <-planCtx.Done():
 						return
-					case <-time.After(time.Minute):
+					case <-time.After(10 * time.Minute):
 					}
 				}
 			})
@@ -315,7 +310,7 @@ func runArchiveRound(ctx, batchCtx context.Context, collector *wave.Collector, p
 
 func (s *Server) loadArchiveCounts(ctx context.Context, plan *archivePlan) error {
 	targets := plan.targets
-	backlogs, err := wave.ArchiveBacklogs(ctx, s.readDB(), s.cfg.Direct.Project, wave.ArchiveCutoff(time.Now(), s.cfg.Direct.ArchiveLateWindow), len(targets))
+	backlogs, err := wave.ArchiveBacklogs(ctx, s.readDB(), s.cfg.Direct.Project, wave.ArchiveCutoff(time.Now(), s.runtimeConfig().Direct.ArchiveLateWindow), len(targets))
 	if err != nil {
 		return err
 	}

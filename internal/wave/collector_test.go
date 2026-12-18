@@ -28,7 +28,7 @@ func TestCollectorAcknowledgesDurablePacketAndWritesDirectSAC(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", storage, "collector", "", nil, 24*time.Hour, time.Minute, 1<<30)
+	collector, err := NewCollector(db, "field", storage, nil, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestCollectorAcknowledgesDurablePacketAndWritesDirectSAC(t *testing.T) {
 	}
 
 	var sampleNS, seenNS int64
-	if err := db.QueryRow("SELECT sample_ns,seen_ns FROM wave_station_times").Scan(&sampleNS, &seenNS); err != nil ||
+	if err := db.QueryRow("SELECT sample_ns,seen_ns FROM wave_stations").Scan(&sampleNS, &seenNS); err != nil ||
 		sampleNS != start.Add(383*4*time.Millisecond).UnixNano() || seenNS < start.UnixNano() {
 		t.Fatal("station timestamps", sampleNS, seenNS, err)
 	}
@@ -102,7 +102,7 @@ func TestUnknownRawLayoutContinuesLiveWritesAndReplaysAfterConfiguration(t *test
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute, 1<<30)
+	collector, err := NewCollector(db, "field", dir, nil, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestUnknownRawLayoutContinuesLiveWritesAndReplaysAfterConfiguration(t *test
 		}
 	}
 	check(1, 1)
-	configured, err := NewCollector(db, "field", dir, "collector", "", map[string]string{"AA/F00A/180101AB": "blocked"}, 24*time.Hour, time.Minute, 1<<30)
+	configured, err := NewCollector(db, "field", dir, map[string]string{"AA/F00A/180101AB": "blocked"}, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestCollectorAcknowledgesOnlySavedDeferredRawPackets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute, 1<<20)
+	collector, err := NewCollector(db, "field", dir, nil, 24*time.Hour, time.Minute, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,7 @@ func TestFailedSACWriteKeepsTheCollectorRunningAndUnacknowledged(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute, 1<<30)
+	collector, err := NewCollector(db, "field", dir, nil, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +294,7 @@ func TestCollectorWritesRealtimeBeforeQueuedBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", dir, "collector", "", nil, 24*time.Hour, time.Minute, 1<<30)
+	collector, err := NewCollector(db, "field", dir, nil, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +374,7 @@ func TestQueueDrainsAfterArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", storage, "collector", "", nil, 24*time.Hour, time.Minute, 1<<30)
+	collector, err := NewCollector(db, "field", storage, nil, 24*time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,11 +486,7 @@ func TestEmptyPayloadStationDetail(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE wave_ingest_station_stats(minute INTEGER,station TEXT,stale INTEGER,invalid INTEGER,detail TEXT,PRIMARY KEY(minute,station));
-		INSERT INTO wave_ingest_station_stats VALUES(60,'old',1,0,'old')`); err != nil {
-		t.Fatal(err)
-	}
-	c, err := NewCollector(db, "field", dir, "collector", "", nil, time.Hour, time.Minute, 1<<20)
+	c, err := NewCollector(db, "field", dir, nil, time.Hour, time.Minute, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,10 +500,10 @@ func TestEmptyPayloadStationDetail(t *testing.T) {
 		t.Fatal("empty publish counted as waveform or queue loss")
 	}
 	c.persistReport(c.takeReport(time.Unix(120, 0)))
-	var count, old int
+	var count int
 	var detail string
-	if err := db.QueryRow(`SELECT empty_payload,detail,(SELECT empty_payload FROM wave_ingest_station_stats WHERE station='old') FROM wave_ingest_station_stats WHERE station='0/0/19010047'`).Scan(&count, &detail, &old); err != nil || count != 72 || old != 0 || !strings.Contains(detail, "0 字节") || len(c.takeDrops()) != 0 {
-		t.Fatal(err, count, old, detail)
+	if err := db.QueryRow(`SELECT empty_payload,detail FROM wave_ingest_station_stats WHERE station='0/0/19010047'`).Scan(&count, &detail); err != nil || count != 72 || !strings.Contains(detail, "0 字节") || len(c.takeDrops()) != 0 {
+		t.Fatal(err, count, detail)
 	}
 }
 
@@ -522,7 +518,7 @@ func TestReportPersistsIngestStats(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	collector, err := NewCollector(db, "field", storage, "collector", "", nil, 24*time.Hour, time.Minute, 512<<20)
+	collector, err := NewCollector(db, "field", storage, nil, 24*time.Hour, time.Minute, 512<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

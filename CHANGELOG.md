@@ -2,6 +2,33 @@
 
 按时间倒序记录功能、修复和升级注意事项。日期使用北京时间。
 
+## 2026-12-18
+
+### [v1.1.0](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.1.0)
+
+**请全新部署。** v1.1.0 移除了旧设备协议、旧数据库和旧归档的兼容逻辑。请先保留 v1.0.2 的程序、配置、数据库和历史 SAC 文件，为新版创建独立的配置目录、空数据库、缓冲目录和归档目录。不要直接覆盖旧实例或复用旧数据卷。
+
+#### 配置与管理台
+
+- 首次启动可自动生成配置。填全 `webadmin.username` 和 `webadmin.password` 后可直接登录。缺少任一项时，从启动日志获取临时密码，首次登录必须改密。移除 `must_change`。
+- 管理台和 YAML 都支持在线调整设置。增加 MQTT 连接测试、保存失败回退、并发修改检查及上一份有效配置恢复。
+- 默认数据库文件为 `manager.db`。`MemoryCache` 默认 1024 MiB。归档等待期 `archivetime`、迟到接收时限 `max_past` 和允许超前时长 `max_future` 默认分别为 `24h`、`720h` 和 `5m`。时间显示和保存使用单一单位。
+
+#### 采集与归档
+
+- MQTT 三分量按协议映射为 `EHZ`、`EHN`、`EHE`，移除通道映射下拉框。
+- 保留 JOPENS 实时采集、定时采集与手动补采。调整补采时间选择框，移除本小时冲突通道筛选和冲突点次统计。
+- 采集生成的 SAC 文件封存后自动入库。后台分批核对已删除的文件，降低空闲轮询频率。移除外部 SAC 导入及管理台备份与恢复入口。
+- Windows 和 Linux 将缓冲目录与存储卷的绑定信息写入 SQLite，取消 `.sac-buffer-id`。同库在线切换缓冲目录时逐块核对文件内容，防止误用大小相同的旧副本。
+
+#### 下载与部署
+
+提供 Windows amd64、Linux amd64 和 arm64 程序，以及 Linux amd64 Docker 离线镜像。下载后可用 `SHA256SUMS` 核对文件。详见 [v1.1.0 部署与配置说明](https://github.com/SaneSlark/Sac-Manager/blob/v1.1.0/README.md)。
+
+```sh
+docker pull ghcr.io/saneslark/sac-manager:v1.1.0
+```
+
 ## 2026-12-16
 
 ### [v1.0.2](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.0.2)

@@ -2,6 +2,7 @@ package wave
 
 import (
 	"encoding/base64"
+	"math"
 	"testing"
 	"time"
 )
@@ -47,7 +48,7 @@ func TestDecodeCapturedMiniSEEDPackets(t *testing.T) {
 			if !ok {
 				t.Fatalf("invalid test topic %s", tc.topic)
 			}
-			frames, err := Decode(station, packet, "collector", "")
+			frames, err := Decode(station, packet, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -63,9 +64,69 @@ func TestDecodeCapturedMiniSEEDPackets(t *testing.T) {
 			}
 			corrupted := append([]byte(nil), packet...)
 			corrupted[20] ^= 1
-			if _, err := Decode(station, corrupted, "collector", ""); err == nil {
+			if _, err := Decode(station, corrupted, ""); err == nil {
 				t.Fatal("corrupted packet was accepted")
 			}
 		})
+	}
+}
+
+func TestMiniSEEDChannelMapping(t *testing.T) {
+	body := make([]byte, 44)
+	little.PutUint16(body[8:], 2026)
+	little.PutUint16(body[10:], 1)
+	little.PutUint64(body[16:], math.Float64bits(1000))
+	for code, want := range [...]string{"EHZ", "EHN", "EHE", ""} {
+		body[43] = byte(code)
+		_, _, got, err := miniSEEDPosition(body)
+		if got != want || (err != nil) != (want == "") {
+			t.Fatalf("code %d: got %q, %v, want %q", code, got, err, want)
+		}
+	}
+}
+
+func TestRawAutomaticLayout(t *testing.T) {
+	for _, channels := range []int{2, 3} {
+		for _, order := range []string{"blocked", "interleaved"} {
+			b := raw24Packet(time.Now().UTC())[8:]
+			b[8] = byte(1<<channels - 1)
+			n := 384 / channels
+			for ch := 0; ch < channels; ch++ {
+				for i := 0; i < n; i++ {
+					pos := ch*n + i
+					if order == "interleaved" {
+						pos = i*channels + ch
+					}
+					v := int32((ch-1)*10000 + i)
+					j := 12 + 3*pos
+					b[j], b[j+1], b[j+2] = byte(v), byte(v>>8), byte(v>>16)
+				}
+			}
+			frames, err := decodeRaw(Station{}, b, "")
+			if err != nil || len(frames) != channels {
+				t.Fatal(order, channels, err)
+			}
+			for ch, f := range frames {
+				if want := [3]string{"EHZ", "EHN", "EHE"}[ch]; f.Channel != want {
+					t.Fatalf("%s channel %d: got %s, want %s", order, ch, f.Channel, want)
+				}
+				if len(f.Samples) != n {
+					t.Fatal("wrong sample count")
+				}
+				for i, v := range f.Samples {
+					if v != int32((ch-1)*10000+i) {
+						t.Fatal(order, ch, i, v)
+					}
+				}
+			}
+		}
+	}
+	b := raw24Packet(time.Now().UTC())[8:]
+	b[8] = 3
+	if _, err := decodeRaw(Station{}, b, ""); err != errRawLayout {
+		t.Fatal("ambiguous packet should be deferred")
+	}
+	if _, err := decodeRaw(Station{}, b, "blocked"); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -25,7 +25,7 @@ func integrityManager(t *testing.T) *Manager {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	c, err := wave.NewCollector(db, "field", path, "collector", "", nil, 24*time.Hour, time.Minute, 1<<20)
+	c, err := wave.NewCollector(db, "field", path, nil, 24*time.Hour, time.Minute, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

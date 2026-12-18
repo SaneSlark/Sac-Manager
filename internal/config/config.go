@@ -2,9 +2,11 @@ package config
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -60,8 +62,16 @@ func ValidMQTTBroker(address string) bool {
 }
 
 type AdminAuth struct {
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
+	TemporaryPassword string `yaml:"-" json:"-"`
+	Username          string `yaml:"username"`
+	Password          string `yaml:"password"`
+}
+
+func (a AdminAuth) LoginPassword() string {
+	if a.TemporaryPassword != "" {
+		return a.TemporaryPassword
+	}
+	return a.Password
 }
 
 const (
@@ -77,7 +87,7 @@ func (size FrameCacheMiB) Valid() bool {
 
 func (size *FrameCacheMiB) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind != yaml.ScalarNode || node.ShortTag() != "!!int" {
-		return errors.New("frame_cache_mib must be an integer")
+		return errors.New("MemoryCache must be an integer")
 	}
 	var value int64
 	if err := node.Decode(&value); err != nil {
@@ -95,7 +105,7 @@ type Server struct {
 	ArchiveTargets []ArchiveTarget `yaml:"archive_targets,omitempty"`
 	ConfigPath     string          `yaml:"-"`
 	OnlineFor      time.Duration   `yaml:"online"`
-	FrameCacheMiB  FrameCacheMiB   `yaml:"frame_cache_mib"`
+	FrameCacheMiB  FrameCacheMiB   `yaml:"MemoryCache"`
 	Admin          AdminAuth       `yaml:"webadmin"`
 	Direct         *Direct         `yaml:"direct"`
 }
@@ -154,10 +164,8 @@ type Direct struct {
 	Project           string            `yaml:"project"`
 	Topics            []string          `yaml:"topics"`
 	QoS               *byte             `yaml:"qos,omitempty"`
-	ChannelMapping    string            `yaml:"channel_mapping"`
-	RawLayout         string            `yaml:"raw_layout"`
-	RawLayouts        map[string]string `yaml:"raw_layouts"`
-	ArchiveLateWindow time.Duration     `yaml:"archive_late_window,omitempty"`
+	RawLayouts        map[string]string `yaml:"raw_layouts,omitempty"`
+	ArchiveLateWindow time.Duration     `yaml:"archivetime,omitempty"`
 	MaxPast           time.Duration     `yaml:"max_past"`
 	MaxFuture         time.Duration     `yaml:"max_future"`
 }
@@ -171,15 +179,12 @@ func (d *Direct) SubscriptionQoS() byte {
 
 var stationTopicAddress = regexp.MustCompile(`^[0-9A-Fa-f]{1,2}/[0-9A-Fa-f]{1,4}/[0-9A-Fa-f]{1,8}$`)
 
-func read(path string, dest any) (func(string) string, error) {
+func read(path string, data []byte, dest any) (func(string) string, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
+
 	parser := yaml.NewDecoder(bytes.NewReader(data))
 	parser.KnownFields(true)
 	if err := parser.Decode(dest); err != nil {
@@ -202,12 +207,20 @@ func read(path string, dest any) (func(string) string, error) {
 }
 
 func LoadServer(path string) (Server, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Server{}, err
+	}
+	return ParseServer(path, data)
+}
+
+func ParseServer(path string, data []byte) (Server, error) {
 	cfg := Server{ID: "center", Listen: "127.0.0.1:8080", OnlineFor: time.Minute, FrameCacheMiB: DefaultFrameCacheMiB}
 	configPath, err := filepath.Abs(path)
 	if err != nil {
 		return cfg, err
 	}
-	resolve, err := read(configPath, &cfg)
+	resolve, err := read(configPath, data, &cfg)
 	if err != nil {
 		return cfg, err
 	}
@@ -216,10 +229,14 @@ func LoadServer(path string) (Server, error) {
 		return cfg, errors.New("database, storage, positive online and direct MQTT collection are required")
 	}
 	if !cfg.FrameCacheMiB.Valid() {
-		return cfg, fmt.Errorf("frame_cache_mib must be an integer from 1 to %d", maxFrameCacheMiB)
+		return cfg, fmt.Errorf("MemoryCache must be an integer from 1 to %d", maxFrameCacheMiB)
 	}
-	if cfg.Admin.Username == "" || cfg.Admin.Password == "" {
-		return cfg, errors.New("webadmin.username and webadmin.password are required")
+	if strings.TrimSpace(cfg.Admin.Username) == "" || strings.TrimSpace(cfg.Admin.Password) == "" {
+		if strings.TrimSpace(cfg.Admin.Username) == "" {
+			cfg.Admin.Username = "admin"
+		}
+		cfg.Admin.Password = ""
+		cfg.Admin.TemporaryPassword = rand.Text()
 	}
 	if strings.Contains(cfg.Admin.Username, ":") {
 		return cfg, errors.New("webadmin.username cannot contain ':'")
@@ -233,17 +250,31 @@ func LoadServer(path string) (Server, error) {
 	if direct.SubscriptionQoS() > 1 {
 		return cfg, errors.New("direct.qos must be 0 or 1")
 	}
-	if !ValidMQTTBroker(direct.MQTT.Broker) {
+	if !protocol.ValidName(cfg.ID) || strings.TrimSpace(cfg.Listen) == "" {
+		return cfg, errors.New("invalid server id or listen address")
+	}
+	_, port, splitErr := net.SplitHostPort(cfg.Listen)
+	number, portErr := strconv.ParseUint(port, 10, 16)
+	if splitErr != nil || portErr != nil || number == 0 {
+		return cfg, errors.New("监听地址应为 host:port，端口范围为 1–65535")
+	}
+	if direct.MQTT.Broker != "" && !ValidMQTTBroker(direct.MQTT.Broker) {
 		return cfg, errors.New("invalid direct.mqtt.broker address or transport")
 	}
 	if direct.Project == "" {
 		direct.Project = "Default"
 	}
+	if !protocol.ValidName(direct.Project) {
+		return cfg, errors.New("invalid direct MQTT project")
+	}
+	if len(direct.Topics) > 64 {
+		return cfg, errors.New("at most 64 MQTT topics are allowed")
+	}
 	if len(direct.Topics) == 0 {
 		direct.Topics = []string{"+/+/+/U"}
 	}
 	for _, topic := range direct.Topics {
-		if !protocol.ValidMQTTFilter(topic) {
+		if len(topic) > 256 || !protocol.ValidMQTTFilter(topic) {
 			return cfg, fmt.Errorf("invalid MQTT topic filter %q", topic)
 		}
 	}
@@ -254,19 +285,10 @@ func LoadServer(path string) (Server, error) {
 		direct.MaxFuture = 5 * time.Minute
 	}
 	if direct.ArchiveLateWindow == 0 {
-		direct.ArchiveLateWindow = direct.MaxPast
+		direct.ArchiveLateWindow = 24 * time.Hour
 	}
 	if direct.ArchiveLateWindow < time.Hour || direct.MaxPast < time.Hour || direct.MaxFuture < 0 {
 		return cfg, errors.New("invalid direct collection time windows")
-	}
-	if direct.ChannelMapping == "" {
-		direct.ChannelMapping = "collector"
-	}
-	if direct.ChannelMapping != "collector" && direct.ChannelMapping != "protocol" {
-		return cfg, errors.New("direct.channel_mapping must be collector or protocol")
-	}
-	if direct.RawLayout != "" && direct.RawLayout != "blocked" && direct.RawLayout != "interleaved" {
-		return cfg, errors.New("direct.raw_layout must be blocked or interleaved")
 	}
 	layouts := make(map[string]string, len(direct.RawLayouts))
 	for address, layout := range direct.RawLayouts {
@@ -280,43 +302,132 @@ func LoadServer(path string) (Server, error) {
 		layouts[address] = layout
 	}
 	direct.RawLayouts = layouts
-	if direct.MQTT.Username == "" || direct.MQTT.Password == "" {
+	if direct.MQTT.Broker != "" && (direct.MQTT.Username == "" || direct.MQTT.Password == "") {
 		return cfg, errors.New("direct.mqtt.username and direct.mqtt.password are required")
 	}
 	return cfg, nil
 }
 
+// DurationText uses the largest whole unit without rounding the configured time.
+func DurationText(d time.Duration) string {
+	switch {
+	case d == 0:
+		return "0s"
+	case d%time.Hour == 0:
+		return strconv.FormatInt(int64(d/time.Hour), 10) + "h"
+	case d%time.Minute == 0:
+		return strconv.FormatInt(int64(d/time.Minute), 10) + "m"
+	case d%time.Second == 0:
+		return strconv.FormatInt(int64(d/time.Second), 10) + "s"
+	default:
+		return strings.TrimRight(fmt.Sprintf("%d.%09d", d/time.Second, d%time.Second), "0") + "s"
+	}
+}
+
+func setDurations(root, direct *yaml.Node, cfg Server) error {
+	if err := setScalar(root, "online", DurationText(cfg.OnlineFor)); err != nil {
+		return err
+	}
+	for key, d := range map[string]time.Duration{
+		"archivetime": cfg.Direct.ArchiveLateWindow,
+		"max_past":    cfg.Direct.MaxPast,
+		"max_future":  cfg.Direct.MaxFuture,
+	} {
+		if err := setScalar(direct, key, DurationText(d)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Initialize creates a private configuration only on first use.
+func Initialize(path string, docker bool) (Server, string, error) {
+	cfg, err := LoadServer(path)
+	if !os.IsNotExist(err) {
+		return cfg, cfg.Admin.TemporaryPassword, err
+	}
+	cfg = Server{
+		ID: "SacManager", Listen: "127.0.0.1:8080",
+		Database: "../data/manager.db", Storage: "../storage",
+		OnlineFor: time.Minute, FrameCacheMiB: DefaultFrameCacheMiB,
+		Admin: AdminAuth{Username: "admin"},
+		Direct: &Direct{
+			Project: "Default", Topics: []string{"+/+/+/U"},
+			MaxPast: 720 * time.Hour, MaxFuture: 5 * time.Minute, ArchiveLateWindow: 24 * time.Hour,
+		},
+	}
+	if docker {
+		cfg.Listen = "0.0.0.0:8080"
+		cfg.Database = "/data/manager.db"
+		cfg.Storage = "/storage"
+	}
+	var root yaml.Node
+	if err := root.Encode(cfg); err != nil {
+		return Server{}, "", err
+	}
+	if err := setDurations(&root, mappingValue(&root, "direct"), cfg); err != nil {
+		return Server{}, "", err
+	}
+	data, err := yaml.Marshal(&root)
+	if err != nil {
+		return Server{}, "", err
+	}
+	if err = os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+		return Server{}, "", err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return Server{}, "", err
+	}
+	_, err = f.Write(data)
+	err = errors.Join(err, f.Close())
+	if err != nil {
+		os.Remove(path)
+		return Server{}, "", err
+	}
+	cfg, err = LoadServer(path)
+	return cfg, cfg.Admin.TemporaryPassword, err
+}
+
 func SaveSystemSettings(cfg Server) error {
-	if cfg.ConfigPath == "" || cfg.Direct == nil {
-		return errors.New("server config path and direct MQTT settings are required")
-	}
-	if !cfg.FrameCacheMiB.Valid() {
-		return fmt.Errorf("frame_cache_mib must be an integer from 1 to %d", maxFrameCacheMiB)
-	}
-	data, err := os.ReadFile(cfg.ConfigPath)
+	data, err := RenderSettings(cfg)
 	if err != nil {
 		return err
 	}
+	return WriteSettings(cfg.ConfigPath, data)
+}
+
+func RenderSettings(cfg Server) ([]byte, error) {
+	if cfg.ConfigPath == "" || cfg.Direct == nil {
+		return nil, errors.New("server config path and direct MQTT settings are required")
+	}
+	if !cfg.FrameCacheMiB.Valid() {
+		return nil, fmt.Errorf("MemoryCache must be an integer from 1 to %d", maxFrameCacheMiB)
+	}
+	data, err := os.ReadFile(cfg.ConfigPath)
+	if err != nil {
+		return nil, err
+	}
 	var document yaml.Node
 	if err := yaml.Unmarshal(data, &document); err != nil {
-		return fmt.Errorf("%s: %w", cfg.ConfigPath, err)
+		return nil, fmt.Errorf("%s: %w", cfg.ConfigPath, err)
 	}
 	if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
-		return errors.New("server config must contain a YAML mapping")
+		return nil, errors.New("server config must contain a YAML mapping")
 	}
 	root := document.Content[0]
 	if err := setScalar(root, "storage", cfg.Storage); err != nil {
-		return err
+		return nil, err
 	}
-	if cfg.FrameCacheMiB != DefaultFrameCacheMiB || mappingValue(root, "frame_cache_mib") != nil {
-		if err := setScalar(root, "frame_cache_mib", cfg.FrameCacheMiB); err != nil {
-			return err
+	if cfg.FrameCacheMiB != DefaultFrameCacheMiB || mappingValue(root, "MemoryCache") != nil {
+		if err := setScalar(root, "MemoryCache", cfg.FrameCacheMiB); err != nil {
+			return nil, err
 		}
 	}
 	if len(cfg.ArchiveTargets) != 0 || mappingValue(root, "archive_targets") != nil {
 		var targets yaml.Node
 		if err := targets.Encode(cfg.ArchiveTargets); err != nil {
-			return err
+			return nil, err
 		}
 		if existing := mappingValue(root, "archive_targets"); existing != nil {
 			*existing = targets
@@ -326,11 +437,50 @@ func SaveSystemSettings(cfg Server) error {
 	}
 	direct, err := ensureMapping(root, "direct")
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if node := mappingValue(root, "webadmin"); node != nil && node.Tag == "!!null" {
+		*node = yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	}
+	admin, err := ensureMapping(root, "webadmin")
+	if err != nil {
+		return nil, err
+	}
+	for key, value := range map[string]any{"username": cfg.Admin.Username, "password": cfg.Admin.Password} {
+		if err = setScalar(admin, key, value); err != nil {
+			return nil, err
+		}
+	}
+	for key, value := range map[string]any{"id": cfg.ID, "listen": cfg.Listen} {
+		if err = setScalar(root, key, value); err != nil {
+			return nil, err
+		}
+	}
+	if node := mappingValue(root, "database"); node == nil || (node.Value != cfg.Database && filepath.Join(filepath.Dir(cfg.ConfigPath), node.Value) != cfg.Database) {
+		if err = setScalar(root, "database", cfg.Database); err != nil {
+			return nil, err
+		}
+	}
+	if err = setScalar(direct, "project", cfg.Direct.Project); err != nil {
+		return nil, err
+	}
+	if cfg.Direct.QoS != nil || mappingValue(direct, "qos") != nil {
+		if err = setScalar(direct, "qos", cfg.Direct.SubscriptionQoS()); err != nil {
+			return nil, err
+		}
+	}
+	if len(cfg.Direct.RawLayouts) > 0 || mappingValue(direct, "raw_layouts") != nil {
+		layouts, err := ensureMapping(direct, "raw_layouts")
+		if err != nil {
+			return nil, err
+		}
+		if err = layouts.Encode(cfg.Direct.RawLayouts); err != nil {
+			return nil, err
+		}
 	}
 	mqtt, err := ensureMapping(direct, "mqtt")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for key, value := range map[string]string{
 		"broker":   cfg.Direct.MQTT.Broker,
@@ -338,37 +488,40 @@ func SaveSystemSettings(cfg Server) error {
 		"password": cfg.Direct.MQTT.Password,
 	} {
 		if err := setScalar(mqtt, key, value); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := setSequence(direct, "topics", cfg.Direct.Topics); err != nil {
-		return err
+		return nil, err
 	}
-	if cfg.Direct.ArchiveLateWindow > 0 {
-		if err := setScalar(direct, "archive_late_window", cfg.Direct.ArchiveLateWindow.String()); err != nil {
-			return err
-		}
-	}
-	if cfg.Direct.MaxPast > 0 && (cfg.Direct.MaxPast != 30*24*time.Hour || mappingValue(direct, "max_past") != nil) {
-		if err := setScalar(direct, "max_past", cfg.Direct.MaxPast.String()); err != nil {
-			return err
-		}
+	if err := setDurations(root, direct, cfg); err != nil {
+		return nil, err
 	}
 	updated, err := yaml.Marshal(&document)
 	if err != nil {
+		return nil, err
+	}
+	if _, err = ParseServer(cfg.ConfigPath, updated); err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func WriteSettings(path string, updated []byte) error {
+	info, err := os.Stat(path)
+	mode := os.FileMode(0600)
+	if err == nil {
+		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	info, err := os.Stat(cfg.ConfigPath)
-	if err != nil {
-		return err
-	}
-	temp, err := os.CreateTemp(filepath.Dir(cfg.ConfigPath), ".server-config-*.tmp")
+	temp, err := os.CreateTemp(filepath.Dir(path), ".server-config-*.tmp")
 	if err != nil {
 		return err
 	}
 	tempPath := temp.Name()
 	defer os.Remove(tempPath)
-	if err = temp.Chmod(info.Mode().Perm()); err == nil {
+	if err = temp.Chmod(mode); err == nil {
 		_, err = temp.Write(updated)
 	}
 	if err == nil {
@@ -380,13 +533,13 @@ func SaveSystemSettings(cfg Server) error {
 	if err != nil {
 		return err
 	}
-	if err = os.Rename(tempPath, cfg.ConfigPath); err != nil {
+	if err = os.Rename(tempPath, path); err != nil {
 		return err
 	}
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	dir, err := os.Open(filepath.Dir(cfg.ConfigPath))
+	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
 	}

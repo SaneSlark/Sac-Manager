@@ -295,7 +295,8 @@ func TestQoS0RetriesReceivedFrameAfterSACPathRecovers(t *testing.T) {
 	frame[3] -= 2 << 3
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	done := make(chan error, 1)
-	go func() { done <- collector.Run(ctx) }()
+	// Keep per-minute counters stable while testing write recovery.
+	go func() { done <- collector.runLive(ctx, root) }()
 	defer func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -417,7 +418,16 @@ waitForSAC:
 		t.Fatal(err)
 	}
 	collector.Submit(ctx, topic, raw24Packet(start.Add(2*time.Second)), nil)
-	for collector.written.Load() < 2 {
+	// Minute reports reset written, even between these two commits.
+	for {
+		var frames int
+		err := db.QueryRowContext(ctx, "SELECT frames FROM wave_stations WHERE project='field' AND node=?", station.identity()).Scan(&frames)
+		if err == nil && frames >= 2 {
+			break
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal(err)
+		}
 		select {
 		case <-done:
 			t.Fatalf("collector stopped before both packets were indexed: %v", runErr)
@@ -451,7 +461,7 @@ func qos0TestStart() time.Time {
 func TestDeferredRAWRetainsPacketUntilAllComponentsAreWritten(t *testing.T) {
 	ctx := context.Background()
 	c, db, root := openQoS0TestCollector(t, t.TempDir())
-	c.rawLayout = "blocked"
+	c.rawLayouts = map[string]string{"AA/F00A/180101AB": "blocked", "AA/F00A/180101AC": "blocked"}
 	start := qos0TestStart()
 	topic := "AA/F00A/180101AB/U"
 	station, _ := Address(topic)
@@ -522,7 +532,7 @@ func openQoS0TestCollector(t *testing.T, dir string) (*Collector, *sql.DB, *os.R
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	collector, err := NewCollector(db, "field", dir, "collector", "", nil, time.Hour, time.Minute, 1<<30)
+	collector, err := NewCollector(db, "field", dir, nil, time.Hour, time.Minute, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}

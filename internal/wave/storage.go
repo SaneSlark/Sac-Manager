@@ -139,7 +139,7 @@ func (c *Collector) ArchiveTo(ctx context.Context, targetID, targetPath string, 
 	}
 	rows, err := a.reader.QueryContext(ctx, `SELECT f.id,d.relative,f.relative,d.rowid,d.hour,f.size,f.received`+
 		archiveCandidates+` AND d.rowid % ?3=?4 AND (d.hour,d.rowid)>(?5,?6) ORDER BY d.hour,d.rowid LIMIT ?7`,
-		a.project, ArchiveCutoff(time.Now(), c.archiveWindow), count, slot, cursor.hour, cursor.rowID, archiveBatchSize)
+		a.project, ArchiveCutoff(time.Now(), c.currentPolicy().archiveWindow), count, slot, cursor.hour, cursor.rowID, archiveBatchSize)
 	if err != nil {
 		return 0, false, err
 	}

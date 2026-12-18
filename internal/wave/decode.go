@@ -41,7 +41,7 @@ type Frame struct {
 }
 
 func Address(topic string) (Station, bool) {
-	parts := strings.Split(strings.TrimPrefix(topic, "ide/"), "/")
+	parts := strings.Split(topic, "/")
 	if len(parts) != 4 || parts[3] != "U" {
 		return Station{}, false
 	}
@@ -59,13 +59,13 @@ func Address(topic string) (Station, bool) {
 	return Station{parts[0], parts[1], parts[2]}, true
 }
 
-// Decode follows protocol 0.0.7B with the 16-byte SID and omitted Steim-2
+// Decode follows protocol 0.0.7B with 4- or 16-byte SIDs and omitted Steim-2
 // padding observed in deployed firmware. Other device commands carry no samples.
-func Decode(station Station, packet []byte, mapping, layout string) ([]Frame, error) {
-	return decodeLinked(station, packet, mapping, layout, nil)
+func Decode(station Station, packet []byte, layout string) ([]Frame, error) {
+	return decodeLinked(station, packet, layout, nil)
 }
 
-func decodeLinked(station Station, packet []byte, mapping, layout string, link *int32) ([]Frame, error) {
+func decodeLinked(station Station, packet []byte, layout string, link *int32) ([]Frame, error) {
 	if len(packet) < 2 || packet[0] != 0x55 || (packet[1] != 0 && packet[1] != 0x80) {
 		return nil, nil
 	}
@@ -74,9 +74,9 @@ func decodeLinked(station Station, packet []byte, mapping, layout string, link *
 	}
 	body := packet[8:]
 	if len(packet) == rawPacketBytes && !(body[0] == 'M' && body[1] == 'S' && body[2] == 3) {
-		return decodeRaw(station, body, mapping, layout)
+		return decodeRaw(station, body, layout)
 	}
-	frame, err := decodeMiniSEED(station, body, mapping, link)
+	frame, err := decodeMiniSEED(station, body, link)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +106,7 @@ func validatePacket(packet []byte) error {
 	return nil
 }
 
-func decodeMiniSEED(station Station, b []byte, mapping string, link *int32) (Frame, error) {
+func decodeMiniSEED(station Station, b []byte, link *int32) (Frame, error) {
 	var result Frame
 	if len(b) < 44 || b[0] != 'M' || b[1] != 'S' || b[2] != 3 || b[15] != 11 {
 		return result, fmt.Errorf("MiniSEED 3/Steim-2 头无效")
@@ -127,7 +127,7 @@ func decodeMiniSEED(station Station, b []byte, mapping string, link *int32) (Fra
 	if uint64(b[42]) != network || uint64(little.Uint16(b[40:42])) != group {
 		return result, fmt.Errorf("MiniSEED SID 与 MQTT 主题不匹配")
 	}
-	stamp, rate, channel, err := miniSEEDPosition(b, mapping)
+	stamp, rate, channel, err := miniSEEDPosition(b)
 	if err != nil {
 		return result, err
 	}
@@ -139,7 +139,7 @@ func decodeMiniSEED(station Station, b []byte, mapping string, link *int32) (Fra
 }
 
 // The caller has checked that the fixed header and channel identifier are present.
-func miniSEEDPosition(b []byte, mapping string) (time.Time, int, string, error) {
+func miniSEEDPosition(b []byte) (time.Time, int, string, error) {
 	rate := math.Float64frombits(little.Uint64(b[16:24]))
 	integer := math.Round(rate)
 	if !(integer >= 1 && integer <= 4000 && math.Abs(rate-integer) <= 0.0001) {
@@ -155,15 +155,10 @@ func miniSEEDPosition(b []byte, mapping string) (time.Time, int, string, error) 
 		return time.Time{}, 0, "", err
 	}
 	channelCode := b[43] & 3
-	var channel string
-	if mapping == "collector" {
-		channel = [4]string{"EHZ", "EHZ", "EHN", "EHW"}[channelCode]
-	} else {
-		channel = [4]string{"EHZ", "EHN", "EHE", ""}[channelCode]
-		if channel == "" {
-			return time.Time{}, 0, "", fmt.Errorf("MiniSEED 分量码无效")
-		}
+	if channelCode == 3 {
+		return time.Time{}, 0, "", fmt.Errorf("MiniSEED 分量码无效")
 	}
+	channel := [...]string{"EHZ", "EHN", "EHE"}[channelCode]
 	return stamp, int(integer), channel, nil
 }
 
@@ -187,39 +182,69 @@ func rawPosition(b []byte) (time.Time, int, error) {
 	return stamp, [5]int{250, 500, 1000, 2000, 4000}[code], nil
 }
 
-func rawChannels(mapping string) [3]string {
-	channels := [3]string{"EHZ", "EHN", "EHE"}
-	if mapping == "collector" {
-		channels[2] = "EHW"
+var rawChannels = [...]string{"EHZ", "EHN", "EHE"}
+
+// RAW24 has no layout flag. Decode automatically only when both orders
+// give the same samples or one separates every channel into narrow bands.
+// Never propagate an inference to a different packet.
+func inferRawLayout(samples *[384]int32, channels int) string {
+	n := len(samples) / channels
+	same := true
+	var blocked, interleaved int32
+	for ch := 0; ch < channels; ch++ {
+		lo, hi := samples[ch*n], samples[ch*n]
+		minI, maxI := samples[ch], samples[ch]
+		for i := 0; i < n; i++ {
+			a, b := samples[ch*n+i], samples[i*channels+ch]
+			same = same && a == b
+			lo, hi = min(lo, a), max(hi, a)
+			minI, maxI = min(minI, b), max(maxI, b)
+		}
+		blocked = max(blocked, hi-lo)
+		interleaved = max(interleaved, maxI-minI)
 	}
-	return channels
+	switch {
+	case same || blocked*8 < interleaved:
+		return "blocked"
+	case interleaved*8 < blocked:
+		return "interleaved"
+	default:
+		return ""
+	}
 }
 
-func decodeRaw(station Station, b []byte, mapping, layout string) ([]Frame, error) {
+func decodeRaw(station Station, b []byte, layout string) ([]Frame, error) {
 	stamp, rate, err := rawPosition(b)
 	if err != nil {
 		return nil, err
 	}
 	var frames []Frame
-	for bit, channel := range rawChannels(mapping) {
+	for bit, channel := range rawChannels {
 		if b[8]&(1<<bit) != 0 {
 			frames = append(frames, Frame{station, channel, stamp, rate, b[3]>>6 == 1, nil})
 		}
 	}
+	var samples [384]int32
+	for i := range samples {
+		j := 12 + 3*i
+		packed := int32(b[j]) | int32(b[j+1])<<8 | int32(b[j+2])<<16
+		samples[i] = packed << 8 >> 8
+	}
 	if len(frames) > 1 && layout == "" {
-		return frames, errRawLayout
+		layout = inferRawLayout(&samples, len(frames))
+		if layout == "" {
+			return frames, errRawLayout
+		}
 	}
 	for i := range frames {
 		frames[i].Samples = make([]int32, 0, 384/len(frames))
 	}
-	for i := 0; i < 384; i++ {
-		j := 12 + 3*i
-		packed := int32(b[j]) | int32(b[j+1])<<8 | int32(b[j+2])<<16
+	for i, sample := range samples {
 		part := i / (384 / len(frames))
 		if layout == "interleaved" {
 			part = i % len(frames)
 		}
-		frames[part].Samples = append(frames[part].Samples, packed<<8>>8)
+		frames[part].Samples = append(frames[part].Samples, sample)
 	}
 	return frames, nil
 }

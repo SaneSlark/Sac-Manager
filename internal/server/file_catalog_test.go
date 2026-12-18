@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"sacmanager/internal/config"
 	"sacmanager/internal/state"
@@ -42,7 +44,7 @@ func TestFileCatalogRebuildsAfterRestoringSQLiteBackup(t *testing.T) {
 	ctx := context.Background()
 	insert := func(id string) {
 		t.Helper()
-		if _, err := db.Exec(`INSERT INTO files VALUES(?,'survey','sac-file',?,?,'ST001','EHZ','2026-11-11T00:00:00Z',1,3600,14400,'digest',1)`,
+		if _, err := db.Exec(`INSERT INTO files VALUES(?,'survey','mqtt-direct',?,?,'ST001','EHZ','2026-11-11T00:00:00Z',1,3600,14400,'digest',1)`,
 			id, id+".sac", id+".sac"); err != nil {
 			t.Fatal(err)
 		}
@@ -93,17 +95,18 @@ func TestFileCatalogRebuildsAfterRestoringSQLiteBackup(t *testing.T) {
 	}
 }
 
-func TestArchiveSummariesBackfillAndTrackChanges(t *testing.T) {
-	db, err := state.Open(filepath.Join(t.TempDir(), "manager.db"), schema)
+func TestArchiveSummariesTrackChangesAcrossRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "manager.db")
+	db, err := openDatabase(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	insert := `INSERT INTO files(id,project,station,channel,relative,size,received) VALUES(?,?,'111','EHZ',?,?,?)`
-	if _, err = db.Exec(insert, "first", "p1", "one.sac", 20, 64800); err != nil {
+	if err = initFileSummaries(db); err != nil {
 		t.Fatal(err)
 	}
-	if err = initFileSummaries(db); err != nil {
+	if _, err = db.Exec(insert, "first", "p1", "one.sac", 20, 64800); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = db.Exec(insert, "other", "p2", "one.sac", 20, 64800); err != nil {
@@ -115,6 +118,14 @@ func TestArchiveSummariesBackfillAndTrackChanges(t *testing.T) {
 	if _, err = db.Exec(`DELETE FROM files WHERE id='other'`); err != nil {
 		t.Fatal(err)
 	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = openDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
 	if err = initFileSummaries(db); err != nil {
 		t.Fatal(err)
 	}
@@ -280,5 +291,86 @@ func TestWALReaderDoesNotHoldWriterConnection(t *testing.T) {
 	}
 	if err = reader.QueryRow("SELECT COUNT(*) FROM test").Scan(&count); err != nil || count != 1 {
 		t.Fatalf("new read count=%d, err=%v", count, err)
+	}
+}
+
+func TestRemovedDirectSACDisappearsFromWebCatalogAndTotals(t *testing.T) {
+	dir := t.TempDir()
+	db, err := state.Open(filepath.Join(dir, "manager.db"), schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := initFileSummaries(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := initFileCatalogQueue(db); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := openFileCatalog(filepath.Join(dir, "files.bolt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer catalog.close()
+	collector, err := wave.NewCollector(db, "field", dir, nil, 24*time.Hour, time.Minute, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{cfg: config.Server{Direct: &config.Direct{Project: "field"}}, db: db, catalog: catalog}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	hour := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
+	const base = "closed/trace.sac"
+	const archived = "closed/trace_0.sac"
+	if err := os.Mkdir(filepath.Join(dir, "closed"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(dir, filepath.FromSlash(archived))
+	if err := os.WriteFile(filePath, []byte("test fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO wave_direct_hours(project,hour,node,channel,rate,network,station_group,relative,finalized,archive_relative)
+		VALUES('field',?,'AA/0:1','EHZ',1,'AA','0',?,1,?)`, hour.Unix(), base, archived); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO files(id,project,source,name,relative,station,channel,start,delta,points,size,sha,received)
+		VALUES('file','field','mqtt-direct','trace_0.sac',?,'1','EHZ',?,1,3600,12,'',?)`, archived, hour.Format(time.RFC3339), hour.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.syncFileCatalog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.get("file"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filePath); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- collector.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for {
+		if err := s.syncFileCatalog(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := catalog.get("file"); errors.Is(err, sql.ErrNoRows) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("removed SAC remained in the Web catalog")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	metrics, err := s.readOverview(ctx)
+	if err != nil || metrics.files != 0 {
+		t.Fatalf("deleted SAC remained in overview: %#v, error=%v", metrics, err)
 	}
 }

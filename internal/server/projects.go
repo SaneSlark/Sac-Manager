@@ -30,7 +30,7 @@ func (s *Server) projectRoutes(api *gin.RouterGroup) {
 		args := []any{id}
 		if s.cfg.Direct != nil && id == s.cfg.Direct.Project {
 			liveIDs := make([]string, 0)
-			for _, row := range s.activity.online(time.Now().Add(-s.cfg.OnlineFor)) {
+			for _, row := range s.activity.online(time.Now().Add(-s.runtimeConfig().OnlineFor)) {
 				liveIDs = append(liveIDs, row.Station)
 			}
 			liveJSON, _ := json.Marshal(liveIDs)
@@ -107,15 +107,12 @@ func (s *Server) stationRoutes(api *gin.RouterGroup) {
 				ORDER BY h.rate
 			)) AS sample_rates_hz,
 			(SELECT COALESCE(SUM(files),0) FROM file_stations f WHERE f.project=s.project AND f.station=s.device) AS files,
-			CASE WHEN t.sample_ns/1000000000=s.last_sample THEN
-                strftime('%Y-%m-%dT%H:%M:%S',s.last_sample,'unixepoch') || printf('.%09dZ',t.sample_ns%1000000000)
-                ELSE strftime('%Y-%m-%dT%H:%M:%SZ',NULLIF(s.last_sample,0),'unixepoch') END AS latest,
-            CASE WHEN t.sample_ns/1000000000=s.last_sample THEN CAST(t.sample_ns AS TEXT) END AS last_sample_ns,
-            CASE WHEN t.seen_ns/1000000000=s.last_seen THEN CAST(t.seen_ns AS TEXT) END AS seen_ns,
-			s.last_seen AS seen,s.frames,s.last_sample,s.last_seen>=? AS online
-			FROM stations s LEFT JOIN wave_station_times t ON t.project=s.project AND t.node=s.node LEFT JOIN project_stations p ON p.project=s.project AND p.station=s.device
+			strftime('%Y-%m-%dT%H:%M:%S',NULLIF(s.sample_ns,0)/1000000000,'unixepoch') || printf('.%09dZ',s.sample_ns%1000000000) AS latest,
+			CAST(s.sample_ns AS TEXT) AS last_sample_ns,CAST(s.seen_ns AS TEXT) AS seen_ns,
+			s.seen_ns/1000000000 AS seen,s.frames,s.sample_ns/1000000000 AS last_sample,s.seen_ns>=? AS online
+			FROM stations s LEFT JOIN project_stations p ON p.project=s.project AND p.station=s.device
 			ORDER BY s.project,s.device,s.network,s.station_group LIMIT 10000`,
-			s.cfg.Direct.Project, time.Now().Add(-s.cfg.OnlineFor).Unix(),
+			s.cfg.Direct.Project, time.Now().Add(-s.runtimeConfig().OnlineFor).UnixNano(),
 		)
 		if err != nil {
 			failed(c, err)

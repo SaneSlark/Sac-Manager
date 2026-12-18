@@ -19,20 +19,28 @@ import (
 func (s *Server) overviewRoutes(api *gin.RouterGroup, client mqttStatus) {
 	api.GET("/mqtt/status", func(c *gin.Context) {
 		subscribed := client != nil && client.Subscribed()
+		phase := "disabled"
+		if s.mqttSession != nil {
+			if active := s.mqttSession.Load(); active != nil {
+				phase = active.Phase()
+			}
+		}
 		c.JSON(http.StatusOK, gin.H{
+			"phase":      phase,
+			"enabled":    s.brokerAddress() != "" || subscribed,
 			"subscribed": subscribed,
 			"connected":  subscribed || (client != nil && client.IsConnectionOpen()),
 		})
 	})
 	api.GET("/stations/live", func(c *gin.Context) {
-		rows := s.activity.online(time.Now().Add(-s.cfg.OnlineFor))
+		rows := s.activity.online(time.Now().Add(-s.runtimeConfig().OnlineFor))
 		count := len(rows)
 		if c.Query("preview") == "1" && count > 10 {
 			rand.Shuffle(count, func(i, j int) { rows[i], rows[j] = rows[j], rows[i] })
 			rows = rows[:10]
 		}
 		c.JSON(http.StatusOK, gin.H{
-			"online": count, "items": rows, "window_seconds": s.cfg.OnlineFor.Seconds(),
+			"online": count, "items": rows, "window_seconds": s.runtimeConfig().OnlineFor.Seconds(),
 			"mqtt_connected":           client != nil && client.Subscribed(),
 			"mqtt_transport_connected": client != nil && client.IsConnectionOpen(),
 		})
@@ -40,7 +48,7 @@ func (s *Server) overviewRoutes(api *gin.RouterGroup, client mqttStatus) {
 	api.GET("/overview", func(c *gin.Context) {
 		result := gin.H{
 			"stations": nil, "today_bytes": nil, "files": nil, "trend": nil,
-			"online_stations":          len(s.activity.online(time.Now().Add(-s.cfg.OnlineFor))),
+			"online_stations":          len(s.activity.online(time.Now().Add(-s.runtimeConfig().OnlineFor))),
 			"mqtt_connected":           client != nil && client.Subscribed(),
 			"mqtt_transport_connected": client != nil && client.IsConnectionOpen(),
 		}
@@ -204,6 +212,7 @@ func (s *Server) readOverview(ctx context.Context) (*archiveOverview, error) {
 }
 
 type stationActivity struct {
+	window  atomic.Int64
 	mu      sync.Mutex
 	seen    map[wave.Station]int64
 	pending chan activityPacket
@@ -244,6 +253,9 @@ func (a *stationActivity) run(ctx context.Context, onlineFor time.Duration) {
 		case packet := <-a.pending:
 			a.record(packet.topic, packet.payload, packet.received)
 		case now := <-ticker.C:
+			if window := a.window.Load(); window > 0 {
+				onlineFor = time.Duration(window)
+			}
 			a.online(now.Add(-onlineFor))
 			if skipped := a.skipped.Swap(0); skipped > 0 {
 				log.Printf("MQTT station activity updates skipped=%d", skipped)
@@ -292,7 +304,7 @@ CREATE TABLE IF NOT EXISTS file_projects(project TEXT PRIMARY KEY, files INTEGER
 CREATE TABLE IF NOT EXISTS file_stations(project TEXT, station TEXT, channel TEXT, files INTEGER NOT NULL, PRIMARY KEY(project,station,channel));
 CREATE TABLE IF NOT EXISTS file_locations(relative TEXT PRIMARY KEY, bytes INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS file_storage(id INTEGER PRIMARY KEY, files INTEGER NOT NULL, bytes INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS file_summary_version(version INTEGER PRIMARY KEY);
+INSERT OR IGNORE INTO file_storage(id,files,bytes) VALUES(1,0,0);
 CREATE INDEX IF NOT EXISTS files_wave_time ON files(replace(start,'Z','') DESC,id DESC);
 CREATE INDEX IF NOT EXISTS files_project_wave_time ON files(project,replace(start,'Z','') DESC,id DESC);
 CREATE INDEX IF NOT EXISTS files_relative_size ON files(relative,size);
@@ -350,23 +362,15 @@ func initFileSummaries(db *sql.DB) error {
 	if _, err = tx.Exec(fileSummarySchema); err != nil {
 		return err
 	}
-	var ready bool
-	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM file_summary_version WHERE version=1)`).Scan(&ready); err != nil {
-		return err
-	}
-	if !ready {
-		if _, err = tx.Exec(`
-   INSERT INTO file_days SELECT (received+28800)/86400,COUNT(*),SUM(size) FROM files GROUP BY 1;
-   INSERT INTO file_projects SELECT project,COUNT(*),SUM(size) FROM files GROUP BY project;
-   INSERT INTO file_stations SELECT project,station,channel,COUNT(*) FROM files GROUP BY project,station,channel;
-   INSERT INTO file_locations SELECT relative,MAX(size) FROM files GROUP BY relative;
-   INSERT INTO file_storage SELECT 1,COUNT(*),COALESCE(SUM(bytes),0) FROM file_locations;
-   INSERT INTO file_summary_version VALUES(1);`); err != nil {
-			return err
-		}
-	}
 	if _, err = tx.Exec(fileSummaryTriggers); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *Server) brokerAddress() string {
+	if p := s.live.Load(); p != nil {
+		return p.Direct.MQTT.Broker
+	}
+	return s.mqttBroker
 }

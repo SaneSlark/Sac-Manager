@@ -199,9 +199,10 @@ const cacheCharts = computed(() => [
 const mqttIndicator = computed(() => {
   if (mqttUnavailable.value) return { text: '不可用', tone: 'neutral' }
   if (!mqtt.value) return { text: '查询中…', tone: 'neutral' }
+  if (mqtt.value.enabled === false) return { text: '已暂停', tone: 'neutral' }
   if (mqtt.value.subscribed) return { text: '已连接', detail: '订阅就绪', tone: 'good' }
-  if (mqtt.value.connected) return { text: '已连接', detail: '订阅未就绪', tone: 'warning' }
-  return { text: '未连接', tone: 'offline' }
+  if (mqtt.value.phase === 'failed') return { text: '连接失败', tone: 'offline' }
+  return { text: '连接中', tone: 'warning' }
 })
 
 function size(n) {
@@ -337,16 +338,23 @@ const effectiveIntervals = computed(() => [...new Set(waveTraces.value.map(({ tr
   Number(trace.interval_ms.toFixed(2))))].sort((a, b) => a - b))
 
 // Settings state
-function compactDuration(value) {
-  return (value ?? '').replace(/^(\d+h)(\d+)m(\d+(?:\.\d+)?)s$/, (_, hours, minutes, seconds) =>
-    hours + (Number(minutes) ? minutes + 'm' : '') + (Number(seconds) ? seconds + 's' : ''))
-}
-const emptySettingsForm = () => ({ storage: '', archive_targets: [], archive_late_window: '', mqtt_max_past: '', frame_cache_mib: '', mqtt_broker: '', mqtt_username: '', mqtt_password: '', topics: '' })
+const emptySettingsForm = () => ({ storage: '', archive_targets: [], archivetime: '', mqtt_max_past: '', MemoryCache: '', mqtt_broker: '', mqtt_username: '', mqtt_password: '', topics: '' })
 const settingsForm = reactive(emptySettingsForm())
 const settingsSection = ref('runtime')
 const hourReview = ref(null)
-const settingsNavigation = [['runtime', '运行状态', Monitor], ['storage', '存储设置', Box], ['mqtt', 'MQTT 设置', Connection], ['jopens', 'JOPENS', DataLine]]
+const settingsNavigation = [['runtime', '运行状态', Monitor], ['storage', '存储设置', Box], ['mqtt', 'MQTT 设置', Connection], ['jopens', 'JOPENS', DataLine], ['service', '服务与账号', Setting]]
+const serviceFields = {
+  id: '服务 ID', listen: '监听地址', database: 'SQLite 数据库绝对路径', online: '在线判定时长',
+  project: '采集项目', qos: 'MQTT QoS（0 或 1）', max_future: '允许超前时长',
+}
+const serviceForm = reactive({})
+const choices = {
+  qos: [[0, '0 · 最多一次'], [1, '1 · 至少一次']],
+}
+const probe = reactive({ busy: false, error: '', message: '' })
+const anyDirty = computed(() => ['storage', 'service', 'mqtt'].some(key => settingsStatus[key].dirty))
 const settingsStatus = reactive({
+  service: { dirty: false, saving: false, message: '', error: '' },
   jopens: { dirty: false },
   storage: { dirty: false, saving: false, message: '', error: '' },
   mqtt: { dirty: false, saving: false, message: '', error: '' },
@@ -359,6 +367,10 @@ const title = computed(() => nav.find(n => n[0] === page.value)[1])
 const authorization = ref(sessionStorage.getItem('sac-auth') || '')
 const usernameInput = ref('')
 const passwordInput = ref('')
+const firstLogin = ref(false)
+const newPassword = ref('')
+const confirmPassword = ref('')
+const account = reactive({ username: '', password: '', confirm: '', error: '', saving: false })
 const error = ref('')
 const refreshError = ref('')
 const loginError = ref('')
@@ -457,13 +469,18 @@ async function load(refreshLive = true, background = false, cursors = fileCursor
       if (request.signal.aborted) return
       state.storage = storage
       state.settings = settings
+      if (!settingsStatus.service.dirty) {
+        for (const key of Object.keys(serviceFields)) serviceForm[key] = settings[key]
+
+      }
+      if (!account.username) account.username = settings.admin_username
       if (!settingsStatus.storage.dirty) {
         Object.assign(settingsForm, {
           storage: settings.storage,
-          archive_targets: settings.archive_targets ?? [],
-          archive_late_window: compactDuration(settings.archive_late_window),
-          mqtt_max_past: compactDuration(settings.mqtt_max_past),
-          frame_cache_mib: settings.frame_cache_mib,
+          archive_targets: (settings.archive_targets ?? []).map(target => ({ ...target })),
+          archivetime: settings.archivetime,
+          mqtt_max_past: settings.mqtt_max_past,
+          MemoryCache: settings.MemoryCache,
         })
       }
       if (!settingsStatus.mqtt.dirty) {
@@ -573,8 +590,31 @@ async function startSession() {
   loginError.value = ''
   loginPending.value = true
   try {
-    const candidate = basicAuthorization(username, passwordInput.value)
+    let candidate = basicAuthorization(username, passwordInput.value)
+    if (firstLogin.value) {
+      if (newPassword.value !== confirmPassword.value) {
+        loginError.value = '两次输入的密码不一致'
+        return
+      }
+      const changed = await fetch('/api/admin/password', {
+        method: 'PUT', headers: { Authorization: candidate, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: newPassword.value }), signal: AbortSignal.timeout(15000),
+      })
+      if (!changed.ok) {
+        loginError.value = (await changed.json()).error
+        return
+      }
+      passwordInput.value = newPassword.value
+      candidate = basicAuthorization(username, passwordInput.value)
+      firstLogin.value = false
+      newPassword.value = confirmPassword.value = ''
+    }
     const response = await fetch('/api/session', { headers: { Authorization: candidate }, signal: AbortSignal.timeout(15000) })
+    if (response.status === 428) {
+      firstLogin.value = true
+      loginError.value = '首次登录请设置新密码，至少 8 位。'
+      return
+    }
     if (response.status !== 204) {
       loginError.value = response.status === 401 ? '用户名或密码错误，请重新输入。'
         : response.status === 403 ? '该账号没有登录权限，请联系管理员。'
@@ -601,7 +641,26 @@ function cancelLoading() {
   error.value = ''
   refreshError.value = ''
 }
+async function changeAccount() {
+  account.error = ''
+  if (!account.username.trim() || account.password !== account.confirm) {
+    account.error = '请填写用户名并确认两次密码一致'
+    return
+  }
+  account.saving = true
+  try {
+    await api('admin/password', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: account.username, password: account.password }),
+    })
+    usernameInput.value = account.username.trim()
+    logout()
+  } catch (err) { account.error = err.message }
+  finally { account.saving = false }
+}
 function logout() {
+  probe.message = probe.error = ''
+  Object.assign(account, { username: '', password: '', confirm: '', error: '' })
   stationDetailsFailed.value = false
   stationDetailsUpdated.value = 0
   session.abort()
@@ -849,7 +908,22 @@ async function downloadSelected() {
 
 
 // Settings actions
+async function testMQTT() {
+  const active = session
+  Object.assign(probe, { busy: true, message: '', error: '' })
+  try {
+    await api('settings/mqtt-test', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ broker: settingsForm.mqtt_broker, username: settingsForm.mqtt_username, password: settingsForm.mqtt_password }),
+    })
+    if (!active.signal.aborted) probe.message = '连接与认证通过。保存时将验证实际订阅权限。'
+  } catch (e) {
+    if (!active.signal.aborted) probe.error = e.message
+  } finally { probe.busy = false }
+}
 function markSettingsDirty(section) {
+  if (section === 'mqtt') probe.message = probe.error = ''
+  if (!settingsStatus[section].dirty) settingsStatus[section].revision = state.settings?.revision
   Object.assign(settingsStatus[section], { dirty: true, message: '', error: '' })
 }
 async function confirmArchiveVolume(target) {
@@ -867,12 +941,13 @@ async function saveSettings(section) {
   const status = settingsStatus[section]
   if (!status.dirty || status.saving) return
   const requestSession = session
+  if (section === 'mqtt') probe.message = probe.error = ''
   Object.assign(status, { saving: true, message: '', error: '' })
-  const values = section === 'storage' ? {
+  const values = section === 'service' ? { ...serviceForm } : section === 'storage' ? {
     storage: settingsForm.storage,
     archive_targets: settingsForm.archive_targets.map(target => ({ ...target, min_free_gib: Number(target.min_free_gib) || 0 })),
-    archive_late_window: settingsForm.archive_late_window, mqtt_max_past: settingsForm.mqtt_max_past,
-    frame_cache_mib: Number(settingsForm.frame_cache_mib),
+    archivetime: settingsForm.archivetime, mqtt_max_past: settingsForm.mqtt_max_past,
+    MemoryCache: Number(settingsForm.MemoryCache),
   } : {
     mqtt_broker: settingsForm.mqtt_broker,
     mqtt_username: settingsForm.mqtt_username,
@@ -880,17 +955,42 @@ async function saveSettings(section) {
     topics: settingsForm.topics.split(/\r?\n/).map(topic => topic.trim()).filter(Boolean),
   }
   try {
+    if (section === 'service') {
+      if (!['0', '1'].includes(String(values.qos))) throw new Error('QoS 只能为 0 或 1')
+      values.qos = Number(values.qos)
+    }
+    const risk = { database: '数据库路径', storage: '本地缓冲路径', listen: '监听地址' }
+    const changed = Object.keys(risk).filter(key => key in values && values[key].trim() !== state.settings[key])
+    if (changed.length) {
+      const lines = changed.map(key => risk[key] + '：' + state.settings[key] + ' → ' + values[key].trim())
+      if (changed.includes('listen')) lines.push('请确认新端口可访问，修改后请使用新地址。')
+      if (changed.some(key => key !== 'listen')) lines.push('切换路径不会迁移旧数据，采集可能短暂中断。')
+      if (!window.confirm([...lines, '确认应用这些修改？'].join('\n'))) return
+    }
+    if (section === 'mqtt' && values.mqtt_broker && values.mqtt_broker !== state.settings.mqtt_broker && !values.mqtt_password) {
+      throw new Error('更换 Broker 时请重新输入 MQTT 密码。')
+    }
+    values.revision = status.revision
     const result = await (await api('settings', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(values),
     })).json()
     if (requestSession.signal.aborted) return
-    if (section === 'mqtt') settingsForm.mqtt_password = ''
+    // Other sections are disjoint. Keep their drafts when we saved this revision ourselves.
+    for (const draft of Object.values(settingsStatus)) {
+      if (draft.dirty && draft.revision === values.revision) draft.revision = result.revision
+    }
+    if (section === 'mqtt') {
+      settingsForm.mqtt_password = ''
+      probe.message = probe.error = ''
+      await loadMQTT()
+    }
     const cacheMessage = result.frame_cache_pending ? '波形缓存容量正在更新。' : result.frame_cache_applied ? '波形缓存容量已生效。' : ''
     const archiveMessage = section === 'storage' ? (result.archive_targets_pending ? '归档位置已提交在线切换。' : result.archive_targets_applied ? '归档位置已生效。' : '') : ''
-    const restartMessage = result.restart_required ? `${cacheMessage || archiveMessage ? '其他设置' : '设置'}在服务重启后生效。` : ''
-    Object.assign(status, { dirty: false, message: `已保存。${cacheMessage}${archiveMessage}${restartMessage}` })
+    const address = section === 'service' && values.listen !== state.settings.listen ? ' 请通过新监听地址访问管理台。' : ''
+    Object.assign(status, { dirty: false, message: '已保存。' + cacheMessage + archiveMessage + address })
+    if (address) return
     if (page.value === 'storage') await load()
   } catch (err) {
     if (!requestSession.signal.aborted) status.error = err.message
@@ -1108,9 +1208,13 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
           <label for="admin-password">密码</label>
           <ElInput id="admin-password" v-model="passwordInput" type="password" show-password autocomplete="current-password" :disabled="loginPending" required />
         </div>
+        <template v-if="firstLogin">
+          <div class="login-field"><label for="new-password">新密码</label><ElInput id="new-password" v-model="newPassword" type="password" show-password autocomplete="new-password" required /></div>
+          <div class="login-field"><label for="confirm-password">确认新密码</label><ElInput id="confirm-password" v-model="confirmPassword" type="password" autocomplete="new-password" required /></div>
+        </template>
       </div>
       <p v-if="loginError" class="failure" role="alert">{{ loginError }}</p>
-      <ElButton class="login-submit" type="primary" native-type="submit" :loading="loginPending">登录</ElButton>
+      <ElButton class="login-submit" type="primary" native-type="submit" :loading="loginPending">{{ firstLogin ? '修改密码并登录' : '登录' }}</ElButton>
     </form>
   </main>
   <div v-else class="shell">
@@ -1283,7 +1387,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
         </template>
         <article v-if="page === 'overview'" class="panel">
           <div class="panel-heading"><h2>最近 7 天数据采集量</h2></div>
-          <p v-if="state.overview?.deferred_raw" role="status">有 {{ state.overview.deferred_raw }} 个 RAW 波形包待配置排列方式，已保存到 SQLite。</p>
+          <p v-if="state.overview?.deferred_raw" role="status">有 {{ state.overview.deferred_raw }} 个多通道波形包暂时无法确定排列，已自动暂存。</p>
           <ul v-if="state.overview?.archive_updated" class="archive-trend" aria-label="最近七天归档数据量">
             <li v-for="{ day, bytes, percent } in trend" :key="day">
               <time :datetime="day">{{ day.slice(5) }}</time>
@@ -1311,7 +1415,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <p class="settings-metric-value">{{ size(state.storage?.available) }} <small>可用</small></p>
                 <p class="config-path">{{ state.storage?.path || '—' }}</p>
                 <p v-if="state.storage?.capacity" class="config-path">总容量 {{ size(state.storage.capacity) }}</p>
-                <p v-if="state.storage?.archive_late_window" class="config-path">归档等待期 {{ compactDuration(state.storage.archive_late_window) }}</p>
+                <p v-if="state.storage?.archivetime" class="config-path">归档等待期 {{ state.storage.archivetime }}</p>
                 <span v-if="state.storage && !state.storage.accessible" class="badge offline">不可访问</span>
                 <span v-else-if="state.storage?.capacity && state.storage.available < state.storage.capacity / 10" class="badge warning">可用空间低于 10%</span>
               </article>
@@ -1337,9 +1441,6 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               </article>
             </div>
 
-            <Jopens view="status" :api="api" @review="openHourReview">
-              <ElButton @click="settingsSection = 'jopens'">JOPENS 设置</ElButton>
-            </Jopens>
             <section class="panel settings-archive-status" aria-labelledby="settings-target-status-title">
               <div class="panel-heading settings-section-heading">
                 <h2 id="settings-target-status-title">归档位置运行状态</h2>
@@ -1401,19 +1502,19 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               <fieldset class="settings-edit-fields settings-buffer-fields" :disabled="settingsStatus.storage.saving">
                 <label>本地缓冲路径
                   <ElInput v-model="settingsForm.storage" aria-label="本地缓冲路径" @input="markSettingsDirty('storage')" />
-                  <span class="settings-note">重启服务后使用新路径。</span>
+                  <span class="settings-note">切换缓冲路径前请先复制完整目录。使用空目录时请配套新数据库。</span>
                 </label>
                 <label>波形缓存容量（MiB）
-                  <ElInput v-model="settingsForm.frame_cache_mib" aria-label="波形缓存容量（MiB）" type="number" min="1" step="1" required @input="markSettingsDirty('storage')" />
+                  <ElInput v-model="settingsForm.MemoryCache" aria-label="波形缓存容量（MiB）" type="number" min="1" step="1" required @input="markSettingsDirty('storage')" />
                   <span class="settings-note">保存后在线调整内存容量。</span>
                 </label>
                 <label>MQTT 迟到接收时限
                   <ElInput v-model="settingsForm.mqtt_max_past" aria-label="MQTT 迟到接收时限" placeholder="例如 720h" @input="markSettingsDirty('storage')" />
-                  <span class="settings-note">超过时限的 MQTT 数据将被忽略，重启后生效。</span>
+                  <span class="settings-note">超过时限的 MQTT 数据将被忽略，保存后生效。</span>
                 </label>
                 <label>归档等待期
-                  <ElInput v-model="settingsForm.archive_late_window" aria-label="归档等待期" placeholder="例如 24h" @input="markSettingsDirty('storage')" />
-                  <span class="settings-note">归档前额外保留 2 小时缓冲，重启后生效。</span>
+                  <ElInput v-model="settingsForm.archivetime" aria-label="归档等待期" placeholder="例如 24h" @input="markSettingsDirty('storage')" />
+                  <span class="settings-note">归档前额外保留 2 小时缓冲，保存后生效。</span>
                 </label>
               </fieldset>
             </section>
@@ -1444,23 +1545,60 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             </div>
           </form>
 
+          <div v-else-if="settingsSection === 'service'" class="settings-content">
+            <form class="panel settings-config interactive-form" @submit.prevent="changeAccount">
+              <div class="panel-heading"><h2>管理员账号</h2></div>
+              <fieldset class="settings-edit-fields settings-mqtt-fields" :disabled="account.saving">
+                <label>用户名<ElInput v-model="account.username" autocomplete="username" /></label>
+                <label>新密码（至少 8 位）<ElInput v-model="account.password" type="password" show-password autocomplete="new-password" /></label>
+                <label>确认新密码<ElInput v-model="account.confirm" type="password" autocomplete="new-password" /></label>
+              </fieldset>
+              <div class="settings-actions">
+                <p v-if="account.error" class="failure" role="alert">{{ account.error }}</p>
+                <ElButton type="primary" native-type="submit" :loading="account.saving">保存并重新登录</ElButton>
+              </div>
+            </form>
+            <form class="panel settings-config interactive-form" @submit.prevent="saveSettings('service')">
+              <div class="panel-heading"><div><h2>服务与采集参数</h2>
+                <p class="settings-note">切换数据库不会迁移数据。修改监听地址后请通过新地址访问，Docker 部署请在 Compose 中修改宿主机映射端口，容器监听地址固定。</p>
+              </div></div>
+              <fieldset class="settings-edit-fields settings-mqtt-fields" :disabled="settingsStatus.service.saving">
+                <label v-for="(label, key) in serviceFields" :key="key" :class="{ 'settings-field-wide': key === 'database' }">{{ label }}
+                  <select v-if="choices[key]" v-model="serviceForm[key]" @change="markSettingsDirty('service')">
+                    <option v-for="[value, name] in choices[key]" :key="value" :value="value">{{ name }}</option>
+                  </select>
+                  <ElInput v-else v-model="serviceForm[key]" :disabled="key === 'listen' && state.settings?.docker" @input="markSettingsDirty('service')" />
+                </label>
+              </fieldset>
+              <div class="settings-actions">
+                <p v-if="settingsStatus.service.error" class="failure" role="alert">{{ settingsStatus.service.error }}</p>
+                <p v-else-if="settingsStatus.service.message" class="success-note" role="status">{{ settingsStatus.service.message }}</p>
+                <ElButton type="primary" native-type="submit" :loading="settingsStatus.service.saving" :disabled="!settingsStatus.service.dirty">保存服务设置</ElButton>
+              </div>
+            </form>
+          </div>
+
           <form v-else-if="settingsSection === 'mqtt'" class="panel settings-config interactive-form" aria-labelledby="settings-mqtt-title" @submit.prevent="saveSettings('mqtt')">
             <div class="panel-heading settings-section-heading">
               <div>
                 <h2 id="settings-mqtt-title">MQTT 连接与订阅</h2>
-                <p class="settings-note">连接和订阅设置保存后，在服务重启时生效。</p>
+                <p class="settings-note">保存时等待订阅确认，失败则恢复原连接。清空 Broker 地址可暂停 MQTT 采集。</p>
               </div>
+              <span class="badge" :class="mqttIndicator.tone">当前 · {{ mqttIndicator.detail || mqttIndicator.text }}</span>
             </div>
-            <fieldset class="settings-edit-fields settings-mqtt-fields" :disabled="settingsStatus.mqtt.saving">
+            <fieldset class="settings-edit-fields settings-mqtt-fields" :disabled="settingsStatus.mqtt.saving || probe.busy">
               <label class="settings-field-wide">MQTT Broker<ElInput v-model="settingsForm.mqtt_broker" aria-label="MQTT Broker" placeholder="tcp://192.168.1.119:1885" @input="markSettingsDirty('mqtt')" /></label>
               <label>MQTT 用户名<ElInput v-model="settingsForm.mqtt_username" aria-label="MQTT 用户名" autocomplete="username" @input="markSettingsDirty('mqtt')" /></label>
               <label>MQTT 密码<ElInput v-model="settingsForm.mqtt_password" aria-label="MQTT 密码" type="password" show-password autocomplete="new-password" placeholder="留空使用已保存的密码" @input="markSettingsDirty('mqtt')" /></label>
               <label class="settings-field-wide">MQTT 主题过滤器（每行一个）<textarea v-model="settingsForm.topics" rows="4" aria-label="MQTT 主题过滤器（每行一个）" @input="markSettingsDirty('mqtt')"></textarea></label>
             </fieldset>
             <div class="settings-actions">
-              <p v-if="settingsStatus.mqtt.error" class="failure" role="alert">{{ settingsStatus.mqtt.error }}</p>
+              <p v-if="probe.error" class="failure" role="alert">{{ probe.error }}</p>
+              <p v-else-if="probe.message" class="success-note" role="status">{{ probe.message }}</p>
+              <p v-else-if="settingsStatus.mqtt.error" class="failure" role="alert">{{ settingsStatus.mqtt.error }}</p>
               <p v-else-if="settingsStatus.mqtt.message" class="success-note" role="status">{{ settingsStatus.mqtt.message }}</p>
-              <ElButton type="primary" native-type="submit" :loading="settingsStatus.mqtt.saving" :disabled="!state.settings || !settingsStatus.mqtt.dirty">保存 MQTT 设置</ElButton>
+              <ElButton native-type="button" :loading="probe.busy" :disabled="!settingsForm.mqtt_broker || settingsStatus.mqtt.saving" @click="testMQTT">测试连接</ElButton>
+              <ElButton type="primary" native-type="submit" :loading="settingsStatus.mqtt.saving" :disabled="probe.busy || !state.settings || !settingsStatus.mqtt.dirty">保存 MQTT 设置</ElButton>
             </div>
           </form>
         </template>
@@ -1569,12 +1707,8 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 </footer>
               </section>
 
-              <footer class="project-detail-footer">
-                <details class="project-import">
-                  <summary>外部 SAC 导入</summary>
-                  <p>将外部 SAC 放入归档目录下的 <code>_import</code>，系统会按文件头中的台站编号归入登记的项目。</p>
-                </details>
-                <button v-if="activeProject.number_editable" class="link project-delete" @click="openProject(activeProject, 'project-delete')"><Delete aria-hidden="true" />删除项目</button>
+              <footer v-if="activeProject.number_editable" class="project-detail-footer">
+                <button class="link project-delete" @click="openProject(activeProject, 'project-delete')"><Delete aria-hidden="true" />删除项目</button>
               </footer>
             </div>
             <div v-else class="project-detail-empty">

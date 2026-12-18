@@ -34,6 +34,7 @@ type recentFrameList struct {
 }
 
 type cachedFrame struct {
+	layout   string
 	start    time.Time // resolved start common to all components of this packet
 	station  Station
 	payload  []byte
@@ -181,7 +182,7 @@ func (c *Collector) addCachedGap(data *segment, gap cachedGap) (window, remainde
 			continue
 		}
 		packet := cached.packet
-		frames, err := Decode(packet.station, packet.payload, c.channelMapping, c.layout(packet.station))
+		frames, err := Decode(packet.station, packet.payload, packet.layout)
 		if err != nil {
 			continue
 		}

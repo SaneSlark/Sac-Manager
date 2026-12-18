@@ -40,6 +40,7 @@ func (s *Server) fileRoutes(api *gin.RouterGroup) {
 		}
 		c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 		c.Header("Content-Type", "application/octet-stream")
+		releaseResources(c.Request)
 		http.ServeContent(c.Writer, c.Request, name, info.ModTime(), f)
 	})
 	api.GET("/files/:id/waveform", func(c *gin.Context) {
@@ -439,6 +440,7 @@ func (s *Server) downloadFiles(c *gin.Context) {
 	}
 	c.Header("Content-Type", "application/zip")
 	c.Header("Content-Disposition", `attachment; filename="`+filename+`"`)
+	releaseResources(c.Request)
 	http.ServeContent(c.Writer, c.Request, filename, time.Time{}, file)
 }
 
@@ -487,4 +489,16 @@ func (s *Server) addDownloadFile(c *gin.Context, archive *zip.Writer, id string,
 		return false
 	}
 	return true
+}
+
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(buffer []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(buffer)
 }

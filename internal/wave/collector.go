@@ -16,7 +16,30 @@ import (
 	"sacmanager/internal/protocol"
 )
 
+// Each queued packet keeps the decode rules that were active on arrival.
+type collectionPolicy struct {
+	rawLayouts                        map[string]string
+	maxPast, maxFuture, archiveWindow time.Duration
+}
+
+func (c *Collector) UpdatePolicy(layouts map[string]string, past, future, window time.Duration) {
+	c.policy.Store(&collectionPolicy{layouts, past, future, window})
+}
+func (c *Collector) currentPolicy() collectionPolicy {
+	if p := c.policy.Load(); p != nil {
+		return *p
+	}
+	return collectionPolicy{c.rawLayouts, c.maxPast, c.maxFuture, c.archiveWindow}
+}
+func (c *Collector) packetPolicy(m message) collectionPolicy {
+	if m.policy != nil {
+		return *m.policy
+	}
+	return c.currentPolicy()
+}
+
 type message struct {
+	policy   *collectionPolicy
 	shift    time.Duration // retained across backfill and write retries
 	topic    string
 	payload  []byte
@@ -32,9 +55,9 @@ const backfillQueueLimit = 1024
 const backlogBusyBytes = 32 * 1024 * 1024
 
 type Collector struct {
+	CheckBuffer      func() error
+	policy           atomic.Pointer[collectionPolicy]
 	archive          *Archive
-	channelMapping   string
-	rawLayout        string
 	rawLayouts       map[string]string
 	archiveWindow    time.Duration
 	maxPast          time.Duration
@@ -120,7 +143,7 @@ type stationDrops struct {
 	staleDetail, invalidDetail string
 }
 
-func NewCollector(db *sql.DB, project, storage, channelMapping, rawLayout string, rawLayouts map[string]string, maxPast, maxFuture time.Duration, frameCacheBytes int64) (*Collector, error) {
+func NewCollector(db *sql.DB, project, storage string, rawLayouts map[string]string, maxPast, maxFuture time.Duration, frameCacheBytes int64) (*Collector, error) {
 	if frameCacheBytes <= 0 {
 		return nil, errors.New("frame cache capacity must be positive")
 	}
@@ -129,11 +152,9 @@ func NewCollector(db *sql.DB, project, storage, channelMapping, rawLayout string
 		return nil, err
 	}
 	collector := &Collector{
-		archive:        archive,
-		channelMapping: channelMapping,
-		rawLayout:      rawLayout,
-		rawLayouts:     rawLayouts,
-		maxPast:        maxPast, archiveWindow: maxPast,
+		archive:    archive,
+		rawLayouts: rawLayouts,
+		maxPast:    maxPast, archiveWindow: maxPast,
 		maxFuture:      maxFuture,
 		queue:          NewQueue(QueueCapacityBytes),
 		writeRecovery:  NewQueue(writeRecoveryBytes),
@@ -149,11 +170,8 @@ func NewCollector(db *sql.DB, project, storage, channelMapping, rawLayout string
 	return collector, nil
 }
 
-func (c *Collector) layout(station Station) string {
-	if layout := c.rawLayouts[station.Network+"/"+station.Group+"/"+station.Node]; layout != "" {
-		return layout
-	}
-	return c.rawLayout
+func (c collectionPolicy) layout(station Station) string {
+	return c.rawLayouts[station.Network+"/"+station.Group+"/"+station.Node]
 }
 
 func (c *Collector) SetArchiveReader(reader *sql.DB) { c.archive.reader = reader }
@@ -203,7 +221,7 @@ func (c *Collector) Submit(ctx context.Context, topic string, payload []byte, ac
 	}
 	received := time.Now()
 	c.noteArrival(topic, received)
-	ok := c.queue.Push(message{topic: topic, payload: payload, received: received, ack: ack})
+	ok := c.queue.Push(message{policy: c.policy.Load(), topic: topic, payload: payload, received: received, ack: ack})
 	if c.diagnostics != nil {
 		c.diagnostics.notePacket(topic, payload, ok)
 	}
@@ -240,7 +258,9 @@ func (c *Collector) submitConditionLocked() *sync.Cond {
 	return c.submitCond
 }
 
-func (c *Collector) Run(ctx context.Context) error {
+func (c *Collector) Run(ctx context.Context) error { return c.RunReady(ctx, nil) }
+
+func (c *Collector) RunReady(ctx context.Context, ready chan<- struct{}) error {
 	root, err := os.OpenRoot(c.archive.storage)
 	if err != nil {
 		return err
@@ -257,6 +277,9 @@ func (c *Collector) Run(ctx context.Context) error {
 	workers.Go(func() { c.runRecentAudit(finalizeCtx, root) })
 	if c.diagnostics != nil {
 		workers.Go(func() { c.diagnostics.run(finalizeCtx, c) })
+	}
+	if ready != nil {
+		close(ready)
 	}
 	err = c.runLive(ctx, root)
 	stopFinalizer()
@@ -281,9 +304,12 @@ func (c *Collector) runFinalization(ctx context.Context, root *os.Root) {
 			}
 			if !now.Before(nextReconcile) && !c.archive.ingestBusy() {
 				nextReconcile = now.Add(2 * time.Second)
+				if c.CheckBuffer != nil && c.CheckBuffer() != nil {
+					continue
+				}
 				complete, err := c.archive.reconcileDirectFiles(ctx, root, now)
 				if complete {
-					nextReconcile = now.Add(time.Minute)
+					nextReconcile = now.Add(10 * time.Minute)
 				}
 				if err != nil && ctx.Err() == nil {
 					log.Printf("SAC archive index reconciliation: %v", err)
@@ -308,7 +334,8 @@ func (c *Collector) decodeWithLink(item message, count bool, link *int32) (Stati
 		}
 		return station, nil, nil
 	}
-	frames, err := decodeLinked(station, item.payload, c.channelMapping, c.layout(station), link)
+	p := c.packetPolicy(item)
+	frames, err := decodeLinked(station, item.payload, p.layout(station), link)
 	if err != nil && !errors.Is(err, errRawLayout) {
 		if count {
 			c.invalid.Add(1)
@@ -318,7 +345,7 @@ func (c *Collector) decodeWithLink(item message, count bool, link *int32) (Stati
 	}
 	accepted := frames[:0]
 	for _, frame := range frames {
-		if frame.Start.Before(item.received.Add(-c.maxPast)) || frame.Start.After(item.received.Add(c.maxFuture)) {
+		if frame.Start.Before(item.received.Add(-p.maxPast)) || frame.Start.After(item.received.Add(p.maxFuture)) {
 			if count {
 				c.stale.Add(1)
 				c.noteDrop(station, "stale", staleDetail(frame, item.received))
