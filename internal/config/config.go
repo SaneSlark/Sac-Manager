@@ -97,7 +97,24 @@ func (size *FrameCacheMiB) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
+const (
+	DefaultMQTTQueueMiB = 128
+	DefaultJOPENSQueue  = 4096
+)
+
+func (cfg Server) ValidateQueues() error {
+	if cfg.MQTTQueueMiB < 1 || cfg.MQTTQueueMiB > 16384 {
+		return errors.New("MQTT 队列容量应为 1–16384 MiB")
+	}
+	if cfg.JOPENSQueue < 1 || cfg.JOPENSQueue > 131072 {
+		return errors.New("JOPENS 队列容量应为 1–131072 包")
+	}
+	return nil
+}
+
 type Server struct {
+	MQTTQueueMiB   int             `yaml:"mqtt_queue_mib"`
+	JOPENSQueue    int             `yaml:"jopens_queue_packets"`
 	ID             string          `yaml:"id"`
 	Listen         string          `yaml:"listen"`
 	Database       string          `yaml:"database"`
@@ -215,7 +232,7 @@ func LoadServer(path string) (Server, error) {
 }
 
 func ParseServer(path string, data []byte) (Server, error) {
-	cfg := Server{ID: "center", Listen: "127.0.0.1:8080", OnlineFor: time.Minute, FrameCacheMiB: DefaultFrameCacheMiB}
+	cfg := Server{MQTTQueueMiB: DefaultMQTTQueueMiB, JOPENSQueue: DefaultJOPENSQueue, ID: "center", Listen: "127.0.0.1:8080", OnlineFor: time.Minute, FrameCacheMiB: DefaultFrameCacheMiB}
 	configPath, err := filepath.Abs(path)
 	if err != nil {
 		return cfg, err
@@ -227,6 +244,9 @@ func ParseServer(path string, data []byte) (Server, error) {
 	cfg.ConfigPath = configPath
 	if cfg.Database == "" || cfg.Storage == "" || cfg.OnlineFor <= 0 || cfg.Direct == nil {
 		return cfg, errors.New("database, storage, positive online and direct MQTT collection are required")
+	}
+	if err := cfg.ValidateQueues(); err != nil {
+		return cfg, err
 	}
 	if !cfg.FrameCacheMiB.Valid() {
 		return cfg, fmt.Errorf("MemoryCache must be an integer from 1 to %d", maxFrameCacheMiB)
@@ -349,7 +369,7 @@ func Initialize(path string, docker bool) (Server, string, error) {
 	cfg = Server{
 		ID: "SacManager", Listen: "127.0.0.1:8080",
 		Database: "../data/manager.db", Storage: "../storage",
-		OnlineFor: time.Minute, FrameCacheMiB: DefaultFrameCacheMiB,
+		OnlineFor: time.Minute, FrameCacheMiB: DefaultFrameCacheMiB, MQTTQueueMiB: DefaultMQTTQueueMiB, JOPENSQueue: DefaultJOPENSQueue,
 		Admin: AdminAuth{Username: "admin"},
 		Direct: &Direct{
 			Project: "Default", Topics: []string{"+/+/+/U"},
@@ -417,6 +437,15 @@ func RenderSettings(cfg Server) ([]byte, error) {
 	}
 	root := document.Content[0]
 	if err := setScalar(root, "storage", cfg.Storage); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateQueues(); err != nil {
+		return nil, err
+	}
+	if err := setScalar(root, "mqtt_queue_mib", cfg.MQTTQueueMiB); err != nil {
+		return nil, err
+	}
+	if err := setScalar(root, "jopens_queue_packets", cfg.JOPENSQueue); err != nil {
 		return nil, err
 	}
 	if cfg.FrameCacheMiB != DefaultFrameCacheMiB || mappingValue(root, "MemoryCache") != nil {

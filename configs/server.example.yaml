@@ -4,6 +4,8 @@ database: ../data/manager.db
 storage: ../storage
 online: 1m
 MemoryCache: 1024
+mqtt_queue_mib: 128
+jopens_queue_packets: 4096
 webadmin:
   username: admin
   password: ""

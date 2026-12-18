@@ -486,11 +486,12 @@ async function action(kind) {
         <div class="cache-health-heading">
           <h3>实时接收队列</h3>
           <small>当前积压 {{ number(data.queue_depth) }} / {{ number(data.queue_capacity) }} 包</small>
+          <small>内存待写 {{ ((data.pending_bytes || 0) / 1048576).toFixed(2) }} / {{ data.buffer_limit / 1048576 }} MiB</small>
         </div>
         <dl class="cache-metrics">
           <div><dt title="本分钟积压峰值">积压峰值</dt><dd>{{ number(live?.queue_peak) }} <small>包</small></dd>
             <progress v-if="data.queue_capacity" :value="live?.queue_peak || 0" :max="data.queue_capacity" aria-label="队列峰值占比" /></div>
-          <div><dt title="本分钟最长入队等待">最长等待</dt><dd>{{ number(live?.wait_max_ms) }} <small>ms</small></dd></div>
+          <div><dt title="本分钟最长入队等待和写入锁等待">入队 / 等锁</dt><dd>{{ number(live?.wait_max_ms) }} / {{ number(live?.lock_wait_max_ms) }} <small>ms</small></dd></div>
           <div><dt title="本分钟最长批次写入">最长写入</dt><dd>{{ number(live?.write_max_ms) }} <small>ms</small></dd></div>
           <div><dt>时间校正</dt><dd>{{ number(live?.adjusted) }} <small>包</small></dd></div>
         </dl>

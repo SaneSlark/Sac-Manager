@@ -48,7 +48,7 @@ type message struct {
 }
 
 const finalizeQueueLimit = 512
-const backfillQueueLimit = 1024
+const backfillQueueLimit = 4096
 
 // backlogBusyBytes is the ingest backlog at which hour finalization and archive
 // copying yield to the live writer, mirroring the old queue-length gate.
@@ -56,6 +56,11 @@ const backlogBusyBytes = 32 * 1024 * 1024
 
 type Collector struct {
 	CheckBuffer      func() error
+	pendingBytes     atomic.Int64
+	writeSince       atomic.Int64
+	failedSince      atomic.Int64
+	lastWritten      atomic.Int64
+	lastReceived     atomic.Int64
 	policy           atomic.Pointer[collectionPolicy]
 	archive          *Archive
 	rawLayouts       map[string]string
@@ -220,6 +225,7 @@ func (c *Collector) Submit(ctx context.Context, topic string, payload []byte, ac
 		return
 	}
 	received := time.Now()
+	c.lastReceived.Store(received.UnixNano())
 	c.noteArrival(topic, received)
 	ok := c.queue.Push(message{policy: c.policy.Load(), topic: topic, payload: payload, received: received, ack: ack})
 	if c.diagnostics != nil {

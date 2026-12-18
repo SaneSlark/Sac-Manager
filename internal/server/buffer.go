@@ -43,6 +43,35 @@ func checkWritable(dir string) error {
 	return os.Remove(name + ".ok")
 }
 
+var errBufferPaused = errors.New("缓冲存储暂停")
+
+func prepareBuffer(db *sql.DB, dir string) (func() error, error) {
+	var bound bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM buffer_volumes WHERE root=?)", dir).Scan(&bound); err != nil {
+		return nil, err
+	}
+	if !bound {
+		if err := os.MkdirAll(dir, 0750); err != nil {
+			return nil, err
+		}
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, errors.New("缓冲路径不是目录")
+	}
+	guard, err := bindBuffer(db, dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkWritable(dir); err != nil {
+		return nil, fmt.Errorf("缓冲目录写入检查失败: %w", err)
+	}
+	return guard, guard()
+}
+
 // Verify the volume once at startup. The running process only needs directory metadata.
 func bindBuffer(db *sql.DB, dir string) (func() error, error) {
 	// Stat the open handle so Windows captures the file ID before a path replacement.

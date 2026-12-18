@@ -75,13 +75,24 @@ func (s *Server) runtimeConfig() config.Server {
 }
 func (s *Server) publish(cfg config.Server) {
 	d := cfg.Direct
+	if d.MQTT.Broker == "" {
+		s.mqttSince.Store(0)
+	} else {
+		s.mqttSince.CompareAndSwap(0, time.Now().UnixNano())
+	}
+	s.collector.ResizeQueue(int64(cfg.MQTTQueueMiB) << 20)
+	if s.jopens != nil {
+		s.jopens.ResizeQueue(cfg.JOPENSQueue)
+	}
 	s.collector.UpdatePolicy(d.RawLayouts, d.MaxPast, d.MaxFuture, d.ArchiveLateWindow)
 	s.activity.window.Store(int64(cfg.OnlineFor))
 	s.live.Store(&cfg)
 }
 
 type Server struct {
+	paused           *bufferPause
 	live             atomic.Pointer[config.Server]
+	mqttSince        atomic.Int64
 	collector        *wave.Collector
 	checkBuffer      func() error
 	mqttSession      *liveSession
@@ -113,22 +124,15 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 	if cfg.Direct == nil {
 		return errors.New("direct MQTT collection is not configured")
 	}
-	if err := os.MkdirAll(cfg.Storage, 0750); err != nil {
-		return err
-	}
-	if status, err := os.Stat(cfg.Storage); err != nil {
-		return fmt.Errorf("storage: %w", err)
-	} else if !status.IsDir() {
-		return fmt.Errorf("storage must be a directory")
-	}
-	if err := checkWritable(cfg.Storage); err != nil {
-		return fmt.Errorf("缓冲目录写入检查失败: %w", err)
-	}
 	db, err := openDatabase(cfg.Database)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	guard, err := prepareBuffer(db, cfg.Storage)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errBufferPaused, err)
+	}
 
 	if err := initFileSummaries(db); err != nil {
 		return fmt.Errorf("prepare archive index: %w", err)
@@ -168,10 +172,6 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 	if err != nil {
 		return err
 	}
-	guard, err := bindBuffer(db, cfg.Storage)
-	if err != nil {
-		return err
-	}
 	collector.CheckBuffer = guard
 	collector.SetArchiveReader(reader)
 	s := &Server{cfg: cfg, db: db, reader: reader, mqttBroker: direct.MQTT.Broker, catalog: catalog,
@@ -201,6 +201,7 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 	if err != nil {
 		return fmt.Errorf("initialize JOPENS: %w", err)
 	}
+	s.jopens.ResizeQueue(cfg.JOPENSQueue)
 	defer s.jopens.Close()
 	var active liveSession
 	s.mqttSession = &active
@@ -313,7 +314,7 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 		select {
 		case <-monitor.C:
 			if err := guard(); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", errBufferPaused, err)
 			}
 		case err = <-collectorErrors:
 			collectorErrorReceived = true

@@ -591,7 +591,8 @@ func (m *Manager) repairLoop(ctx context.Context, c Config) {
 func (m *Manager) streamBusy() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.liveQueue != nil && len(m.liveQueue) >= cap(m.liveQueue)/2
+	n, limit := m.liveQueue.size()
+	return limit > 0 && n*2 >= limit
 }
 
 func (m *Manager) repairWorker(ctx context.Context, c Config, ids string) {

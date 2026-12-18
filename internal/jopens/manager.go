@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sacmanager/internal/sac"
@@ -78,7 +79,9 @@ type Manager struct {
 	health                    healthRing
 	auto, history             context.CancelFunc
 	stream                    context.CancelFunc
-	liveQueue                 <-chan streamPacket
+	liveQueue                 *streamBuffer
+	queueLimit                int
+	streamDeadline            atomic.Int64
 	active                    map[string]time.Time
 	liveStats, scheduledStats map[string]ChannelStats
 	workers                   sync.WaitGroup
@@ -201,8 +204,11 @@ func (m *Manager) Status() Status {
 	s.PasswordSet = s.Config.Password != ""
 	s.Config.Password = ""
 	s.Stream.Selected = len(s.Config.Channels)
-	s.Stream.QueueDepth = len(m.liveQueue)
-	s.Stream.QueueCapacity = cap(m.liveQueue)
+	s.Stream.QueueDepth, s.Stream.QueueCapacity = m.liveQueue.size()
+	s.Stream.BufferLimit = wave.WriteBufferLimit
+	if m.liveQueue != nil {
+		s.Stream.PendingBytes = m.liveQueue.pendingBytes.Load()
+	}
 	fresh := false
 	if s.Stream.Connected {
 		for _, t := range m.active {
@@ -277,6 +283,7 @@ func (m *Manager) apply(c Config) {
 		}
 		m.active = make(map[string]time.Time)
 		m.liveStats = make(map[string]ChannelStats)
+		m.noteStreamProgress(c, time.Now())
 		m.status.Stream = StreamStatus{Enabled: c.Realtime, CountSince: since}
 		if c.Realtime {
 			ctx, cancel := context.WithCancel(m.ctx)

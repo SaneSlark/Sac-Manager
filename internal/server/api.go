@@ -39,7 +39,30 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 		c.Header("Referrer-Policy", "same-origin")
 		c.Next()
 	})
-	r.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
+	r.GET("/healthz", func(c *gin.Context) {
+		if s.paused != nil {
+			c.JSON(503, gin.H{"ok": false, "stalled": []string{"storage"}})
+			return
+		}
+		now := time.Now()
+		var stalled []string
+		if s.collector != nil {
+			if s.collector.WriteStalled(now) {
+				stalled = append(stalled, "mqtt_write")
+			}
+			if since := s.mqttSince.Load(); since > 0 && now.Sub(time.Unix(0, max(since, s.collector.LastReceived()))) > max(time.Minute, s.runtimeConfig().OnlineFor) {
+				stalled = append(stalled, "mqtt_receive")
+			}
+		}
+		if s.jopens != nil && s.jopens.Stalled(now) {
+			stalled = append(stalled, "jopens_stream")
+		}
+		if len(stalled) > 0 {
+			c.JSON(503, gin.H{"ok": false, "stalled": stalled})
+			return
+		}
+		c.JSON(200, gin.H{"ok": true})
+	})
 	api := r.Group("/api")
 	api.Use(func(c *gin.Context) {
 		admin := s.admin.Load()
@@ -62,6 +85,14 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 			c.AbortWithStatusJSON(428, gin.H{"error": "首次登录请修改管理员密码"})
 			return
 		}
+		if s.paused != nil {
+			switch c.FullPath() {
+			case "/api/session", "/api/admin/password", "/api/admin/shutdown", "/api/settings":
+			default:
+				c.AbortWithStatusJSON(503, gin.H{"error": s.paused.reason, "storage_paused": true, "storage": s.cfg.Storage, "revision": s.paused.revision})
+				return
+			}
+		}
 		if c.Request.Method == http.MethodPut {
 			maxBody := int64(128 * 1024)
 			if c.FullPath() == "/api/settings" || c.FullPath() == "/api/jopens" {
@@ -79,7 +110,12 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 	if s.jopens != nil {
 		s.jopensRoutes(api.Group("/jopens"))
 	}
-	api.GET("/session", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	api.GET("/session", func(c *gin.Context) {
+		if s.paused != nil {
+			c.Header("X-Storage-Paused", "1")
+		}
+		c.Status(http.StatusNoContent)
+	})
 	api.PUT("/admin/password", func(c *gin.Context) {
 		var req struct {
 			Username string
@@ -192,22 +228,24 @@ func query(ctx context.Context, db *sql.DB, statement string, args ...any) ([]ma
 func settingsView(pending config.Server) gin.H {
 	settings := pending.Direct
 	return gin.H{
-		"id":              pending.ID,
-		"listen":          pending.Listen,
-		"database":        pending.Database,
-		"online":          config.DurationText(pending.OnlineFor),
-		"project":         settings.Project,
-		"qos":             settings.SubscriptionQoS(),
-		"raw_layouts":     settings.RawLayouts,
-		"max_future":      config.DurationText(settings.MaxFuture),
-		"storage":         pending.Storage,
-		"archive_targets": pending.ArchiveTargets,
-		"archivetime":     config.DurationText(settings.ArchiveLateWindow),
-		"mqtt_max_past":   config.DurationText(settings.MaxPast),
-		"MemoryCache":     pending.FrameCacheMiB,
-		"mqtt_broker":     settings.MQTT.Broker,
-		"mqtt_username":   settings.MQTT.Username,
-		"topics":          settings.Topics,
+		"id":                   pending.ID,
+		"listen":               pending.Listen,
+		"database":             pending.Database,
+		"online":               config.DurationText(pending.OnlineFor),
+		"project":              settings.Project,
+		"qos":                  settings.SubscriptionQoS(),
+		"raw_layouts":          settings.RawLayouts,
+		"max_future":           config.DurationText(settings.MaxFuture),
+		"storage":              pending.Storage,
+		"archive_targets":      pending.ArchiveTargets,
+		"archivetime":          config.DurationText(settings.ArchiveLateWindow),
+		"mqtt_max_past":        config.DurationText(settings.MaxPast),
+		"MemoryCache":          pending.FrameCacheMiB,
+		"mqtt_queue_mib":       pending.MQTTQueueMiB,
+		"jopens_queue_packets": pending.JOPENSQueue,
+		"mqtt_broker":          settings.MQTT.Broker,
+		"mqtt_username":        settings.MQTT.Username,
+		"topics":               settings.Topics,
 	}
 }
 
@@ -235,6 +273,10 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 		c.Status(204)
 	})
 	api.GET("/settings", func(c *gin.Context) {
+		if s.paused != nil {
+			c.JSON(200, gin.H{"storage_paused": true, "storage": s.cfg.Storage, "error": s.paused.reason, "revision": s.control.revision})
+			return
+		}
 		if s.cfg.ConfigPath == "" {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "当前服务未启用可编辑的配置文件"})
 			return
@@ -266,6 +308,10 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 		c.JSON(200, view)
 	})
 	api.PUT("/settings", func(c *gin.Context) {
+		if s.paused != nil {
+			s.savePausedStorage(c)
+			return
+		}
 		var request struct {
 			Revision          *uint64
 			ID                *string
@@ -280,6 +326,8 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 			ArchiveTargets    *[]config.ArchiveTarget `json:"archive_targets"`
 			MQTTMaxPast       *string                 `json:"mqtt_max_past"`
 			ArchiveLateWindow *string                 `json:"archivetime"`
+			MQTTQueueMiB      *int                    `json:"mqtt_queue_mib"`
+			JOPENSQueue       *int                    `json:"jopens_queue_packets"`
 			FrameCacheMiB     *config.FrameCacheMiB   `json:"MemoryCache"`
 			MQTTBroker        *string                 `json:"mqtt_broker"`
 			MQTTUsername      *string                 `json:"mqtt_username"`
@@ -371,6 +419,18 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 				return
 			}
 			pending.Direct.MaxPast = d
+		}
+		if request.MQTTQueueMiB != nil {
+			pending.MQTTQueueMiB = *request.MQTTQueueMiB
+		}
+		if request.JOPENSQueue != nil {
+			pending.JOPENSQueue = *request.JOPENSQueue
+		}
+		if request.MQTTQueueMiB != nil || request.JOPENSQueue != nil {
+			if err := pending.ValidateQueues(); err != nil {
+				c.JSON(400, gin.H{"error": err.Error()})
+				return
+			}
 		}
 		if request.FrameCacheMiB != nil {
 			if !request.FrameCacheMiB.Valid() {

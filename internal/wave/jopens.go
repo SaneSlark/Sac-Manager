@@ -107,7 +107,7 @@ func (c *Collector) SaveJOPENS(ctx context.Context, frames []Frame) error {
 		}
 	}
 	if len(data.failedWrites) > 0 {
-		return errors.New("JOPENS SAC 写入失败，请检查存储和服务日志")
+		return fmt.Errorf("JOPENS SAC 写入失败：%w", data.firstWriteError)
 	}
 	return nil
 }

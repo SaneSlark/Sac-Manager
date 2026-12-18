@@ -123,14 +123,14 @@ func TestMultiRecordAlignment(t *testing.T) {
 			if err != nil || len(frames) != 4 {
 				t.Fatal(err, len(frames))
 			}
-			stream := make(chan streamPacket, 4)
+			stream := newStreamBuffer(4)
 			new(streamQueueStats).read(t.Context(), bytes.NewReader(raw), map[string]bool{testID: true}, stream)
-			close(stream)
+			stream.close()
 			var w packetWindow
 			var live []wave.Frame
 			emit := func(f wave.Frame) { live = append(live, f) }
 			count := 0
-			for p := range stream {
+			for _, p := range stream.items {
 				count += w.accept(p.clock, p.Frame, emit)
 			}
 			count += w.drain(emit)
@@ -199,13 +199,13 @@ func TestInterleavedStreamAlignment(t *testing.T) {
 	}
 	for _, middle := range []int{2, 8, 0} {
 		raw := slices.Concat(packet(1, 0, 3, false), packet(middle, 0, 4, true), packet(3, 1, 5, false), packet(4, 1, 4, true), packet(5, 2, 4, false))
-		out := make(chan streamPacket, 5)
+		out := newStreamBuffer(5)
 		new(streamQueueStats).read(t.Context(), bytes.NewReader(raw), map[string]bool{testID: true}, out)
-		close(out)
+		out.close()
 		var w packetWindow
 		var got []time.Duration
 		emit := func(f wave.Frame) { got = append(got, f.Start.Sub(start)) }
-		for p := range out {
+		for _, p := range out.items {
 			w.accept(p.clock, p.Frame, emit)
 		}
 		w.drain(emit)
@@ -253,7 +253,7 @@ func TestQueueBackpressurePreservesPackets(t *testing.T) {
 	start := time.Unix(0, 0)
 	var stats streamQueueStats
 	raw := slices.Concat(highPacket(start, 1, 0), highPacket(start, 2, 1))
-	ch := make(chan streamPacket, 1)
+	ch := newStreamBuffer(1)
 	done := make(chan error, 1)
 	go func() { done <- stats.read(t.Context(), bytes.NewReader(raw), map[string]bool{testID: true}, ch) }()
 	deadline := time.Now().Add(time.Second)
@@ -265,8 +265,9 @@ func TestQueueBackpressurePreservesPackets(t *testing.T) {
 	}
 	for seq := 1; seq <= 2; seq++ {
 		select {
-		case p := <-ch:
-			if p.clock.sequence != seq {
+		case <-ch.ready:
+			p, ok := ch.pop()
+			if !ok || p.clock.sequence != seq {
 				t.Fatal(p)
 			}
 		case <-time.After(time.Second):

@@ -200,16 +200,58 @@ func liveGrid(batch liveBatch) sac.Grid {
 	return sac.Grid{Station: batch.station.Node, Channel: batch.key.Channel, Network: batch.station.Network, Group: batch.station.Group, Rate: batch.key.Rate, Hour: time.Unix(batch.key.Hour, 0)}
 }
 
-func (a *Archive) writeLiveTrace(root *os.Root, name string, batches []liveBatch) error {
+// Stage a bounded group of dirty files before asking the device to flush.
+// Each handle remains open until sync, including on replay of unchanged samples.
+type stagedTrace struct {
+	file       *os.File
+	name, temp string
+}
+
+func (t *stagedTrace) finish(root *os.Root, a *Archive) error {
+	err := a.syncLiveFile(t.file, t.name)
+	err = errors.Join(err, t.file.Close())
+	if t.temp != "" {
+		if err == nil {
+			err = root.Rename(t.temp, t.name)
+		}
+		if err != nil {
+			_ = root.Remove(t.temp)
+		}
+	}
+	return err
+}
+
+func (a *Archive) stageTrace(root *os.Root, name string, batches []liveBatch) (*stagedTrace, error) {
 	grid := liveGrid(batches[0])
 	file, err := root.OpenFile(name, os.O_RDWR, 0640)
 	if errors.Is(err, os.ErrNotExist) {
-		return a.createLiveTrace(root, name, grid, batches)
+		temp := path.Join(path.Dir(name), ".sac-"+rand.Text()+".tmp")
+		file, err = root.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0640)
+		if err != nil {
+			return nil, err
+		}
+		points := 0
+		err = a.appendLiveData(file, grid.Rate, &points, batches)
+		if err == nil && points > 0 {
+			err = updateLiveHeader(file, grid, points)
+		}
+		if err != nil || points == 0 {
+			err = errors.Join(err, file.Close(), root.Remove(temp))
+			return nil, err
+		}
+		return &stagedTrace{file, name, temp}, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer file.Close()
+	if err = a.updateTrace(file, name, grid, batches); err != nil {
+		file.Close()
+		return nil, err
+	}
+	return &stagedTrace{file: file, name: name}, nil
+}
+
+func (a *Archive) updateTrace(file *os.File, name string, grid sac.Grid, batches []liveBatch) error {
 	info, err := file.Stat()
 	if err != nil {
 		return err
@@ -230,34 +272,7 @@ func (a *Archive) writeLiveTrace(root *os.Root, name string, batches []liveBatch
 			return err
 		}
 	}
-	// A replay can find data from a previous write whose sync failed.
-	return a.syncLiveFile(file, name)
-}
-
-func (a *Archive) createLiveTrace(root *os.Root, name string, grid sac.Grid, batches []liveBatch) error {
-	temp := path.Join(path.Dir(name), ".sac-"+rand.Text()+".tmp")
-	file, err := root.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0640)
-	if err != nil {
-		return err
-	}
-	defer root.Remove(temp)
-	points := 0
-	if err = a.appendLiveData(file, grid.Rate, &points, batches); err == nil && points > 0 {
-		err = updateLiveHeader(file, grid, points)
-	}
-	if err == nil && points > 0 {
-		err = file.Sync()
-	}
-	if err = errors.Join(err, file.Close()); err != nil {
-		return err
-	}
-	if points == 0 {
-		return nil
-	}
-	if err := root.Rename(temp, name); err != nil {
-		return err
-	}
-	return syncStorageDir(root, path.Dir(name))
+	return nil
 }
 
 func updateLiveHeader(file *os.File, grid sac.Grid, points int) error {

@@ -338,7 +338,7 @@ const effectiveIntervals = computed(() => [...new Set(waveTraces.value.map(({ tr
   Number(trace.interval_ms.toFixed(2))))].sort((a, b) => a - b))
 
 // Settings state
-const emptySettingsForm = () => ({ storage: '', archive_targets: [], archivetime: '', mqtt_max_past: '', MemoryCache: '', mqtt_broker: '', mqtt_username: '', mqtt_password: '', topics: '' })
+const emptySettingsForm = () => ({ storage: '', archive_targets: [], archivetime: '', mqtt_max_past: '', MemoryCache: '', mqtt_queue_mib: '', jopens_queue_packets: '', mqtt_broker: '', mqtt_username: '', mqtt_password: '', topics: '' })
 const settingsForm = reactive(emptySettingsForm())
 const settingsSection = ref('runtime')
 const hourReview = ref(null)
@@ -364,6 +364,27 @@ const settingsStatus = reactive({
 const initial = location.hash.slice(1)
 const page = ref(nav.some(n => n[0] === initial) ? initial : 'overview')
 const title = computed(() => nav.find(n => n[0] === page.value)[1])
+const recovery = ref(null)
+const recoverySaving = ref(false)
+const recoveryError = ref('')
+async function savePausedStorage() {
+  if (recoverySaving.value || !recovery.value) return
+  recoverySaving.value = true
+  recoveryError.value = ''
+  try {
+    const { storage, revision } = recovery.value
+    const result = await (await api('settings', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ storage, revision })
+    })).json()
+    if (result.resumed) window.location.reload()
+    else recoveryError.value = '服务状态已变化，请刷新页面。'
+  } catch (e) {
+    recoveryError.value = e.message
+  } finally {
+    recoverySaving.value = false
+  }
+}
 const authorization = ref(sessionStorage.getItem('sac-auth') || '')
 const usernameInput = ref('')
 const passwordInput = ref('')
@@ -393,6 +414,10 @@ async function api(path, options = {}) {
     const data = await response.json().catch(() => ({}))
     signal.throwIfAborted()
     const message = response.status === 401 ? '登录已失效，请重新登录。' : data?.error || `请求失败 (${response.status})`
+    if (response.status === 503 && data.storage_paused && !recovery.value) {
+      recovery.value = data
+      dialog.value = ''
+    }
     if (response.status === 401) {
       logout()
       loginError.value = message
@@ -421,7 +446,7 @@ async function loadIngestHealth(parentSignal = session.signal) {
   }
 }
 async function load(refreshLive = true, background = false, cursors = fileCursors.value) {
-  if (!authorization.value) return
+  if (!authorization.value || recovery.value) return
   const target = page.value
   if (refreshLive && (target === 'overview' || target === 'stations')) loadLive()
   pageRequest?.abort()
@@ -481,6 +506,8 @@ async function load(refreshLive = true, background = false, cursors = fileCursor
           archivetime: settings.archivetime,
           mqtt_max_past: settings.mqtt_max_past,
           MemoryCache: settings.MemoryCache,
+          mqtt_queue_mib: settings.mqtt_queue_mib,
+          jopens_queue_packets: settings.jopens_queue_packets,
         })
       }
       if (!settingsStatus.mqtt.dirty) {
@@ -545,7 +572,7 @@ async function loadLive(background = false) {
 }
 
 async function loadMQTT() {
-  if (!authorization.value || mqttRequest) return
+  if (recovery.value || !authorization.value || mqttRequest) return
   const request = new AbortController()
   mqttRequest = request
   const timeout = setTimeout(() => {
@@ -625,7 +652,11 @@ async function startSession() {
     sessionStorage.setItem('sac-auth', candidate)
     authorization.value = candidate
     passwordInput.value = ''
-    await Promise.all([load(), loadMQTT()])
+    if (response.headers.get('X-Storage-Paused')) {
+      const status = await (await api('settings')).json()
+      if (status.storage_paused) recovery.value = status
+    }
+    if (!recovery.value) await Promise.all([load(), loadMQTT()])
   } catch (err) {
     loginError.value = err.name === 'TimeoutError' ? '登录超时，请检查网络后重试。'
       : ['SecurityError','QuotaExceededError'].includes(err.name) ? '无法保存登录状态，请检查浏览器的存储设置。'
@@ -687,6 +718,8 @@ function logout() {
   fileCursors.value = ['']
   for (const key of Object.keys(state)) delete state[key]
   authorization.value = ''
+  recovery.value = null
+  recoveryError.value = ''
   selectedProjectId.value = ''
   projectSearch.value = ''
   projectNotice.value = ''
@@ -948,6 +981,8 @@ async function saveSettings(section) {
     archive_targets: settingsForm.archive_targets.map(target => ({ ...target, min_free_gib: Number(target.min_free_gib) || 0 })),
     archivetime: settingsForm.archivetime, mqtt_max_past: settingsForm.mqtt_max_past,
     MemoryCache: Number(settingsForm.MemoryCache),
+    mqtt_queue_mib: Number(settingsForm.mqtt_queue_mib),
+    jopens_queue_packets: Number(settingsForm.jopens_queue_packets),
   } : {
     mqtt_broker: settingsForm.mqtt_broker,
     mqtt_username: settingsForm.mqtt_username,
@@ -1124,7 +1159,7 @@ watch(activeProjectId, id => {
 })
 watch(dialog, value => { if (value) dialogMounted.value = true })
 
-watch(() => page.value === 'overview' && !!authorization.value, (active, _, onCleanup) => {
+watch(() => page.value === 'overview' && !!authorization.value && !recovery.value, (active, _, onCleanup) => {
   if (!active) return
   const poll = setInterval(() => {
     if (!liveRequest) loadLive(true)
@@ -1132,7 +1167,7 @@ watch(() => page.value === 'overview' && !!authorization.value, (active, _, onCl
   }, realtimeRefreshSeconds * 1000)
   onCleanup(() => clearInterval(poll))
 }, { immediate: true })
-watch(() => page.value === 'stations' && stationSource.value === 'mqtt' && !!authorization.value, (active, _, onCleanup) => {
+watch(() => page.value === 'stations' && stationSource.value === 'mqtt' && !!authorization.value && !recovery.value, (active, _, onCleanup) => {
   if (!active) return
   const poll = setInterval(() => {
     if (!liveRequest) loadLive(true)
@@ -1217,6 +1252,19 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
       <ElButton class="login-submit" type="primary" native-type="submit" :loading="loginPending">{{ firstLogin ? '修改密码并登录' : '登录' }}</ElButton>
     </form>
   </main>
+  <main v-else-if="recovery" class="recovery-page">
+    <section class="recovery-panel" aria-labelledby="recovery-heading">
+      <header><strong>Sac Manager</strong><ElButton text :disabled="recoverySaving" @click="logout">退出登录</ElButton></header>
+      <h1 id="recovery-heading">采集和归档已暂停</h1>
+      <p role="alert">{{ recovery.error }}</p>
+      <h2>存储设置</h2>
+      <p>本地缓冲目录 <code>{{ recovery.storage }}</code></p>
+      <p>请确认当前挂载正确。保存后将使用这个目录恢复采集和归档，自动清理本地已缺失文件的索引。即使目录为空也能启用。旧盘文件和已归档数据会保留。</p>
+      <p v-if="recoveryError" role="alert" class="failure">{{ recoveryError }}</p>
+      <p v-if="recoverySaving" role="status">正在核对当前目录并更新数据库，请保持页面打开。</p>
+      <ElButton type="primary" :loading="recoverySaving" @click="savePausedStorage">保存存储设置</ElButton>
+    </section>
+  </main>
   <div v-else class="shell">
     <aside class="sidebar">
       <div class="brand">
@@ -1278,7 +1326,8 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               </div>
               <div>
                 <div class="metric-label">写入队列积压</div>
-                <p>{{ size(ingestLatest.queue_bytes) }}</p>
+                <p>{{ size(ingestLatest.queue_bytes) }} / {{ size(ingestHealth.queue_capacity) }}</p>
+                <small>内存待写 {{ size(ingestHealth.pending_bytes) }} / {{ size(ingestHealth.buffer_limit) }}</small>
               </div>
               <div>
                 <div class="metric-label">入队等待（最大）</div>
@@ -1507,6 +1556,14 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <label>波形缓存容量（MiB）
                   <ElInput v-model="settingsForm.MemoryCache" aria-label="波形缓存容量（MiB）" type="number" min="1" step="1" required @input="markSettingsDirty('storage')" />
                   <span class="settings-note">保存后在线调整内存容量。</span>
+                </label>
+                <label>MQTT 接收队列（MiB）
+                  <ElInput v-model="settingsForm.mqtt_queue_mib" aria-label="MQTT 接收队列（MiB）" type="number" min="1" max="16384" step="1" required @input="markSettingsDirty('storage')" />
+                  <span class="settings-note">缩容时保留积压，容量不足时拒收新包。</span>
+                </label>
+                <label>JOPENS 接收队列（包）
+                  <ElInput v-model="settingsForm.jopens_queue_packets" aria-label="JOPENS 接收队列（包）" type="number" min="1" max="131072" step="1" required @input="markSettingsDirty('storage')" />
+                  <span class="settings-note">在线调整，队列满时等待写入。</span>
                 </label>
                 <label>MQTT 迟到接收时限
                   <ElInput v-model="settingsForm.mqtt_max_past" aria-label="MQTT 迟到接收时限" placeholder="例如 720h" @input="markSettingsDirty('storage')" />

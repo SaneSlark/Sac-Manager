@@ -26,17 +26,28 @@ func (a *Archive) applyDirect(ctx context.Context, root *os.Root, data *segment)
 		return nil
 	}
 	keys := orderedDirectKeys(data.Groups)
-	// Protect the waveform and its metadata together from a concurrent
-	// finalization. Take each hour bucket once, in a fixed order.
-	var buckets [len(a.publishLocks)]bool
-	for _, key := range keys {
-		buckets[a.publishLockIndex(key.Hour)] = true
+	budget, _ := ctx.Value(budgetKey{}).(*RealtimeWriteBudget)
+	waitCtx := ctx
+	start := time.Now()
+	if budget != nil {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, QueueTimeout-budget.Queue)
+		defer cancel()
 	}
-	for i, needed := range buckets {
-		if needed {
-			a.publishLocks[i].Lock()
-			defer a.publishLocks[i].Unlock()
-		}
+	release, err := a.acquireWriters(waitCtx, keys, data.reports != nil)
+	if budget != nil {
+		budget.Queue += time.Since(start)
+	}
+	if err != nil {
+		return err
+	}
+	defer release()
+	if budget != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, WriteTimeout-budget.Write)
+		defer cancel()
+		started := time.Now()
+		defer func() { budget.Write += time.Since(started) }()
 	}
 	if data.reports != nil {
 		var err error
@@ -177,6 +188,7 @@ func (a *Archive) writeDirectSegment(ctx context.Context, root *os.Root, data *s
 		attempts = 1
 	}
 	data.failedWrites = nil
+	data.firstWriteError = nil
 	type trace struct {
 		key     Key
 		batches []liveBatch
@@ -197,7 +209,10 @@ func (a *Archive) writeDirectSegment(ctx context.Context, root *os.Root, data *s
 		}
 		entry.batches = append(entry.batches, liveBatch{report: data.reports[key], key: key, station: group.Station, reference: group.Encoded})
 	}
-	recordFailed := func(names []string) {
+	recordFailed := func(names []string, cause error) {
+		if data.firstWriteError == nil {
+			data.firstWriteError = fmt.Errorf("%s: %w", archiveName(traces[names[0]].key), cause)
+		}
 		if data.failedWrites == nil {
 			data.failedWrites = make(map[string]map[string]struct{})
 		}
@@ -234,7 +249,7 @@ func (a *Archive) writeDirectSegment(ctx context.Context, root *os.Root, data *s
 			}
 			a.writeFailures.Add(uint64(last - first))
 			log.Printf("reserve SAC paths for hour %d failed, %d files skipped: %v", hour, last-first, err)
-			recordFailed(names[first:last])
+			recordFailed(names[first:last], err)
 			first = last
 			continue
 		}
@@ -244,65 +259,104 @@ func (a *Archive) writeDirectSegment(ctx context.Context, root *os.Root, data *s
 			}
 			a.writeFailures.Add(uint64(last - first))
 			log.Printf("create SAC hour directory %s failed, %d files skipped: %v", path.Dir(names[first]), last-first, err)
-			recordFailed(names[first:last])
+			recordFailed(names[first:last], err)
 			first = last
 			continue
 		}
-		group, writeCtx := errgroup.WithContext(ctx)
-		group.SetLimit(writeWorkers)
-		resolved := make([]string, last-first)
-		for i, name := range names[first:last] {
-			if err := rejected[traces[name].key]; err != nil {
-				a.writeFailures.Add(1)
-				log.Printf("reserve SAC path %s failed, skipped: %v", name, err)
-				continue
+		// Bound open descriptors even when thousands of stations arrive at once.
+		const syncGroup = 64
+		dir := path.Dir(names[first])
+		for lo := first; lo < last; lo += syncGroup {
+			shard := names[lo:min(lo+syncGroup, last)]
+			type result struct {
+				trace    *stagedTrace
+				relative string
+				err      error
+				done     bool
 			}
-			group.Go(func() error {
-				if err := writeCtx.Err(); err != nil {
-					return err
+			results := make([]result, len(shard))
+			for attempt := 0; attempt < attempts; attempt++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
 				}
-				entry := traces[name]
-				base := archiveName(entry.key)
-				var lastErr error
-				for attempt := 0; attempt < attempts; attempt++ {
-					relative, err := locateDirectName(root, base, knownNames[name])
-					if err == nil && knownNames[name].archived != "" {
-						err = a.restoreMovedTrace(writeCtx, root, a.directPathID(name), relative)
+				var group errgroup.Group
+				group.SetLimit(writeWorkers)
+				for i, name := range shard {
+					r := &results[i]
+					if r.done {
+						continue
 					}
-					if err == nil {
-						err = a.writeLiveTrace(root, relative, entry.batches)
+					entry := traces[name]
+					if err := rejected[entry.key]; err != nil {
+						r.err, r.done = err, true
+						continue
 					}
-					if err == nil {
-						resolved[i] = relative
+					group.Go(func() error {
+						if err := ctx.Err(); err != nil {
+							r.err = err
+							return nil
+						}
+						r.relative, r.err = locateDirectName(root, archiveName(entry.key), knownNames[name])
+						if r.err == nil && knownNames[name].archived != "" {
+							r.err = a.restoreMovedTrace(ctx, root, a.directPathID(name), r.relative)
+						}
+						if r.err == nil {
+							r.trace, r.err = a.stageTrace(root, r.relative, entry.batches)
+						}
 						return nil
+					})
+				}
+				_ = group.Wait()
+				// Always finish and close staged files, including on cancellation.
+				for i := range results {
+					r := &results[i]
+					if r.trace == nil {
+						continue
 					}
-					lastErr = err
-					if writeCtx.Err() != nil {
-						return writeCtx.Err()
-					}
-					if attempt+1 == attempts {
+					group.Go(func() error { r.err = r.trace.finish(root, a); return nil })
+				}
+				_ = group.Wait()
+				// Publish newly created names durably before letting a later
+				// shard fail or time out. No file is acknowledged on sync failure.
+				var dirErr error
+				for _, r := range results {
+					if r.trace != nil && r.trace.temp != "" && r.err == nil {
+						dirErr = syncStorageDir(root, dir)
 						break
 					}
-					select {
-					case <-writeCtx.Done():
-						return writeCtx.Err()
-					case <-time.After(time.Duration(attempt+1) * 200 * time.Millisecond):
-					}
 				}
-				// One unreadable or locked file must not stop the collector:
-				// keep the other stations writing and report the loss.
-				a.writeFailures.Add(1)
-				log.Printf("write SAC %s failed, skipped: %v", name, lastErr)
-				return nil
-			})
-		}
-		if err := group.Wait(); err != nil {
-			return nil, err
-		}
-		for i, name := range names[first:last] {
-			paths[name] = resolved[i]
-			if resolved[i] == "" {
-				recordFailed([]string{name})
+				retry := false
+				for i, name := range shard {
+					r := &results[i]
+					if r.done {
+						continue
+					}
+					if dirErr != nil && r.trace != nil && r.trace.temp != "" && r.err == nil {
+						r.err = dirErr
+						r.done = true
+					} else if r.err == nil {
+						paths[name] = r.relative
+						r.done = true
+					} else {
+						retry = true
+					}
+					r.trace = nil
+				}
+				if !retry || attempt+1 == attempts {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(time.Duration(attempt+1) * 200 * time.Millisecond):
+				}
+			}
+			for i, name := range shard {
+				if err := results[i].err; err != nil {
+					a.writeFailures.Add(1)
+					log.Printf("write SAC %s failed, skipped: %v", name, err)
+					recordFailed([]string{name}, err)
+				}
 			}
 		}
 		first = last

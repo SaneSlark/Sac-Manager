@@ -18,7 +18,7 @@ import (
 // QoS 0 publish is outstanding every station loses the same window, which is
 // why the callback must never wait.
 //
-// The queue is bounded by QueueCapacityBytes. Overflow is dropped and counted
+// The queue defaults to QueueCapacityBytes and can be resized online. Overflow is dropped and counted
 // instead of blocking the reader: a blocked reader loses packets for all
 // stations, an overflowing one loses only what does not fit. A crash loses
 // whatever is still queued (normally well under a second of data); a graceful
@@ -161,6 +161,38 @@ func (q *Queue) Len() int {
 	return len(q.records) - q.head
 }
 
+// ResizeQueue retains queued messages and their ACKs even when over budget.
+func (c *Collector) ResizeQueue(limit int64) {
+	if limit <= 0 || c.queue == nil {
+		return
+	}
+	c.queue.mu.Lock()
+	c.queue.maxBytes = limit
+	c.queue.mu.Unlock()
+}
+
+func (c *Collector) WriteBuffer() (int64, int64, int64) {
+	return c.queue.Capacity(), c.pendingBytes.Load(), WriteBufferLimit
+}
+
+func (c *Collector) WriteStalled(now time.Time) bool {
+	deadline := now.Add(-time.Minute).UnixNano()
+	if failed := c.failedSince.Load(); failed > 0 && failed < deadline {
+		return true
+	}
+	if since := c.writeSince.Load(); since > 0 && since < deadline {
+		return true
+	}
+	if c.queue == nil {
+		return false
+	}
+	c.queue.mu.Lock()
+	defer c.queue.mu.Unlock()
+	return c.queue.head < len(c.queue.records) && c.queue.records[c.queue.head].received.UnixNano() < deadline && c.lastWritten.Load() < deadline
+}
+
+func (c *Collector) LastReceived() int64 { return c.lastReceived.Load() }
+
 func (q *Queue) Capacity() int64 {
 	if q == nil {
 		return 0
@@ -206,11 +238,12 @@ func (q *Queue) Seal() {
 const (
 	realtimeWindow    = 30 * time.Second
 	realtimeClockLead = 5 * time.Second
-	realtimeBatchSize = 1024
+	realtimeBatchSize = 16384
 	queueTurnSize     = 256
-	maxLiveSamples    = 16 * 1024 * 1024
-	backfillBatchSize = 32
-	backfillQueueSize = 128
+	WriteBufferLimit  = 32 << 20
+	batchDelay        = 4 * time.Second
+	backfillBatchSize = 1024
+	backfillQueueSize = backfillQueueLimit
 	liveFlushInterval = 750 * time.Millisecond
 	archiveGrace      = 2 * time.Minute
 )
@@ -221,12 +254,13 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 	defer flushTicker.Stop()
 
 	realtime := newSegment()
-	receipts := make([]writeReceipt, 0, realtimeBatchSize)
+	receipts := make([]writeReceipt, 0, 1024)
 	backfill := make([]message, 0, backfillQueueSize)
 	var rawCursor int64
 	var nextRawReplay time.Time
 	var nextWriteRetry time.Time
 	lastFlush := time.Now()
+	defer c.pendingBytes.Store(0)
 	flushRealtime := func(writeCtx context.Context) error {
 		if len(receipts) == 0 {
 			return nil
@@ -243,6 +277,7 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 		clear(receipts)
 		receipts = receipts[:0]
 		realtime = newSegment()
+		c.pendingBytes.Store(0)
 		lastFlush = time.Now()
 		return nil
 	}
@@ -279,7 +314,7 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 			receipt.rawDigest = realtime.deferRaw(item, station, item.received)
 			realtime.deferredReceipts++
 			receipts = append(receipts, receipt)
-			if len(receipts) >= realtimeBatchSize || realtime.bytes >= maxLiveSamples {
+			if len(receipts) >= realtimeBatchSize || realtime.bytes >= WriteBufferLimit {
 				return flushRealtime(writeCtx)
 			}
 			return nil
@@ -327,8 +362,9 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 			return nil
 		}
 		realtime.add(station, item.received, frames)
+		c.pendingBytes.Store(int64(realtime.bytes))
 		receipts = append(receipts, receipt)
-		if len(receipts) >= realtimeBatchSize || realtime.bytes >= maxLiveSamples {
+		if len(receipts) >= realtimeBatchSize || realtime.bytes >= WriteBufferLimit {
 			return flushRealtime(writeCtx)
 		}
 		return nil
@@ -434,11 +470,13 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 		c.publishFrameCache(time.Now())
 		c.recentAudit.rotate(now)
 		var err error
-		if c.queue.Len() == 0 || time.Since(lastFlush) >= liveFlushInterval {
+		// Let busy stations accumulate several records per sync. Keep low-volume
+		// traffic responsive and bound the oldest pending batch even under load.
+		if (len(realtime.Groups) < 64 && c.queue.Len() == 0) || time.Since(lastFlush) >= batchDelay {
 			err = flushRealtime(ctx)
 		}
 		pending := len(backfill)
-		if err == nil && pending < backfillQueueLimit {
+		if err == nil && pending > 0 {
 			err = flushBackfill(ctx, backfillBatchSize)
 		}
 		if err == nil && c.writeRecovery.Len() > 0 && c.BacklogBytes() < writeRecoveryIngestMax && !now.Before(nextWriteRetry) {
@@ -519,6 +557,11 @@ func (c *Collector) finishSACBatch(data *segment, receipts []writeReceipt) uint6
 		if item.ack != nil {
 			item.ack()
 		}
+	}
+	if written > 0 {
+		c.failedSince.Store(0)
+	} else if len(data.failedWrites) > 0 {
+		c.failedSince.CompareAndSwap(0, time.Now().UnixNano())
 	}
 	c.recordWritten(written)
 	return written

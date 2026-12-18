@@ -69,6 +69,7 @@ type segment struct {
 	rawDigests       map[string]int
 	AppliedRaw       []string
 	rawReplay        []rawReplay
+	firstWriteError  error
 	failedWrites     map[string]map[string]struct{}
 	retryingWrites   bool
 	deferredReceipts int

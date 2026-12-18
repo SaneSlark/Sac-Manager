@@ -1018,3 +1018,13 @@ h2 { color: #152c4f; font-weight: 700; }
   font: inherit; width: 100%; min-width: 0; padding: 8px; min-height: 34px;
   color: #29415a; border: 1px solid #cbd7e5; border-radius: 6px; background: white;
 }
+
+.recovery-page { min-height:100dvh; overflow:auto; height:100dvh; padding:clamp(16px,5vh,52px) 16px; background:#f1f5fb; }
+.recovery-panel { max-width:660px; margin:0 auto; padding:clamp(18px,4vw,34px); border:1px solid #dce5f1; border-radius:14px; background:#fff; color:#172e50; box-shadow:0 8px 36px #2349770d; overflow-wrap:anywhere; }
+.recovery-panel header { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.recovery-panel header { justify-content:space-between; padding-bottom:12px; border-bottom:1px solid #e4ebf5; }
+.recovery-panel h1 { font-size:22px; margin:22px 0 12px; }
+.recovery-panel h2 { font-size:16px; margin:24px 0 8px; }
+.recovery-panel p { font-size:14px; line-height:1.7; margin:8px 0 14px; }
+.recovery-panel [role=alert] { color:#994208; background:#fff5e9; border-radius:6px; padding:10px 12px; }
+.recovery-panel [role=status] { color:#076d60; }

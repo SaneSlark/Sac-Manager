@@ -158,6 +158,14 @@ func TestLiveSettings(t *testing.T) {
 	if _, err := os.Stat(path + ".audit.jsonl"); !os.IsNotExist(err) {
 		t.Fatal("unexpected audit sidecar")
 	}
+	call("settings", pass, map[string]int{"mqtt_queue_mib": 0}, 400)
+	call("settings", pass, map[string]int{"jopens_queue_packets": 131073}, 400)
+	call("settings", pass, map[string]int{"mqtt_queue_mib": 512, "jopens_queue_packets": 8192}, 200)
+	capacity, _, _ := original.server.collector.WriteBuffer()
+	savedQueues, loadErr := config.LoadServer(path)
+	if loadErr != nil || ctl.current != original || capacity != 512<<20 || savedQueues.MQTTQueueMiB != 512 || savedQueues.JOPENSQueue != 8192 {
+		t.Fatal("online queue resize failed", loadErr, capacity)
+	}
 	call("settings", pass, map[string]int{"MemoryCache": 64}, 200)
 	call("settings", pass, map[string]int{"revision": 0, "MemoryCache": 128}, 409)
 	call("settings", pass, map[string]int{"qos": 0}, 200)

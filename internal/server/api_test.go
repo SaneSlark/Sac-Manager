@@ -17,6 +17,23 @@ import (
 	"sacmanager/internal/wave"
 )
 
+func TestHealthReflectsStalledCollector(t *testing.T) {
+	s := &Server{collector: &wave.Collector{}}
+	ctl := controller{current: &instance{server: s, handler: s.router(nil, fstest.MapFS{})}}
+	for _, code := range []int{200, 503, 200} {
+		if code == 503 {
+			s.mqttSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
+		} else {
+			s.mqttSince.Store(0)
+		}
+		w := httptest.NewRecorder()
+		ctl.ServeHTTP(w, httptest.NewRequest("GET", "/healthz", nil))
+		if w.Code != code || code == 503 && !bytes.Contains(w.Body.Bytes(), []byte("mqtt_receive")) {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestStationActivityQueueDoesNotBlockWhenFull(t *testing.T) {
 	activity := stationActivity{seen: make(map[wave.Station]int64), pending: make(chan activityPacket, 1)}
 	received := time.Now().Add(-time.Minute)

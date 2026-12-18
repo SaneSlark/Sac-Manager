@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -19,6 +20,8 @@ import (
 )
 
 type StreamStatus struct {
+	PendingBytes  int64 `json:"pending_bytes"`
+	BufferLimit   int64 `json:"buffer_limit"`
 	QueueDepth    int   `json:"queue_depth"`
 	QueueCapacity int   `json:"queue_capacity"`
 	Wide          bool  `json:"wide"`
@@ -224,8 +227,8 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 	}
 	m.mu.Unlock()
 
-	frames := make(chan streamPacket, 4096)
 	m.mu.Lock()
+	frames := newStreamBuffer(m.queueLimit)
 	if parent.Err() == nil {
 		m.liveQueue = frames
 	}
@@ -239,15 +242,22 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 	}()
 	done := make(chan error, 1)
 	var queue streamQueueStats
-	go func() { defer close(done); done <- queue.read(ctx, resp.Body, selected, frames); close(frames) }()
+	go func() { defer close(done); done <- queue.read(ctx, resp.Body, selected, frames); frames.close() }()
 	defer func() { cancel(); resp.Body.Close(); <-done }()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	last := time.Now()
 	measured := last
 	var batch []wave.Frame
+	var batchBytes int64
+	batchStart := time.Now()
+
 	windows := map[string]*packetWindow{}
-	emit := func(f wave.Frame) { batch = append(batch, f) }
+	emit := func(f wave.Frame) {
+		batch = append(batch, f)
+		batchBytes += int64(4 * len(f.Samples))
+		frames.pendingBytes.Store(batchBytes)
+	}
 	adjusted := map[string]int{}
 	drain := func(all bool) {
 		for id, w := range windows {
@@ -277,7 +287,8 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 			return nil
 		}
 		// Finish the current batch even when the administrator closes the stream.
-		writeCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		var budget wave.RealtimeWriteBudget
+		writeCtx, finish := context.WithTimeout(budget.Context(context.WithoutCancel(ctx)), wave.QueueTimeout+wave.WriteTimeout)
 		defer finish()
 		var report wave.WriteReport
 		started := time.Now()
@@ -285,7 +296,7 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 		// Reuse the original deadline. SAC checks existing samples again if
 		// the first attempt committed only part of the batch.
 		retried := false
-		if err != nil && writeCtx.Err() == nil {
+		if err != nil && writeCtx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) && budget.Queue < wave.QueueTimeout && budget.Write < wave.WriteTimeout {
 			select {
 			case <-writeCtx.Done():
 			case <-time.After(200 * time.Millisecond):
@@ -294,10 +305,22 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 				err = m.save(wave.WithWriteReport(writeCtx, &report), batch)
 			}
 		}
-		writeMS := time.Since(started).Milliseconds()
+		writeMS := budget.Write.Milliseconds()
+		if budget.Write == 0 && budget.Queue == 0 {
+			writeMS = time.Since(started).Milliseconds()
+		}
+		if err != nil {
+			log.Printf("JOPENS SSS 写入失败 frames=%d lock_wait=%s write=%s: %v", len(batch), budget.Queue, budget.Write, err)
+		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if parent.Err() != nil {
+			// A stopped subscription may still be draining its queue.
+			// Do not replay this batch or attach it to the next session.
+			clear(batch)
+			batch = batch[:0]
+			batchBytes = 0
+			frames.pendingBytes.Store(0)
 			return err
 		}
 		now := time.Now()
@@ -308,11 +331,16 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 		}
 		counts.QueuePeak = max(counts.QueuePeak, int(queue.peak.Swap(0)))
 		counts.WaitMaxMS = max(counts.WaitMaxMS, queue.wait.Swap(0))
+		counts.LockWaitMaxMS = max(counts.LockWaitMaxMS, budget.Queue.Milliseconds())
 		counts.WriteMaxMS = max(counts.WriteMaxMS, writeMS)
 		if err != nil {
 			counts.Failed++
-			return fmt.Errorf("SSS 写盘失败：%w", err)
+			if errors.Is(err, context.DeadlineExceeded) && budget.Queue >= wave.QueueTimeout {
+				return fmt.Errorf("SSS 写入排队超时：%w", err)
+			}
+			return fmt.Errorf("SSS 写盘失败（排队 %d ms，写入 %d ms）：%w", budget.Queue.Milliseconds(), writeMS, err)
 		}
+		m.noteStreamProgress(c, now)
 		counts.WriteReport.Add(report)
 		st := &m.status.Stream
 		previous := st.Samples
@@ -341,12 +369,16 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 		measured = now
 		clear(batch)
 		batch = batch[:0]
+		batchStart = time.Now()
+		batchBytes = 0
+		frames.pendingBytes.Store(0)
 		return nil
 	}
 	var timeoutErr error
 	for {
 		select {
-		case f, ok := <-frames:
+		case <-frames.ready:
+			f, ok := frames.pop()
 			if !ok {
 				drain(true)
 				if err := flush(); err != nil {
@@ -376,17 +408,20 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 			if n := w.accept(f.clock, f.Frame, emit); n > 0 {
 				adjusted[f.id] += n
 			}
-			if len(batch) >= 4096 {
+			if len(batch) >= 16384 || batchBytes >= wave.WriteBufferLimit {
 				if err := flush(); err != nil {
 					return err
 				}
 			}
 		case <-ticker.C:
 			drain(false)
+			if len(windows) >= 64 && len(batch) > 0 && time.Since(batchStart) < min(4*time.Second, time.Duration(c.Timeout)*time.Second) {
+				continue
+			}
 			if err := flush(); err != nil {
 				return err
 			}
-			if len(frames) == 0 && time.Since(last) > time.Duration(c.Timeout)*time.Second {
+			if n, _ := frames.size(); n == 0 && time.Since(last) > time.Duration(c.Timeout)*time.Second {
 				// Stop the reader, then take the normal EOF path. This drains
 				// queued packets and alignment windows even for short timeouts.
 				timeoutErr = fmt.Errorf("%d 秒未收到所选通道波形，请检查台站和订阅权限", c.Timeout)
@@ -401,7 +436,9 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 	}
 }
 
-type streamQueueStats struct{ peak, wait atomic.Int64 }
+type streamQueueStats struct {
+	peak, wait atomic.Int64
+}
 
 func recordPeak(counter *atomic.Int64, value int64) {
 	for old := counter.Load(); old < value; old = counter.Load() {
@@ -413,7 +450,7 @@ func recordPeak(counter *atomic.Int64, value int64) {
 
 // Use blockette 1000 for framing. A single HTTP read may span multiple
 // MiniSEED records or contain only a fragment of a header.
-func (q *streamQueueStats) read(ctx context.Context, body io.Reader, selected map[string]bool, out chan<- streamPacket) error {
+func (q *streamQueueStats) read(ctx context.Context, body io.Reader, selected map[string]bool, out *streamBuffer) error {
 	r := bufio.NewReaderSize(body, 65536)
 	capture := openCapture(selected)
 	if capture != nil {
@@ -486,14 +523,13 @@ func (q *streamQueueStats) read(ctx context.Context, body io.Reader, selected ma
 			}
 			clock.streamRun = run
 			start := time.Now()
-			recordPeak(&q.peak, int64(len(out)))
-			select {
-			case out <- streamPacket{Frame: f, id: id, clock: clock, decodeErr: err}:
-				recordPeak(&q.peak, int64(len(out)))
-				recordPeak(&q.wait, time.Since(start).Milliseconds())
-			case <-ctx.Done():
-				return ctx.Err()
+			packet := streamPacket{Frame: f, id: id, clock: clock, decodeErr: err}
+			n, err := out.push(ctx, packet)
+			if err != nil {
+				return err
 			}
+			recordPeak(&q.peak, int64(n))
+			recordPeak(&q.wait, time.Since(start).Milliseconds())
 		}
 		r.Discard(size)
 	}

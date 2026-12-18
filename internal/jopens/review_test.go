@@ -40,9 +40,9 @@ func TestAbsoluteClockAndComplementaryCoverage(t *testing.T) {
 	if err != nil || !solo[0].Start.Equal(f[1].Start) {
 		t.Fatal(err, solo)
 	}
-	out := make(chan streamPacket, 2)
+	out := newStreamBuffer(2)
 	new(streamQueueStats).read(t.Context(), bytes.NewReader(pair), map[string]bool{testID: true}, out)
-	if len(out) != 2 || !(<-out).Start.Equal(start) || !(<-out).Start.Equal(solo[0].Start) {
+	if len(out.items) != 2 || !out.items[0].Start.Equal(start) || !out.items[1].Start.Equal(solo[0].Start) {
 		t.Fatal("inconsistent stream")
 	}
 	var calls atomic.Int32

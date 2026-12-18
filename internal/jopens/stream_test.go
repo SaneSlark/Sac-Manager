@@ -83,10 +83,10 @@ func TestStreamRejectsUnknownRecordBoundary(t *testing.T) {
 	b := fixture(time.Now().UTC())
 	b[54] = 7
 	for _, raw := range [][]byte{b, fixture(time.Now().UTC())[:500]} {
-		out := make(chan streamPacket, 2)
+		out := newStreamBuffer(2)
 		err := new(streamQueueStats).read(t.Context(), bytes.NewReader(raw), map[string]bool{testID: true}, out)
-		if !errors.Is(err, invalid) || len(out) != 0 {
-			t.Fatal(err, len(out))
+		if !errors.Is(err, invalid) || len(out.items) != 0 {
+			t.Fatal(err, len(out.items))
 		}
 	}
 }

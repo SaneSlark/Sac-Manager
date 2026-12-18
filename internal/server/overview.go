@@ -67,11 +67,7 @@ func (s *Server) overviewRoutes(api *gin.RouterGroup, client mqttStatus) {
 const (
 	healthHistoryMinutes  = 60
 	healthStationsMinutes = 10
-	// ingestStallMS is the enqueue latency that indicates the MQTT callback was
-	// held up; ingestQueueWarnBytes is the backlog at which the archive writer
-	// is falling behind the memory queue.
-	ingestStallMS        = 500
-	ingestQueueWarnBytes = 64 << 20
+	ingestStallMS         = 500
 )
 
 func ingestStatsRow(stats wave.IngestStats) map[string]any {
@@ -149,13 +145,18 @@ func (s *Server) healthRoutes(api *gin.RouterGroup) {
 		alert := asInt64(latest["dropped"])
 		// The ingest queue is memory only: a deep backlog means the archive
 		// writer is falling behind, and a crash would lose what is queued.
-		stall := asInt64(latest["queue_bytes"]) >= ingestQueueWarnBytes || asInt64(latest["push_max_ms"]) >= ingestStallMS
+		limit, pending, capacity := int64(wave.QueueCapacityBytes), int64(0), int64(wave.WriteBufferLimit)
+		if s.collector != nil {
+			limit, pending, capacity = s.collector.WriteBuffer()
+		}
+		warn := limit / 2
+		stall := asInt64(latest["queue_bytes"]) >= warn || asInt64(latest["push_max_ms"]) >= ingestStallMS
 		c.JSON(http.StatusOK, gin.H{
 			"latest": latest, "history": history, "stations": stations,
 			"frame_cache": gin.H{"current": cacheCurrent, "history": cacheHistory},
 			"alert":       alert > 0, "stall": stall, "window_minutes": healthHistoryMinutes,
 			"window_end_minute": windowEnd,
-			"queue_warn_bytes":  ingestQueueWarnBytes, "push_warn_ms": ingestStallMS,
+			"queue_capacity":    limit, "pending_bytes": pending, "buffer_limit": capacity, "queue_warn_bytes": warn, "push_warn_ms": ingestStallMS,
 		})
 	})
 }

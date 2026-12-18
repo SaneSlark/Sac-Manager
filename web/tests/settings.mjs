@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rename, rm } from 'node:fs/promises'
 import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,11 +16,15 @@ let browser, server, exited
 let output = ''
 try {
   execFileSync('go', ['build', '-o', exe, './service/cmd/SacManager'], { cwd: root })
-  server = spawn(exe, [], { cwd: dir, windowsHide: true, env: { ...process.env, GIN_MODE: 'release', SAC_DOCKER: '0' } })
-  exited = once(server, 'exit')
-  server.stderr.on('data', chunk => { output += chunk })
-  for (let i = 0; i < 150 && server.exitCode === null && !output.includes('Web listening'); i++) await delay(100)
-  if (!output.includes('Web listening')) throw Error('Temporary service failed to start. Check that port 8080 is available.')
+  async function startService() {
+    output = ''
+    server = spawn(exe, [], { cwd: dir, windowsHide: true, env: { ...process.env, GIN_MODE: 'release', SAC_DOCKER: '0' } })
+    exited = once(server, 'exit')
+    server.stderr.on('data', chunk => { output += chunk })
+    for (let i = 0; i < 150 && server.exitCode === null && !output.includes('Web listening'); i++) await delay(100)
+    if (!output.includes('Web listening')) throw Error('Temporary service failed to start. Check that port 8080 is available.')
+  }
+  await startService()
   const initial = output.match(/first login\): (\S+)/)[1]
   browser = await chromium.launch({ channel: 'chrome', headless: true })
   const page = await browser.newPage()
@@ -50,6 +54,18 @@ try {
   await page.waitForFunction(input => input.value !== '', await page.getByLabel('归档等待期', { exact: true }).elementHandle())
   assert.equal(await page.getByLabel('归档等待期', { exact: true }).inputValue(), '24h')
   assert.equal(await page.getByLabel('MQTT 迟到接收时限', { exact: true }).inputValue(), '720h')
+  const mqttQueue = page.getByLabel('MQTT 接收队列（MiB）')
+  const streamQueue = page.getByLabel('JOPENS 接收队列（包）')
+  assert.equal(await mqttQueue.inputValue(), '128')
+  assert.equal(await streamQueue.inputValue(), '4096')
+  await mqttQueue.fill('512')
+  await streamQueue.fill('8192')
+  const savedQueues = page.waitForResponse(r => r.url() === settingsURL && r.request().method() === 'PUT')
+  await click('保存存储设置')
+  assert.equal((await savedQueues).status(), 200)
+  const queues = await (await fetch(settingsURL, { headers })).json()
+  assert.equal(queues.mqtt_queue_mib, 512)
+  assert.equal(queues.jopens_queue_packets, 8192)
   await click('服务与账号')
   await page.waitForFunction(input => input.value !== '', await page.getByLabel('服务 ID').elementHandle())
   assert.equal(await page.getByLabel('允许超前时长').inputValue(), '5m')
@@ -89,7 +105,28 @@ try {
   await cutoff.selectOption({ label: '截至现在' })
   assert.deepEqual(errors, [])
   await fetch(origin + '/api/admin/shutdown', { method: 'POST', headers })
-  console.log('Settings browser checks passed')
+  await Promise.race([exited, delay(10000).then(() => { throw Error('shutdown timeout') })])
+  const storage = join(dir, 'storage')
+  const detached = join(dir, 'detached')
+  await rename(storage, detached)
+  await startService()
+  assert.equal((await fetch(origin + '/healthz')).status, 503)
+  await page.reload()
+  await page.getByRole('heading', { name: '采集和归档已暂停' }).waitFor()
+  const resume = page.getByRole('button', { name: '保存存储设置' })
+  assert.ok(await resume.isEnabled())
+  assert.equal(await page.getByLabel('原缓冲目录').count(), 0)
+  await resume.click()
+  await page.getByText(/请检查当前缓冲目录/).waitFor()
+  await rename(detached, storage)
+  const resumed = page.waitForResponse(r => r.url() === settingsURL && r.request().method() === 'PUT')
+  await resume.click()
+  assert.equal((await resumed).status(), 200)
+  await page.getByRole('button', { name: '系统设置', exact: true }).first().waitFor()
+  assert.equal((await fetch(origin + '/healthz')).status, 200)
+  assert.deepEqual(errors, [])
+  await fetch(origin + '/api/admin/shutdown', { method: 'POST', headers })
+  console.log('Settings and buffer recovery browser checks passed')
 } finally {
   await browser?.close()
   if (server && server.exitCode === null) {

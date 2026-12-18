@@ -23,7 +23,8 @@ type Archive struct {
 	liveHour         int64
 	liveOwners       map[int64]map[Key]bool
 	liveOwnersMu     sync.Mutex
-	publishLocks     [24]sync.Mutex
+	publishLocks     [24]sync.RWMutex
+	sourceLocks      [24][2]sync.Mutex
 	finalizeCursor   directHourCursor
 	reconcileCursor  directHourCursor
 	reconcileMissing []missingDirectFile
@@ -33,7 +34,7 @@ type Archive struct {
 	project, storage string
 }
 
-func (a *Archive) publishLock(hour int64) *sync.Mutex {
+func (a *Archive) publishLock(hour int64) *sync.RWMutex {
 	return &a.publishLocks[a.publishLockIndex(hour)]
 }
 

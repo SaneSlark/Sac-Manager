@@ -58,10 +58,6 @@ func releaseResources(r *http.Request) {
 func (ctl *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	switch {
-	case path == "/healthz" && r.Method == "GET":
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte("{\"ok\":true}"))
-		return
 	case r.Method == "PUT" && (path == "/api/settings" || path == "/api/admin/password"), path == "/api/storage/confirm-volume":
 		ctl.Lock()
 		defer ctl.Unlock()
@@ -166,7 +162,7 @@ func Run(ctx context.Context, cfg config.Server, web fs.FS) error {
 	if err != nil {
 		return err
 	}
-	if err = ctl.start(cfg); err != nil {
+	if err = ctl.startOrPause(cfg); err != nil {
 		l.Close()
 		return err
 	}
@@ -214,17 +210,22 @@ loop:
 			ctl.Unlock()
 			recheck.Reset(time.Minute)
 		case <-ticker.C:
-			ctl.RLock()
-			inst := ctl.current
-			if inst != nil {
+			ctl.Lock()
+			if inst := ctl.current; inst != nil {
 				select {
 				case <-inst.done:
-					ctl.RUnlock()
-					break loop
+					if !errors.Is(inst.err, errBufferPaused) {
+						ctl.Unlock()
+						break loop
+					}
+					ctl.resources.Lock()
+					inst.cancel()
+					ctl.pauseBuffer(inst.err)
+					ctl.resources.Unlock()
 				default:
 				}
 			}
-			ctl.RUnlock()
+			ctl.Unlock()
 		}
 	}
 	ctl.Lock()
@@ -247,6 +248,9 @@ loop:
 }
 
 func (ctl *controller) poll() {
+	if ctl.current != nil && ctl.current.server.paused != nil {
+		return
+	}
 	if ctl.cfg.ConfigPath == "" {
 		return
 	}
@@ -298,6 +302,15 @@ func (ctl *controller) save(cfg config.Server) error {
 
 func (ctl *controller) apply(next config.Server) error {
 	prev := ctl.cfg
+	if ctl.current != nil && ctl.current.server.paused != nil {
+		prev.Admin = next.Admin
+		if !reflect.DeepEqual(prev, next) {
+			return errors.New("请先恢复缓冲目录")
+		}
+		ctl.current.server.admin.Store(&next.Admin)
+		ctl.cfg = next
+		return nil
+	}
 	if reflect.DeepEqual(prev, next) {
 		return nil
 	}

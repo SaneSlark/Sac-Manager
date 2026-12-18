@@ -22,6 +22,7 @@ type MinuteCounts struct {
 	Adjusted        int    `json:"adjusted"`
 	QueuePeak       int    `json:"queue_peak"`
 	WaitMaxMS       int64  `json:"wait_max_ms"`
+	LockWaitMaxMS   int64  `json:"lock_wait_max_ms"`
 	WriteMaxMS      int64  `json:"write_max_ms"`
 	wave.WriteReport
 	Enabled    bool  `json:"enabled"`

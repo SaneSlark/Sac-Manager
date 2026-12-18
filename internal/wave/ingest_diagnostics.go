@@ -100,6 +100,9 @@ func (d *ingestDiagnostics) noteGap(key Key, from, to int) {
 }
 
 func (c *Collector) recordWritten(count uint64) {
+	if count > 0 {
+		c.lastWritten.Store(time.Now().UnixNano())
+	}
 	c.written.Add(count)
 	if c.diagnostics != nil {
 		c.diagnostics.written.Add(count)
@@ -107,6 +110,8 @@ func (c *Collector) recordWritten(count uint64) {
 }
 
 func (c *Collector) applyDirect(ctx context.Context, root *os.Root, data *segment) error {
+	c.writeSince.Store(time.Now().UnixNano())
+	defer c.writeSince.Store(0)
 	if c.diagnostics != nil {
 		c.diagnostics.writing.Store(true)
 		defer c.diagnostics.writing.Store(false)
