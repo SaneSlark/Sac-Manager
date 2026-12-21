@@ -944,6 +944,12 @@ h2 { color: #152c4f; font-weight: 700; }
 .ingest-alert { border-color: #f0b7ae; box-shadow: 0 10px 26px rgba(191, 52, 33, 0.14); }
 .ingest-banner { margin-bottom: 16px; }
 .ingest-metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; padding: 0 20px 16px; }
+@media (min-width: 901px) {
+  .ingest-metrics.with-disk { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (min-width: 1500px) {
+  .ingest-metrics.with-disk { grid-template-columns: 1fr 1fr 1.55fr 1fr 1.15fr 1.3fr 0.85fr 1fr; gap: 8px; }
+}
 .ingest-metrics > div { min-width: 0; padding: 12px; border: 1px solid #e6effb; border-radius: 7px; background: #f2f7fe; }
 .ingest-metrics p { margin-top: 6px; font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .ingest-metrics p.danger { color: #b3261e; }

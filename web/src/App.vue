@@ -1347,7 +1347,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 {{ ingestHealthUnavailable ? '统计暂不可用' : ingestAlert ? '告警：正在丢弃数据' : ingestStall ? '注意：归档落后' : ingestMissing ? '统计缺失' : ingestLatest.empty_payload > 0 ? '收到空报文，详见丢帧台站' : ingestLatest.submitted ? '正常' : ingestLatest.minute != null ? '无提交' : '等待统计' }}
               </span>
             </div>
-            <div class="ingest-metrics">
+            <div class="ingest-metrics" :class="{ 'with-disk': diskIO }">
               <div>
                 <div class="metric-label">每分钟提交 / 写入</div>
                 <p>{{ ingestLatest.submitted ?? '—' }} / {{ ingestLatest.written ?? '—' }}</p>
@@ -1369,12 +1369,24 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <div class="metric-label">解码失败 / 时间越界</div>
                 <p>{{ ingestLatest.invalid ?? '—' }} / {{ ingestLatest.stale ?? '—' }}</p>
               </div>
+              <template v-if="diskIO">
+                <div>
+                  <div class="metric-label">繁忙写入周期</div>
+                  <p>{{ diskIO.delay_seconds }} 秒</p>
+                  <small>实时 SAC 同步 {{ diskIO.syncs }} 次</small>
+                </div>
+                <div>
+                  <div class="metric-label">句柄缓存</div>
+                  <p>{{ diskIO.handles }} / {{ diskIO.limit }}</p>
+                  <small v-if="diskIO.hits + diskIO.misses">命中率 {{ (100 * diskIO.hits / (diskIO.hits + diskIO.misses)).toFixed(1) }}%</small>
+                </div>
+                <div>
+                  <div class="metric-label">进程磁盘读写</div>
+                  <p>读 {{ diskRates ? diskRates[0] + '/s' : '—' }}</p>
+                  <small>写 {{ diskRates ? diskRates[1] + '/s' : '—' }}</small>
+                </div>
+              </template>
             </div>
-            <p v-if="diskIO" class="settings-note">
-              繁忙写入周期 {{ diskIO.delay_seconds }} 秒 · 实时 SAC 同步 {{ diskIO.syncs }} 次 · 句柄缓存 {{ diskIO.handles }} / {{ diskIO.limit }}
-              <span v-if="diskIO.hits + diskIO.misses"> · 命中率 {{ (100 * diskIO.hits / (diskIO.hits + diskIO.misses)).toFixed(1) }}%</span>
-              <span v-if="diskRates"> · 进程磁盘读 {{ diskRates[0] }}/s · 写 {{ diskRates[1] }}/s</span>
-            </p>
             <template v-if="ingestBars.length">
               <div class="ingest-chart" role="img" aria-label="每分钟提交量趋势，颜色对应采集状态">
                 <span v-for="row in ingestBars" :key="row.minute"
@@ -1586,7 +1598,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             <section aria-labelledby="settings-buffer-title">
               <div class="panel-heading settings-section-heading">
                 <h2 id="settings-buffer-title">本地采集</h2>
-                <ElButton native-type="button" :disabled="!state.settings || settingsStatus.storage.saving" @click="useMaximumIO">填入最大合并配置</ElButton>
+                <ElButton native-type="button" :disabled="!state.settings || settingsStatus.storage.saving" @click="useMaximumIO">填入低频写入配置</ElButton>
               </div>
               <fieldset class="settings-edit-fields settings-buffer-fields" :disabled="settingsStatus.storage.saving">
                 <label>本地缓冲路径
@@ -1595,9 +1607,9 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 </label>
                 <label>磁盘写入模式
                   <select v-model="settingsForm.io_profile" aria-label="磁盘写入模式" @change="markSettingsDirty('storage')">
-                    <option value="standard">实时优先 · 4 秒 / 32 MiB</option>
-                    <option value="balanced">均衡 · 10 秒 / 128 MiB</option>
-                    <option value="maximum">最大合并 · 30 秒 / 256 MiB</option>
+                    <option value="standard">实时优先 · 5 秒 / 32 MiB</option>
+                    <option value="balanced">均衡模式 · 10 秒 / 128 MiB</option>
+                    <option value="maximum">低频写入 · 30 秒 / 256 MiB</option>
                   </select>
                   <span class="settings-note">每路独立计量。延长合并时间会增加断电时未落盘的数据量。</span>
                 </label>
