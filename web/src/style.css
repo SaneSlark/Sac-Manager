@@ -462,7 +462,19 @@
 .overview-cards { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .mqtt-metric small { display: inline-block; }
 .station-heading, .settings-heading { flex-wrap: wrap; }
-.mqtt-stations { container-type: inline-size; }
+:is(.mqtt-stations, .jo-stations) { container-type: inline-size; }
+:is(.mqtt-stations, .jo-stations) table { line-height: 20px; font-variant-numeric: tabular-nums; }
+:is(.mqtt-stations, .jo-stations) :is(td, th) { padding: 10px 9px; }
+:is(.mqtt-stations, .jo-stations) :is(td, th):first-child { padding-left: 18px; }
+:is(.mqtt-stations, .jo-stations) :is(td, th):last-child:not(.empty) { padding-right: 18px; }
+:is(.mqtt-stations, .jo-stations) tbody td { height: 49px; }
+@container (max-width: 850px) {
+  .jo-stations tbody td { height: auto; }
+}
+@container (max-width: 1000px) {
+  :is(.mqtt-stations, .jo-stations) table { font-size: 12px; }
+  :is(.mqtt-stations, .jo-stations) :is(td, th) { padding-inline: 6px; }
+}
 .station-heading small { margin-left: auto; color: var(--muted); font-size: 11px; }
 .config-path { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .status-heading { flex-wrap: wrap; gap: 8px 12px; }

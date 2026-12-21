@@ -3,9 +3,11 @@ package wave
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"math"
 	"os"
+	"sort"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -217,16 +219,56 @@ func (c *Collector) addCachedGap(data *segment, gap cachedGap) (window, remainde
 	return window, remainder
 }
 
+// Never bridge a valid interval or merge across channels. Longer spans
+// are still split by addCachedGap before decoding.
+func mergeGaps(gaps []cachedGap) []cachedGap {
+	sort.Slice(gaps, func(i, j int) bool {
+		a, b := gaps[i], gaps[j]
+		if a.key.Hour != b.key.Hour {
+			return a.key.Hour < b.key.Hour
+		}
+		if a.key.Node != b.key.Node {
+			return a.key.Node < b.key.Node
+		}
+		if a.key.Channel != b.key.Channel {
+			return a.key.Channel < b.key.Channel
+		}
+		if a.key.Rate != b.key.Rate {
+			return a.key.Rate < b.key.Rate
+		}
+		return a.from < b.from
+	})
+	out := gaps[:0]
+	for _, g := range gaps {
+		if n := len(out); n > 0 && out[n-1].key == g.key && g.from <= out[n-1].to {
+			out[n-1].to = max(g.to, out[n-1].to)
+		} else {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
 func (c *Collector) replayCachedGaps(ctx context.Context, root *os.Root) error {
-	count := min(len(c.cachedGaps), recentReplayBatch)
+	limit := recentReplayBatch
+	if c.IOPolicy().Delay > batchDelay {
+		limit = 64
+	}
+	count := min(len(c.cachedGaps), limit)
 	if count == 0 {
 		return nil
 	}
 	data := newSegment()
 	data.retryingWrites = true
-	var windows [recentReplayBatch]cachedGap
-	for i := range count {
-		window, remaining := c.addCachedGap(data, <-c.cachedGaps)
+	windows := make([]cachedGap, count)
+	for i := range windows {
+		windows[i] = <-c.cachedGaps
+	}
+	if limit > recentReplayBatch {
+		windows = mergeGaps(windows)
+	}
+	for i, gap := range windows {
+		window, remaining := c.addCachedGap(data, gap)
 		windows[i] = window
 		if remaining.to > remaining.from {
 			c.requestCachedGap(remaining.key, remaining.from, remaining.to)
@@ -238,7 +280,7 @@ func (c *Collector) replayCachedGaps(ctx context.Context, root *os.Root) error {
 	c.liveWriting.Store(true)
 	defer c.liveWriting.Store(false)
 	err := c.applyDirect(ctx, root, data)
-	for _, window := range windows[:count] {
+	for _, window := range windows {
 		if window.to <= window.from {
 			continue
 		}
@@ -269,6 +311,7 @@ type recentAudit struct {
 	settling map[recentAuditBlock]cachedGap
 	ready    chan map[recentAuditBlock]cachedGap
 	next     time.Time
+	period   time.Duration
 	checked  atomic.Uint64
 	gaps     atomic.Uint64
 	dropped  atomic.Uint64
@@ -283,13 +326,15 @@ func newRecentAudit() *recentAudit {
 }
 
 func (a *recentAudit) note(parts []cachedFramePart) {
+	// Keep comparable audit coverage when merging several periods.
+	limit := recentAuditMaxBlock * max(1, int((a.period+recentAuditPeriod-1)/recentAuditPeriod))
 	for _, part := range parts {
 		for from := part.from; from < part.to; {
 			block := recentAuditBlock{part.key, from / recentAuditPoints}
 			to := min(part.to, (block.block+1)*recentAuditPoints)
 			if previous, ok := a.incoming[block]; ok {
 				a.incoming[block] = cachedGap{part.key, min(from, previous.from), max(to, previous.to)}
-			} else if len(a.incoming) < recentAuditMaxBlock {
+			} else if len(a.incoming) < limit {
 				a.incoming[block] = cachedGap{part.key, from, to}
 			} else {
 				a.dropped.Add(1)
@@ -299,9 +344,19 @@ func (a *recentAudit) note(parts []cachedFramePart) {
 	}
 }
 
-func (a *recentAudit) rotate(now time.Time) {
+func (a *recentAudit) rotate(now time.Time) { a.rotateWithDelay(now, batchDelay) }
+
+func (a *recentAudit) rotateWithDelay(now time.Time, delay time.Duration) {
+	period := max(recentAuditPeriod, delay+liveFlushInterval)
+	if a.period != period {
+		// Never inspect a snapshot before its writes have had time to settle.
+		if !a.next.IsZero() {
+			a.next = a.next.Add(period - a.period)
+		}
+		a.period = period
+	}
 	if a.next.IsZero() {
-		a.next = now.Add(recentAuditPeriod)
+		a.next = now.Add(period)
 		return
 	}
 	if now.Before(a.next) {
@@ -316,7 +371,7 @@ func (a *recentAudit) rotate(now time.Time) {
 	}
 	a.settling = a.incoming
 	a.incoming = make(map[recentAuditBlock]cachedGap)
-	a.next = now.Add(recentAuditPeriod)
+	a.next = now.Add(period)
 }
 
 func (c *Collector) runRecentAudit(ctx context.Context, root *os.Root) {
@@ -347,7 +402,7 @@ func (c *Collector) auditRecentSAC(ctx context.Context, root *os.Root, windows m
 	if err != nil {
 		return err
 	}
-	var buffer [4 * recentAuditPoints]byte
+	var buffer [4 * 2 * recentAuditPoints]byte
 	for _, base := range bases {
 		for c.BacklogBytes() >= writeRecoveryIngestMax {
 			select {
@@ -383,6 +438,7 @@ func (c *Collector) auditRecentFile(root *os.Root, name string, windows []cached
 		return err
 	}
 	defer file.Close()
+	hintRandomRead(file)
 	header, err := sac.Read(file)
 	if err != nil {
 		return err
@@ -392,13 +448,32 @@ func (c *Collector) auditRecentFile(root *os.Root, name string, windows []cached
 		!header.Start.Equal(time.Unix(key.Hour, 0)) || math.Abs(header.Delta-1/float64(key.Rate)) > 1e-7 {
 		return errLiveHeader
 	}
-	for _, window := range windows {
-		end := min(window.to, header.Points)
+	return c.auditSampleWindows(file, header.Points, windows, buffer)
+}
+
+func (c *Collector) auditSampleWindows(file io.ReaderAt, points int, windows []cachedGap, buffer []byte) error {
+	// Block boundaries can split a continuous frame. Read adjacent windows
+	// together without widening the audit to unobserved samples.
+	if len(windows) > 1 {
+		sort.Slice(windows, func(i, j int) bool { return windows[i].from < windows[j].from })
+	}
+	readFrom, readTo := 0, 0
+	for i, window := range windows {
+		end := min(window.to, points)
 		if end > window.from {
-			values := buffer[:4*(end-window.from)]
-			if _, err := file.ReadAt(values, sampleOffset(window.from)); err != nil {
-				return err
+			if end > readTo {
+				readFrom, readTo = window.from, end
+				for _, next := range windows[i+1:] {
+					if next.from != readTo || min(next.to, points)-readFrom > len(buffer)/4 {
+						break
+					}
+					readTo = min(next.to, points)
+				}
+				if _, err := file.ReadAt(buffer[:4*(readTo-readFrom)], sampleOffset(readFrom)); err != nil {
+					return err
+				}
 			}
+			values := buffer[4*(window.from-readFrom) : 4*(end-readFrom)]
 			gapStart := -1
 			for index := window.from; index < end; index++ {
 				bits := little.Uint32(values[4*(index-window.from):])
@@ -415,8 +490,8 @@ func (c *Collector) auditRecentFile(root *os.Root, name string, windows []cached
 				c.offerAuditGap(window.key, gapStart, end)
 			}
 		}
-		if header.Points < window.to {
-			c.offerAuditGap(window.key, max(window.from, header.Points), window.to)
+		if points < window.to {
+			c.offerAuditGap(window.key, max(window.from, points), window.to)
 		}
 		c.recentAudit.checked.Add(1)
 	}

@@ -23,7 +23,13 @@ var errLiveHeader = errors.New("unreadable live SAC header")
 
 // One sync per trace per write batch, before metadata commit and MQTT ACK.
 func (a *Archive) syncLiveFile(file *os.File, name string) error {
-	if err := file.Sync(); err != nil {
+	a.syncCount.Add(1)
+	started := time.Now()
+	err := file.Sync()
+	if err != nil || time.Since(started) >= 100*time.Millisecond {
+		a.slowSyncUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
+	}
+	if err != nil {
 		return fmt.Errorf("sync %s: %w", name, err)
 	}
 	return nil
@@ -205,10 +211,15 @@ func liveGrid(batch liveBatch) sac.Grid {
 type stagedTrace struct {
 	file       *os.File
 	name, temp string
+	key        Key
+	points     int
 }
 
 func (t *stagedTrace) finish(root *os.Root, a *Archive) error {
 	err := a.syncLiveFile(t.file, t.name)
+	if err == nil && t.temp == "" && a.handles.put(t) {
+		return nil
+	}
 	err = errors.Join(err, t.file.Close())
 	if t.temp != "" {
 		if err == nil {
@@ -223,6 +234,14 @@ func (t *stagedTrace) finish(root *os.Root, a *Archive) error {
 
 func (a *Archive) stageTrace(root *os.Root, name string, batches []liveBatch) (*stagedTrace, error) {
 	grid := liveGrid(batches[0])
+	key := batches[0].key
+	if t := a.handles.take(root, name, key); t != nil {
+		if err := a.extendTraceAt(t, grid, t.points, batches); err != nil {
+			t.file.Close()
+			return nil, err
+		}
+		return t, nil
+	}
 	file, err := root.OpenFile(name, os.O_RDWR, 0640)
 	if errors.Is(err, os.ErrNotExist) {
 		temp := path.Join(path.Dir(name), ".sac-"+rand.Text()+".tmp")
@@ -239,19 +258,22 @@ func (a *Archive) stageTrace(root *os.Root, name string, batches []liveBatch) (*
 			err = errors.Join(err, file.Close(), root.Remove(temp))
 			return nil, err
 		}
-		return &stagedTrace{file, name, temp}, nil
+		return &stagedTrace{file: file, name: name, temp: temp}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err = a.updateTrace(file, name, grid, batches); err != nil {
+	t := &stagedTrace{file: file, name: name, key: key}
+	if err = a.updateTrace(t, grid, batches); err != nil {
 		file.Close()
 		return nil, err
 	}
-	return &stagedTrace{file: file, name: name}, nil
+	return t, nil
 }
 
-func (a *Archive) updateTrace(file *os.File, name string, grid sac.Grid, batches []liveBatch) error {
+func (a *Archive) updateTrace(t *stagedTrace, grid sac.Grid, batches []liveBatch) error {
+	file, name := t.file, t.name
+	hintRandomRead(file)
 	info, err := file.Stat()
 	if err != nil {
 		return err
@@ -264,10 +286,16 @@ func (a *Archive) updateTrace(file *os.File, name string, grid sac.Grid, batches
 	if err != nil {
 		return err
 	}
+	t.points = existing.Points
+	return a.extendTraceAt(t, grid, points, batches)
+}
+func (a *Archive) extendTraceAt(t *stagedTrace, grid sac.Grid, points int, batches []liveBatch) error {
+	file := t.file
 	if err := a.appendLiveData(file, grid.Rate, &points, batches); err != nil {
 		return err
 	}
-	if points != existing.Points {
+	if points != t.points {
+		t.points = points
 		if err := updateLiveHeader(file, grid, points); err != nil {
 			return err
 		}
@@ -334,12 +362,12 @@ func (a *Archive) appendLiveData(file *os.File, rate int, points *int, batches [
 }
 
 func writeLiveRange(file *os.File, start int, samples []byte, points *int, report *WriteReport) error {
-	count := len(samples) / 4
 	if start > *points {
 		if err := fillMissing(file, *points, start); err != nil {
 			return err
 		}
 	}
+	count := len(samples) / 4
 	dst := make([]byte, 4*count)
 	overlap := max(0, min(count, *points-start))
 	if overlap > 0 {
@@ -348,8 +376,23 @@ func writeLiveRange(file *os.File, start int, samples []byte, points *int, repor
 		}
 	}
 	first, last := count, 0
+	flush := func() error {
+		if first >= last {
+			return nil
+		}
+		_, err := file.WriteAt(dst[4*first:4*last], sampleOffset(start+first))
+		first = count
+		return err
+	}
 	for i := 0; i < count; i++ {
 		if i >= overlap || math.IsNaN(float64(math.Float32frombits(little.Uint32(dst[4*i:])))) {
+			// Coalesce nearby corrections but don't dirty a long run of
+			// valid samples between two holes in the same replay.
+			if (i-last)*4 >= 4096 {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
 			sample := int32(little.Uint32(samples[4*i:]))
 			little.PutUint32(dst[4*i:], math.Float32bits(float32(sample)))
 			first = min(first, i)
@@ -365,10 +408,8 @@ func writeLiveRange(file *os.File, start int, samples []byte, points *int, repor
 			}
 		}
 	}
-	if first < last {
-		if _, err := file.WriteAt(dst[4*first:4*last], sampleOffset(start+first)); err != nil {
-			return err
-		}
+	if err := flush(); err != nil {
+		return err
 	}
 	*points = max(*points, start+count)
 	return nil

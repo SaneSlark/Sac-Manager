@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -536,10 +537,48 @@ func openQoS0TestCollector(t *testing.T, dir string) (*Collector, *sql.DB, *os.R
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { collector.Close() })
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { root.Close() })
 	return collector, db, root
+}
+
+func TestMaximumDrainBeforeAck(t *testing.T) {
+	c, db, _ := openQoS0TestCollector(t, t.TempDir())
+	c.ConfigureIO("maximum", 20)
+	if _, _, limit := c.WriteBuffer(); limit != 256<<20 || c.IOPolicy().Delay != 30*time.Second {
+		t.Fatal(c.IOPolicy())
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	start := qos0TestStart()
+	ack := make(chan struct{}, 128)
+	for i := range 64 {
+		for j := range 2 {
+			c.Submit(ctx, fmt.Sprintf("AA/F00A/%08d/U", 18010000+i), raw24Packet(start.Add(time.Duration(j)*2*time.Second)), func() { ack <- struct{}{} })
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for c.decoded.Load() < 128 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(850 * time.Millisecond)
+	pending := c.pendingBytes.Load()
+	early := len(ack)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if early != 0 || pending == 0 || len(ack) != 128 || c.IOStats().Syncs != 64 || c.pendingBytes.Load() != 0 {
+		t.Fatalf("early=%d pending=%d ack=%d stats=%+v", early, pending, len(ack), c.IOStats())
+	}
+	var files int
+	if err := db.QueryRow("SELECT count(*) FROM wave_direct_hours").Scan(&files); err != nil || files != 64 {
+		t.Fatalf("files=%d err=%v", files, err)
+	}
 }

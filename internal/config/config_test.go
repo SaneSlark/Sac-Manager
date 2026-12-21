@@ -195,3 +195,31 @@ direct:
 		t.Fatalf("unrelated config changed: %+v", updated)
 	}
 }
+
+func TestIOProfileSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.yaml")
+	cfg, _, err := Initialize(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, profile := range []string{"maximum", "balanced", "standard"} {
+		cfg.IOProfile = profile
+		cfg.ArchiveMiB = 20
+		if err := SaveSystemSettings(cfg); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := LoadServer(path)
+		if err != nil || saved.IOProfile != profile || saved.ArchiveMiB != 20 {
+			t.Fatalf("profile %q rate %d err %v", saved.IOProfile, saved.ArchiveMiB, err)
+		}
+	}
+	cfg.ArchiveMiB = -1
+	if _, err := RenderSettings(cfg); err == nil {
+		t.Fatal("negative transfer rate accepted")
+	}
+	cfg.ArchiveMiB = 0
+	cfg.IOProfile = "unknown"
+	if _, err := RenderSettings(cfg); err == nil {
+		t.Fatal("unknown profile accepted")
+	}
+}

@@ -156,6 +156,7 @@ func (s *Server) healthRoutes(api *gin.RouterGroup) {
 			"frame_cache": gin.H{"current": cacheCurrent, "history": cacheHistory},
 			"alert":       alert > 0, "stall": stall, "window_minutes": healthHistoryMinutes,
 			"window_end_minute": windowEnd,
+			"disk_io":           s.collector.IOStats(),
 			"queue_capacity":    limit, "pending_bytes": pending, "buffer_limit": capacity, "queue_warn_bytes": warn, "push_warn_ms": ingestStallMS,
 		})
 	})

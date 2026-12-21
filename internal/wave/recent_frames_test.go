@@ -349,3 +349,28 @@ func TestSealScanReportsContinuousCacheGapsAcrossReadChunks(t *testing.T) {
 		t.Fatalf("missing=%d gaps=%v err=%v", missing, gaps, err)
 	}
 }
+
+func TestMergeCachedGaps(t *testing.T) {
+	a, b := Key{Node: "a"}, Key{Node: "b"}
+	got := mergeGaps([]cachedGap{{a, 5, 10}, {b, 0, 1}, {a, 0, 6}, {a, 10, 12}, {a, 14, 18}})
+	if len(got) != 3 || got[0] != (cachedGap{a, 0, 12}) || got[1] != (cachedGap{a, 14, 18}) || got[2] != (cachedGap{b, 0, 1}) {
+		t.Fatal(got)
+	}
+}
+
+func TestAuditSkipsUncoveredSamplesAndReportsShortTail(t *testing.T) {
+	// A NaN outside the requested windows must not trigger a repair.
+	data := make([]byte, sampleOffset(16))
+	little.PutUint32(data[sampleOffset(11):], nanBits)
+	c := &Collector{recentAudit: newRecentAudit(), cachedGaps: make(chan cachedGap, 8)}
+	windows := []cachedGap{{from: 4, to: 8}, {from: 0, to: 4}, {from: 8, to: 10}, {from: 14, to: 20}}
+	if err := c.auditSampleWindows(bytes.NewReader(data), 16, windows, make([]byte, 8*4)); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.cachedGaps) != 1 || c.recentAudit.checked.Load() != 4 {
+		t.Fatalf("gaps=%d checked=%d", len(c.cachedGaps), c.recentAudit.checked.Load())
+	}
+	if gap := <-c.cachedGaps; gap.from != 16 || gap.to != 20 {
+		t.Fatalf("unexpected tail gap %+v", gap)
+	}
+}

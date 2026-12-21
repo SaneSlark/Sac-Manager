@@ -108,6 +108,15 @@ func (a *Archive) commitDirectMetadata(ctx context.Context, data *segment, keys 
 	if err := a.writeStations(ctx, tx, data); err != nil {
 		return err
 	}
+	// Avoid deleting and reinserting the wave_hours_file index entry on
+	// every live batch. Only new or relocated traces need to set relative.
+	refresh, err := tx.PrepareContext(ctx, `UPDATE wave_hours SET
+		network=?6,station_group=?7,arrived=max(arrived,?8),total=?10,missing=NULL,correction_ns=max(correction_ns,?11)
+		WHERE project=?1 AND hour=?2 AND node=?3 AND channel=?4 AND rate=?5 AND relative=?9`)
+	if err != nil {
+		return err
+	}
+	defer refresh.Close()
 	hours, err := tx.PrepareContext(ctx, `INSERT INTO wave_hours(project,hour,node,channel,rate,network,station_group,arrived,relative,total,correction_ns)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project,hour,node,channel,rate) DO UPDATE SET
 		network=excluded.network,station_group=excluded.station_group,arrived=max(arrived,excluded.arrived),
@@ -117,7 +126,8 @@ func (a *Archive) commitDirectMetadata(ctx context.Context, data *segment, keys 
 	}
 	defer hours.Close()
 	directHours, err := tx.PrepareContext(ctx, `INSERT INTO wave_direct_hours(project,hour,node,channel,rate,network,station_group,relative)
-		VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(project,relative) DO UPDATE SET finalized=0,finalize_retry=0,archived_storage=0`)
+		VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(project,relative) DO UPDATE SET finalized=0,finalize_retry=0,archived_storage=0
+		WHERE finalized<>0 OR finalize_retry<>0 OR archived_storage<>0`)
 	if err != nil {
 		return err
 	}
@@ -153,9 +163,18 @@ func (a *Archive) commitDirectMetadata(ctx context.Context, data *segment, keys 
 			// does not exist, or finalization would chase it forever.
 			continue
 		}
-		if _, err := hours.ExecContext(ctx, a.project, key.Hour, key.Node, key.Channel, key.Rate, station.Network, station.Group,
-			now, relative, key.Rate*3600, values.Correction); err != nil {
+		args := []any{a.project, key.Hour, key.Node, key.Channel, key.Rate, station.Network, station.Group,
+			now, relative, key.Rate * 3600, values.Correction}
+		result, err := refresh.ExecContext(ctx, args...)
+		if err != nil {
 			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			if _, err := hours.ExecContext(ctx, args...); err != nil {
+				return err
+			}
 		}
 		if !seenPaths[base] {
 			seenPaths[base] = true

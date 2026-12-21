@@ -103,6 +103,14 @@ const (
 )
 
 func (cfg Server) ValidateQueues() error {
+	switch cfg.IOProfile {
+	case "", "standard", "balanced", "maximum":
+	default:
+		return errors.New("invalid io_profile")
+	}
+	if cfg.ArchiveMiB < 0 || cfg.ArchiveMiB > 1024 {
+		return errors.New("archive_mib_s must be between 0 and 1024")
+	}
 	if cfg.MQTTQueueMiB < 1 || cfg.MQTTQueueMiB > 16384 {
 		return errors.New("MQTT 队列容量应为 1–16384 MiB")
 	}
@@ -113,6 +121,8 @@ func (cfg Server) ValidateQueues() error {
 }
 
 type Server struct {
+	IOProfile      string          `yaml:"io_profile,omitempty"`
+	ArchiveMiB     int             `yaml:"archive_mib_s,omitempty"`
 	MQTTQueueMiB   int             `yaml:"mqtt_queue_mib"`
 	JOPENSQueue    int             `yaml:"jopens_queue_packets"`
 	ID             string          `yaml:"id"`
@@ -441,6 +451,16 @@ func RenderSettings(cfg Server) ([]byte, error) {
 	}
 	if err := cfg.ValidateQueues(); err != nil {
 		return nil, err
+	}
+	if cfg.IOProfile != "" || mappingValue(root, "io_profile") != nil {
+		if err := setScalar(root, "io_profile", cfg.IOProfile); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.ArchiveMiB != 0 || mappingValue(root, "archive_mib_s") != nil {
+		if err := setScalar(root, "archive_mib_s", cfg.ArchiveMiB); err != nil {
+			return nil, err
+		}
 	}
 	if err := setScalar(root, "mqtt_queue_mib", cfg.MQTTQueueMiB); err != nil {
 		return nil, err

@@ -80,6 +80,7 @@ func (s *Server) publish(cfg config.Server) {
 	} else {
 		s.mqttSince.CompareAndSwap(0, time.Now().UnixNano())
 	}
+	s.collector.ConfigureIO(cfg.IOProfile, cfg.ArchiveMiB)
 	s.collector.ResizeQueue(int64(cfg.MQTTQueueMiB) << 20)
 	if s.jopens != nil {
 		s.jopens.ResizeQueue(cfg.JOPENSQueue)
@@ -172,6 +173,7 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 	if err != nil {
 		return err
 	}
+	defer collector.Close()
 	collector.CheckBuffer = guard
 	collector.SetArchiveReader(reader)
 	s := &Server{cfg: cfg, db: db, reader: reader, mqttBroker: direct.MQTT.Broker, catalog: catalog,
@@ -275,7 +277,7 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 		return err
 	}
 	var checkpointWorker sync.WaitGroup
-	checkpointWorker.Go(func() { runCheckpointer(stop, db, checkpoint, cfg.Database+"-wal") })
+	checkpointWorker.Go(func() { runCheckpointer(stop, db, checkpoint, cfg.Database+"-wal", collector) })
 	var activityWorker sync.WaitGroup
 	activityWorker.Go(func() { s.activity.run(stop, cfg.OnlineFor) })
 	var overviewWorker sync.WaitGroup
@@ -333,10 +335,10 @@ const (
 	walWarningThreshold = 128 * 1024 * 1024
 )
 
-func runCheckpointer(ctx context.Context, writer, checkpoint *sql.DB, walPath string) {
+func runCheckpointer(ctx context.Context, writer, checkpoint *sql.DB, walPath string, collector *wave.Collector) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-	nextPassive := time.Now()
+	var lastPassive time.Time
 	var nextWarning time.Time
 	for {
 		select {
@@ -364,10 +366,14 @@ func runCheckpointer(ctx context.Context, writer, checkpoint *sql.DB, walPath st
 				}
 				continue
 			}
-			if time.Now().Before(nextPassive) {
+			interval := 8 * time.Second
+			if info != nil && info.Size() < walReclaimThreshold/2 {
+				interval = max(interval, collector.IOPolicy().Delay)
+			}
+			if now.Sub(lastPassive) < interval {
 				continue
 			}
-			nextPassive = time.Now().Add(8 * time.Second)
+			lastPassive = now
 			frames, flushed, err := state.Checkpoint(ctx, checkpoint)
 			if err != nil && ctx.Err() == nil {
 				log.Printf("SQLite background checkpoint: %v", err)

@@ -135,9 +135,11 @@ func TestInvalidStreamTimesOutAndResubscribes(t *testing.T) {
 
 func TestStreamSessionAndHotStop(t *testing.T) {
 	const secret = "test-secret"
+	var logins, logouts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch strings.TrimPrefix(r.URL.Path, "/jopens-sss/sss/") {
 		case "login;user=reader;pass=" + secret:
+			logins.Add(1)
 			http.SetCookie(w, &http.Cookie{Name: "JSESSIONID", Value: "abc", Path: "/jopens-sss"})
 			fmt.Fprintln(w, "OK login")
 		case "retr;staList=GU.B0061":
@@ -155,6 +157,7 @@ func TestStreamSessionAndHotStop(t *testing.T) {
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
 		case "logout":
+			logouts.Add(1)
 		default:
 			http.Error(w, "ERR", 403)
 		}
@@ -182,6 +185,9 @@ func TestStreamSessionAndHotStop(t *testing.T) {
 		t.Fatal("accepted missing password")
 	}
 	c.Password = secret
+	if err = m.Login(ctx, c); err != nil {
+		t.Fatal(err)
+	}
 	if err = m.Update(ctx, c); err != nil {
 		t.Fatal(err)
 	}
@@ -190,6 +196,9 @@ func TestStreamSessionAndHotStop(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	s := m.Status()
+	if logins.Load() != 1 || logouts.Load() != 0 {
+		t.Fatal("stream did not reuse the settings login")
+	}
 	if !s.Stream.Connected || s.Stream.Online != 1 || s.Stream.Samples != 4 || !s.PasswordSet {
 		t.Fatal(s.Stream)
 	}
@@ -208,11 +217,11 @@ func TestStreamSessionAndHotStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	if err = other.CheckLogin(ctx, c); err != nil {
+	if err = other.Login(ctx, c); err != nil {
 		t.Fatal(err)
 	}
 	c.Address = "http://example.invalid"
-	if err = other.CheckLogin(ctx, c); err == nil || !strings.Contains(err.Error(), "密码") {
+	if err = other.Login(ctx, c); err == nil || !strings.Contains(err.Error(), "密码") {
 		t.Fatal("reused secret across servers")
 	}
 }

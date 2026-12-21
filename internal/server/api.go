@@ -241,6 +241,8 @@ func settingsView(pending config.Server) gin.H {
 		"archivetime":          config.DurationText(settings.ArchiveLateWindow),
 		"mqtt_max_past":        config.DurationText(settings.MaxPast),
 		"MemoryCache":          pending.FrameCacheMiB,
+		"io_profile":           pending.IOProfile,
+		"archive_mib_s":        pending.ArchiveMiB,
 		"mqtt_queue_mib":       pending.MQTTQueueMiB,
 		"jopens_queue_packets": pending.JOPENSQueue,
 		"mqtt_broker":          settings.MQTT.Broker,
@@ -326,6 +328,8 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 			ArchiveTargets    *[]config.ArchiveTarget `json:"archive_targets"`
 			MQTTMaxPast       *string                 `json:"mqtt_max_past"`
 			ArchiveLateWindow *string                 `json:"archivetime"`
+			IOProfile         *string                 `json:"io_profile"`
+			ArchiveMiB        *int                    `json:"archive_mib_s"`
 			MQTTQueueMiB      *int                    `json:"mqtt_queue_mib"`
 			JOPENSQueue       *int                    `json:"jopens_queue_packets"`
 			FrameCacheMiB     *config.FrameCacheMiB   `json:"MemoryCache"`
@@ -426,7 +430,13 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 		if request.JOPENSQueue != nil {
 			pending.JOPENSQueue = *request.JOPENSQueue
 		}
-		if request.MQTTQueueMiB != nil || request.JOPENSQueue != nil {
+		if request.IOProfile != nil {
+			pending.IOProfile = *request.IOProfile
+		}
+		if request.ArchiveMiB != nil {
+			pending.ArchiveMiB = *request.ArchiveMiB
+		}
+		if request.IOProfile != nil || request.ArchiveMiB != nil || request.MQTTQueueMiB != nil || request.JOPENSQueue != nil {
 			if err := pending.ValidateQueues(); err != nil {
 				c.JSON(400, gin.H{"error": err.Error()})
 				return
@@ -613,7 +623,7 @@ func (s *Server) jopensRoutes(g *gin.RouterGroup) {
 			c.JSON(400, gin.H{"error": "登录参数错误"})
 			return
 		}
-		if err := m.CheckLogin(c.Request.Context(), cfg); err != nil {
+		if err := m.Login(c.Request.Context(), cfg); err != nil {
 			c.JSON(400, gin.H{"error": err.Error()})
 			return
 		}

@@ -55,6 +55,8 @@ const backfillQueueLimit = 4096
 const backlogBusyBytes = 32 * 1024 * 1024
 
 type Collector struct {
+	ioPolicy         atomic.Pointer[IOPolicy]
+	archivePace      archivePacer
 	CheckBuffer      func() error
 	pendingBytes     atomic.Int64
 	writeSince       atomic.Int64
@@ -170,6 +172,7 @@ func NewCollector(db *sql.DB, project, storage string, rawLayouts map[string]str
 		notify:         make(chan struct{}, 1),
 		arrivals:       make(map[string]arrivalState),
 	}
+	archive.transfer = collector
 	archive.noteCacheGap = collector.requestCachedGap
 	collector.publishFrameCache(time.Now())
 	return collector, nil
@@ -181,8 +184,13 @@ func (c collectionPolicy) layout(station Station) string {
 
 func (c *Collector) SetArchiveReader(reader *sql.DB) { c.archive.reader = reader }
 
-// Close releases the collector when Run was never started.
-func (c *Collector) Close() error { return nil }
+// Close drops idle handles after the live and history workers stop.
+func (c *Collector) Close() error {
+	if c.archive != nil {
+		c.archive.handles.resize(0)
+	}
+	return nil
+}
 
 // Submit copies the packet into the in-memory queue and returns. It never
 // touches the disk or waits for the archive writer, because a stalled callback
@@ -272,7 +280,7 @@ func (c *Collector) RunReady(ctx context.Context, ready chan<- struct{}) error {
 		return err
 	}
 	defer root.Close()
-	log.Printf("SAC recent frame cache enabled: capacity_bytes=%d, periodic_audit=%s", c.recentFrames.cap, recentAuditPeriod)
+	log.Printf("SAC recent frame cache enabled: capacity_bytes=%d, periodic_audit=%s", c.recentFrames.cap, max(recentAuditPeriod, c.IOPolicy().Delay+liveFlushInterval))
 	c.archive.ingestBusy = func() bool {
 		return c.liveWriting.Load() || c.BacklogBytes() >= backlogBusyBytes
 	}

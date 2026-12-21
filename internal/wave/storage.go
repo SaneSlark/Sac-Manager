@@ -221,7 +221,11 @@ func (a *Archive) archiveTrace(ctx context.Context, local, target *os.Root, targ
 		source.Close()
 		return false, err
 	}
-	digest, created, err := publishSACCopy(ctx, source, target, dest, file.size, "")
+	var input io.ReadSeeker = source
+	if a.transfer != nil {
+		input = pacedSource{source, ctx, a.transfer}
+	}
+	digest, created, err := publishSACCopy(ctx, input, target, dest, file.size, "")
 	source.Close()
 	if err != nil {
 		return false, err

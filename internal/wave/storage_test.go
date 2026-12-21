@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"sacmanager/internal/sac"
@@ -490,4 +492,37 @@ func TestReconcileRemovedClosedSACFiles(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM files WHERE id='deleted'`).Scan(&deleted); err != nil || deleted != 0 {
 		t.Fatalf("deleted trace still listed: %d, error=%v", deleted, err)
 	}
+}
+
+func TestSharedArchivePacer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &Collector{}
+		c.ConfigureIO("maximum", 1)
+		start := time.Now()
+		for range 2 {
+			r := pacedSource{bytes.NewReader(make([]byte, 1<<20)), t.Context(), c}
+			if _, err := io.Copy(io.Discard, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if elapsed := time.Since(start); elapsed < 1900*time.Millisecond || elapsed > 2*time.Second {
+			t.Fatal(elapsed)
+		}
+		c.archive = &Archive{}
+		c.archive.slowSyncUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
+		start = time.Now()
+		slow := pacedSource{bytes.NewReader(make([]byte, 1<<19)), t.Context(), c}
+		if _, err := io.Copy(io.Discard, slow); err != nil {
+			t.Fatal(err)
+		}
+		if d := time.Since(start); d < 1900*time.Millisecond || d > 2100*time.Millisecond {
+			t.Fatal(d)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		r := pacedSource{bytes.NewReader([]byte("x")), ctx, c}
+		if _, err := r.Read(make([]byte, 1)); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	})
 }

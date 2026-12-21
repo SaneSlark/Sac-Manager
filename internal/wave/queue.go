@@ -172,7 +172,7 @@ func (c *Collector) ResizeQueue(limit int64) {
 }
 
 func (c *Collector) WriteBuffer() (int64, int64, int64) {
-	return c.queue.Capacity(), c.pendingBytes.Load(), WriteBufferLimit
+	return c.queue.Capacity(), c.pendingBytes.Load(), int64(c.IOPolicy().Bytes)
 }
 
 func (c *Collector) WriteStalled(now time.Time) bool {
@@ -258,7 +258,7 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 	backfill := make([]message, 0, backfillQueueSize)
 	var rawCursor int64
 	var nextRawReplay time.Time
-	var nextWriteRetry time.Time
+	var nextWriteRetry, backfillStart, nextReplay time.Time
 	lastFlush := time.Now()
 	defer c.pendingBytes.Store(0)
 	flushRealtime := func(writeCtx context.Context) error {
@@ -307,14 +307,16 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 	}
 	clocks := make(mqttClocks)
 	consume := func(item message, writeCtx context.Context) error {
+		policy := c.IOPolicy()
 		var link int32
 		station, frames, err := c.decodeWithLink(item, true, &link)
 		receipt := writeReceipt{item: item}
 		if errors.Is(err, errRawLayout) {
 			receipt.rawDigest = realtime.deferRaw(item, station, item.received)
 			realtime.deferredReceipts++
+			c.pendingBytes.Store(int64(realtime.bytes))
 			receipts = append(receipts, receipt)
-			if len(receipts) >= realtimeBatchSize || realtime.bytes >= WriteBufferLimit {
+			if len(receipts) >= policy.Records || realtime.bytes >= policy.Bytes {
 				return flushRealtime(writeCtx)
 			}
 			return nil
@@ -349,6 +351,9 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 			}
 		}
 		if latest.Before(item.received.Add(-realtimeWindow)) || latest.After(item.received.Add(realtimeClockLead)) {
+			if len(backfill) == 0 {
+				backfillStart = time.Now()
+			}
 			backfill = append(backfill, item)
 			// Keep the out-of-order backlog bounded: draining it faster than the
 			// flush ticker would is what stops an unlucky station set from
@@ -364,7 +369,7 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 		realtime.add(station, item.received, frames)
 		c.pendingBytes.Store(int64(realtime.bytes))
 		receipts = append(receipts, receipt)
-		if len(receipts) >= realtimeBatchSize || realtime.bytes >= WriteBufferLimit {
+		if len(receipts) >= policy.Records || realtime.bytes >= policy.Bytes {
 			return flushRealtime(writeCtx)
 		}
 		return nil
@@ -468,15 +473,21 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 			}
 		}
 		c.publishFrameCache(time.Now())
-		c.recentAudit.rotate(now)
+		policy := c.IOPolicy()
+		auditDelay := policy.Delay
+		light := len(realtime.Groups) < 64 && c.queue.Len() == 0
+		if light && len(backfill) == 0 {
+			auditDelay = batchDelay
+		}
 		var err error
 		// Let busy stations accumulate several records per sync. Keep low-volume
 		// traffic responsive and bound the oldest pending batch even under load.
-		if (len(realtime.Groups) < 64 && c.queue.Len() == 0) || time.Since(lastFlush) >= batchDelay {
+		if light || time.Since(lastFlush) >= policy.Delay || realtime.bytes >= policy.Bytes || len(receipts) >= policy.Records {
 			err = flushRealtime(ctx)
 		}
+		c.recentAudit.rotateWithDelay(time.Now(), auditDelay)
 		pending := len(backfill)
-		if err == nil && pending > 0 {
+		if err == nil && pending > 0 && (policy.Delay <= batchDelay || pending >= backfillBatchSize || time.Since(backfillStart) >= min(4*time.Second, policy.Delay/4)) {
 			err = flushBackfill(ctx, backfillBatchSize)
 		}
 		if err == nil && c.writeRecovery.Len() > 0 && c.BacklogBytes() < writeRecoveryIngestMax && !now.Before(nextWriteRetry) {
@@ -488,7 +499,10 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 			}
 			nextWriteRetry = now.Add(writeRecoveryInterval)
 		}
-		if err == nil && len(c.cachedGaps) > 0 && c.BacklogBytes() < writeRecoveryIngestMax {
+		if err == nil && len(c.cachedGaps) > 0 && c.BacklogBytes() < writeRecoveryIngestMax && (!now.Before(nextReplay) || len(c.cachedGaps) >= 64) {
+			if policy.Delay > batchDelay {
+				nextReplay = now.Add(3 * time.Second)
+			}
 			replayCtx, cancel := context.WithTimeout(ctx, liveFlushInterval)
 			replayErr := c.replayCachedGaps(replayCtx, root)
 			cancel()
@@ -496,10 +510,10 @@ func (c *Collector) runLive(ctx context.Context, root *os.Root) error {
 				log.Printf("SAC cached gap replay: %v", replayErr)
 			}
 		}
-		policy := c.currentPolicy()
+		current := c.currentPolicy()
 		// Scan old deferred packets once at startup. Only explicit overrides can
 		// change the result of a later pass over ambiguous packets.
-		canReplay := nextRawReplay.IsZero() || len(policy.rawLayouts) > 0
+		canReplay := nextRawReplay.IsZero() || len(current.rawLayouts) > 0
 		if err == nil && pending < backfillQueueLimit && c.archive.reader != nil && canReplay && !now.Before(nextRawReplay) {
 			cursor, replayErr := c.replayDeferredRaw(ctx, root, rawCursor)
 			if replayErr != nil && ctx.Err() == nil {

@@ -79,6 +79,7 @@ type Manager struct {
 	health                    healthRing
 	auto, history             context.CancelFunc
 	stream                    context.CancelFunc
+	pendingLogin              *pendingLogin
 	liveQueue                 *streamBuffer
 	queueLimit                int
 	streamDeadline            atomic.Int64
@@ -176,6 +177,8 @@ func newManager(ctx context.Context, db *sql.DB, save func(context.Context, []wa
 func (m *Manager) Close() {
 	m.mu.Lock()
 	m.closed = true
+	pending := m.pendingLogin
+	m.pendingLogin = nil
 	if m.repairCancel != nil {
 		m.repairCancel()
 	}
@@ -189,6 +192,10 @@ func (m *Manager) Close() {
 		m.history()
 	}
 	m.mu.Unlock()
+	if pending != nil {
+		pending.timer.Stop()
+		pending.session.close()
+	}
 	m.workers.Wait()
 	if m.health.stop != nil {
 		m.health.stop()
@@ -205,7 +212,7 @@ func (m *Manager) Status() Status {
 	s.Config.Password = ""
 	s.Stream.Selected = len(s.Config.Channels)
 	s.Stream.QueueDepth, s.Stream.QueueCapacity = m.liveQueue.size()
-	s.Stream.BufferLimit = wave.WriteBufferLimit
+	s.Stream.BufferLimit = int64(m.store.IOPolicy().Bytes)
 	if m.liveQueue != nil {
 		s.Stream.PendingBytes = m.liveQueue.pendingBytes.Load()
 	}

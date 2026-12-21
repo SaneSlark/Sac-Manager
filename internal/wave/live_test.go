@@ -1,6 +1,7 @@
 package wave
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -575,6 +576,132 @@ func TestFillMissingExtendsFileWithNaN(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		if value := math.Float32frombits(little.Uint32(got[4*i:])); !math.IsNaN(float64(value)) {
 			t.Fatalf("sample %d is %v, want NaN", i, value)
+		}
+	}
+}
+
+func TestLRUInvalidation(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	a := &Archive{}
+	a.handles.resize(1)
+	defer a.handles.resize(0)
+	key := Key{Node: "180101AB", Channel: "U", Rate: 100, Hour: 1800000000}
+	write := func(name string, index int) {
+		data := newSegment()
+		st := Station{Node: key.Node}
+		data.addPart(st, Part{Key: key, Index: index, Samples: []int32{1, 2}})
+		trace, err := a.stageTrace(root, name, []liveBatch{{key: key, station: st, reference: data.Groups[key].Encoded}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trace.finish(root, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 3 {
+		write("a", i*2)
+	}
+	if a.handles.hits != 1 {
+		t.Fatal("did not reuse synced handle")
+	}
+	oldRoot := root
+	root, err = os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.WriteFile("a", make([]byte, sampleOffset(6)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if a.handles.take(root, "a", key) != nil {
+		t.Fatal("reused another file with the same name")
+	}
+	if err := root.Remove("a"); err != nil {
+		t.Fatal(err)
+	}
+	write("a", 0)
+	if info, err := oldRoot.Stat("a"); err != nil || info.Size() != sampleOffset(6) {
+		t.Fatal("stale handle was reused")
+	}
+	write("a", 2)
+	write("b", 0)
+	write("b", 2)
+	if a.handles.entries["a"] != nil || a.handles.entries["b"] == nil {
+		t.Fatal("bad eviction")
+	}
+	if err := root.WriteFile("b", []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if a.handles.take(root, "b", key) != nil {
+		t.Fatal("truncated trace reused")
+	}
+}
+
+func TestSparseReplayPreservesValidSamples(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "trace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	const count = 2048
+	points := count
+	values := make([]byte, 4*count)
+	for _, i := range []int{0, 1, count - 1} {
+		little.PutUint32(values[4*i:], nanBits)
+	}
+	little.PutUint32(values[400:], math.Float32bits(42))
+	if _, err := f.WriteAt(values, sampleOffset(0)); err != nil {
+		t.Fatal(err)
+	}
+	samples := make([]byte, len(values))
+	little.PutUint32(samples, 17)
+	little.PutUint32(samples[len(samples)-4:], 19)
+	var report WriteReport
+	if err := writeLiveRange(f, 0, samples, &points, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Added != 3 || report.Conflicts != 1 || report.Duplicates != count-4 {
+		t.Fatal(report)
+	}
+	little.PutUint32(values, math.Float32bits(17))
+	little.PutUint32(values[4:], 0)
+	little.PutUint32(values[len(values)-4:], math.Float32bits(19))
+	if _, err := f.ReadAt(samples, sampleOffset(0)); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(samples, values) {
+		t.Fatal("sparse replay did not preserve existing samples")
+	}
+}
+
+func TestBatchSizePreservesSACContents(t *testing.T) {
+	key := Key{Node: "18010000", Channel: "U", Rate: 1, Hour: 1800000000}
+	var baseline []byte
+	for _, mode := range []string{"standard", "balanced", "maximum"} {
+		c, _, root := openQoS0TestCollector(t, t.TempDir())
+		c.ConfigureIO(mode, 0)
+		period := int(c.IOPolicy().Delay / time.Second)
+		for start := 0; start < 60; start += period {
+			data := newSegment()
+			for i := start; i < min(start+period, 60); i++ {
+				data.addPart(Station{Node: key.Node}, Part{Key: key, Index: i, Samples: []int32{int32(i)}})
+			}
+			if err := c.applyDirect(t.Context(), root, data); err != nil || data.firstWriteError != nil {
+				t.Fatalf("%s: %v %v", mode, err, data.firstWriteError)
+			}
+		}
+		content, err := root.ReadFile(archiveName(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if baseline == nil {
+			baseline = content
+		} else if !bytes.Equal(content, baseline) {
+			t.Fatalf("%s changed SAC header or samples", mode)
 		}
 	}
 }

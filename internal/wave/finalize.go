@@ -153,6 +153,9 @@ func (a *Archive) finalizeDirectHour(ctx context.Context, item directHour, now t
 			return err
 		}
 	}
+	a.handles.discard(base)
+	a.handles.discard(item.names.archived)
+	a.handles.discard(item.names.renameTo)
 	relative, err := resolveDirectName(root, base, item.names)
 	if err != nil {
 		return err

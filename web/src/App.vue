@@ -39,8 +39,8 @@ const nav = [
   ['files', 'SAC 文件', Document], ['storage', '系统设置', Setting],
 ]
 const columns = {
-  stations: [['station','台站编号'],['project_names','项目'],['status','状态'],['network','网络'],['station_group','台站组'],['channels','分量'],['sample_rates_hz','采样率'],['files','SAC 文件数'],['latest','最近处理波形时间'],['seen','最新数据包时间']],
-  live: [['station','台站编号'],['network','网络'],['station_group','台站组'],['channels','分量'],['sample_rates_hz','采样率'],['files','SAC 文件数'],['latest','最近处理波形时间'],['seen','最新数据包时间']],
+  stations: [['station','台站编号'],['project_names','项目'],['status','状态'],['network','网络'],['station_group','台站组'],['channels','分量'],['sample_rates_hz','采样率'],['files','SAC 文件数'],['latest','最新波形时间'],['seen','最新数据时间']],
+  live: [['station','台站编号'],['network','网络'],['station_group','台站组'],['channels','分量'],['sample_rates_hz','采样率'],['files','SAC 文件数'],['latest','最新波形时间'],['seen','最新数据时间']],
   files: [['name','文件名'],['project','项目'],['station','台站编号'],['channel','分量'],['sample_rate_hz','采样率'],['start','波形开始时间'],['points','归档总点数'],['recorded_points','有效点数'],['missing','缺失点数'],['size','大小']],
 }
 const archivePhases = { checking: '检测中', processing: '检查并转存', idle: '等待下次检查', retry: '待重试', stalled: '长时间未响应' }
@@ -61,6 +61,8 @@ function updateStationDetails(stations) {
 }
 const liveLoading = ref(false)
 const ingestHealth = shallowRef(null)
+const diskIO = computed(() => ingestHealth.value?.disk_io)
+const diskRates = shallowRef(null)
 const ingestHealthUnavailable = ref(false)
 const mqtt = shallowRef(null)
 const mqttUnavailable = ref(false)
@@ -232,12 +234,24 @@ function show(value, key) {
   return value
 }
 
-function showCell(row, key) {
-  const ns = key === 'latest' ? row.last_sample_ns : key === 'seen' ? row.seen_ns : null
-  // Keep the subsecond digits out of JS Number and Date.
+const stationClock = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium',
+})
+
+function stationTime(value, ns) {
+  // Keep fractional digits out of Date to preserve microseconds.
   if (typeof ns === 'string' && /^\d{10,}$/.test(ns)) {
-    return seenFormat.format(new Date(Number(ns.slice(0, -9)) * 1000)) + '.' + ns.slice(-9)
+    return stationClock.format(Number(ns.slice(0, -9)) * 1000) + '.' + ns.slice(-9, -3)
   }
+  if (!value) return '—'
+  const time = new Date(typeof value === 'number' ? value * 1000 : value)
+  const fraction = String(value).match(/\.(\d{1,6})/)?.[1] || ''
+  return stationClock.format(time) + '.' + fraction.padEnd(6, '0')
+}
+
+function showCell(row, key) {
+  if (key === 'latest') return stationTime(row.latest, row.last_sample_ns)
+  if (key === 'seen') return stationTime(row.seen, row.seen_ns)
   if (key === 'project' && row.project_deleted) return `${row.project}（已删除）`
   if (key === 'sample_rates_hz' && row[key]) return `${row[key]} Hz`
   if (key === 'sample_rate_hz') {
@@ -338,7 +352,7 @@ const effectiveIntervals = computed(() => [...new Set(waveTraces.value.map(({ tr
   Number(trace.interval_ms.toFixed(2))))].sort((a, b) => a - b))
 
 // Settings state
-const emptySettingsForm = () => ({ storage: '', archive_targets: [], archivetime: '', mqtt_max_past: '', MemoryCache: '', mqtt_queue_mib: '', jopens_queue_packets: '', mqtt_broker: '', mqtt_username: '', mqtt_password: '', topics: '' })
+const emptySettingsForm = () => ({ storage: '', archive_targets: [], archivetime: '', mqtt_max_past: '', MemoryCache: '', io_profile: 'standard', archive_mib_s: 0, mqtt_queue_mib: '', jopens_queue_packets: '', mqtt_broker: '', mqtt_username: '', mqtt_password: '', topics: '' })
 const settingsForm = reactive(emptySettingsForm())
 const settingsSection = ref('runtime')
 const hourReview = ref(null)
@@ -433,6 +447,12 @@ async function loadIngestHealth(parentSignal = session.signal) {
   try {
     const data = await (await api('ingest/health', { signal })).json()
     if (!parentSignal.aborted) {
+      const before = diskIO.value
+      const after = data.disk_io
+      const seconds = (after?.sample_ms - before?.sample_ms) / 1000
+      diskRates.value = seconds > 0 && after.read_bytes >= before.read_bytes && after.write_bytes >= before.write_bytes
+        ? [size(Math.round((after.read_bytes - before.read_bytes) / seconds)), size(Math.round((after.write_bytes - before.write_bytes) / seconds))]
+        : null
       ingestHealth.value = data
       ingestHealthUnavailable.value = false
     }
@@ -506,6 +526,8 @@ async function load(refreshLive = true, background = false, cursors = fileCursor
           archivetime: settings.archivetime,
           mqtt_max_past: settings.mqtt_max_past,
           MemoryCache: settings.MemoryCache,
+          io_profile: settings.io_profile || 'standard',
+          archive_mib_s: settings.archive_mib_s ?? 0,
           mqtt_queue_mib: settings.mqtt_queue_mib,
           jopens_queue_packets: settings.jopens_queue_packets,
         })
@@ -954,6 +976,14 @@ async function testMQTT() {
     if (!active.signal.aborted) probe.error = e.message
   } finally { probe.busy = false }
 }
+function useMaximumIO() {
+  settingsForm.io_profile = 'maximum'
+  settingsForm.MemoryCache = Math.max(2048, Number(settingsForm.MemoryCache) || 0)
+  settingsForm.mqtt_queue_mib = Math.max(256, Number(settingsForm.mqtt_queue_mib) || 0)
+  settingsForm.archive_mib_s = Math.min(20, Number(settingsForm.archive_mib_s) || 20)
+  markSettingsDirty('storage')
+}
+
 function markSettingsDirty(section) {
   if (section === 'mqtt') probe.message = probe.error = ''
   if (!settingsStatus[section].dirty) settingsStatus[section].revision = state.settings?.revision
@@ -981,6 +1011,8 @@ async function saveSettings(section) {
     archive_targets: settingsForm.archive_targets.map(target => ({ ...target, min_free_gib: Number(target.min_free_gib) || 0 })),
     archivetime: settingsForm.archivetime, mqtt_max_past: settingsForm.mqtt_max_past,
     MemoryCache: Number(settingsForm.MemoryCache),
+    io_profile: settingsForm.io_profile,
+    archive_mib_s: Number(settingsForm.archive_mib_s),
     mqtt_queue_mib: Number(settingsForm.mqtt_queue_mib),
     jopens_queue_packets: Number(settingsForm.jopens_queue_packets),
   } : {
@@ -1338,6 +1370,11 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <p>{{ ingestLatest.invalid ?? '—' }} / {{ ingestLatest.stale ?? '—' }}</p>
               </div>
             </div>
+            <p v-if="diskIO" class="settings-note">
+              繁忙写入周期 {{ diskIO.delay_seconds }} 秒 · 实时 SAC 同步 {{ diskIO.syncs }} 次 · 句柄缓存 {{ diskIO.handles }} / {{ diskIO.limit }}
+              <span v-if="diskIO.hits + diskIO.misses"> · 命中率 {{ (100 * diskIO.hits / (diskIO.hits + diskIO.misses)).toFixed(1) }}%</span>
+              <span v-if="diskRates"> · 进程磁盘读 {{ diskRates[0] }}/s · 写 {{ diskRates[1] }}/s</span>
+            </p>
             <template v-if="ingestBars.length">
               <div class="ingest-chart" role="img" aria-label="每分钟提交量趋势，颜色对应采集状态">
                 <span v-for="row in ingestBars" :key="row.minute"
@@ -1547,11 +1584,26 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
 
           <form v-else-if="settingsSection === 'storage'" class="panel settings-config interactive-form" @submit.prevent="saveSettings('storage')">
             <section aria-labelledby="settings-buffer-title">
-              <div class="panel-heading"><h2 id="settings-buffer-title">本地采集</h2></div>
+              <div class="panel-heading settings-section-heading">
+                <h2 id="settings-buffer-title">本地采集</h2>
+                <ElButton native-type="button" :disabled="!state.settings || settingsStatus.storage.saving" @click="useMaximumIO">填入最大合并配置</ElButton>
+              </div>
               <fieldset class="settings-edit-fields settings-buffer-fields" :disabled="settingsStatus.storage.saving">
                 <label>本地缓冲路径
                   <ElInput v-model="settingsForm.storage" aria-label="本地缓冲路径" @input="markSettingsDirty('storage')" />
                   <span class="settings-note">切换缓冲路径前请先复制完整目录。使用空目录时请配套新数据库。</span>
+                </label>
+                <label>磁盘写入模式
+                  <select v-model="settingsForm.io_profile" aria-label="磁盘写入模式" @change="markSettingsDirty('storage')">
+                    <option value="standard">实时优先 · 4 秒 / 32 MiB</option>
+                    <option value="balanced">均衡 · 10 秒 / 128 MiB</option>
+                    <option value="maximum">最大合并 · 30 秒 / 256 MiB</option>
+                  </select>
+                  <span class="settings-note">每路独立计量。延长合并时间会增加断电时未落盘的数据量。</span>
+                </label>
+                <label>归档总限速（MiB/s）
+                  <ElInput v-model="settingsForm.archive_mib_s" aria-label="归档总限速（MiB/s）" type="number" min="0" max="1024" step="1" required @input="markSettingsDirty('storage')" />
+                  <span class="settings-note">0 表示不限速。启用限速后，实时写入繁忙时自动降速。</span>
                 </label>
                 <label>波形缓存容量（MiB）
                   <ElInput v-model="settingsForm.MemoryCache" aria-label="波形缓存容量（MiB）" type="number" min="1" step="1" required @input="markSettingsDirty('storage')" />
@@ -1780,15 +1832,15 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
           <button type="button" :aria-pressed="stationSource === 'jopens'" @click="stationSource = 'jopens'"><DataLine />JOPENS 台站</button>
         </nav>
         <Jopens ref="jopensStations" view="stations" v-if="page === 'stations' && stationSource === 'jopens'"
-          :api="api" :projects-for-station="projectsForStation" :station-filters="StationFilters" :file-refresh-seconds="refreshSeconds" />
+          :api="api" :projects-for-station="projectsForStation" :station-filters="StationFilters" :realtime-refresh-seconds="realtimeRefreshSeconds" />
         <article v-else class="panel table-panel" :class="{ 'mqtt-stations': page === 'stations' }">
           <template v-if="page === 'stations'">
             <div class="panel-heading station-heading">
               <h2>MQTT 台站列表 <span v-if="stationLive" class="badge good">在线 {{ stationLive.online }} 台</span></h2>
-              <small v-if="liveError" role="status">台站在线状态暂不可用</small>
-              <small v-else><template v-if="stationLive">最近 {{ stationLive.window_seconds }} 秒收到波形包为在线 · </template>实时状态每 {{ realtimeRefreshSeconds }} 秒刷新</small>
+              <small>实时状态每 {{ realtimeRefreshSeconds }} 秒刷新</small>
             </div>
             <StationFilters v-model:search="stationSearch" v-model:filter="stationFilter" label="搜索 MQTT 台站" />
+            <p v-if="liveError" class="failure" role="status">台站在线状态暂不可用</p>
           </template>
           <form v-if="page==='files'" class="panel-heading search archive-search" @submit.prevent="searchFiles">
             <label>起始日期 <input v-model="fileFrom" type="date" required /></label>

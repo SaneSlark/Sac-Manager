@@ -14,6 +14,10 @@ import (
 )
 
 type Archive struct {
+	handles          traceCache
+	transfer         *Collector
+	syncCount        atomic.Uint64
+	slowSyncUntil    atomic.Int64
 	db               *sql.DB
 	reader           *sql.DB
 	ingestBusy       func() bool

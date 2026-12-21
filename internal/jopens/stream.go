@@ -84,7 +84,14 @@ func (s *session) close() {
 	}
 }
 
-func (m *Manager) CheckLogin(ctx context.Context, c Config) error {
+type pendingLogin struct {
+	session                     *session
+	timer                       *time.Timer
+	address, username, password string
+}
+
+// Login keeps the authenticated session available for the next matching stream.
+func (m *Manager) Login(ctx context.Context, c Config) error {
 	base, err := endpoint(c.Address)
 	if err != nil {
 		return err
@@ -92,6 +99,10 @@ func (m *Manager) CheckLogin(ctx context.Context, c Config) error {
 	c.Address = base
 	c.Realtime = true
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return context.Canceled
+	}
 	err = m.credentials(&c)
 	current := m.status.Config
 	connected := m.status.Stream.Connected && c.Address == current.Address && c.Username == current.Username && c.Password == current.Password
@@ -103,10 +114,47 @@ func (m *Manager) CheckLogin(ctx context.Context, c Config) error {
 		return err
 	}
 	s, err := login(ctx, c)
-	if err == nil {
-		s.close()
+	if err != nil {
+		return err
 	}
-	return err
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		s.close()
+		return context.Canceled
+	}
+	old := m.pendingLogin
+	p := &pendingLogin{session: s, address: c.Address, username: c.Username, password: c.Password}
+	m.pendingLogin = p
+	p.timer = time.AfterFunc(10*time.Minute, func() {
+		m.mu.Lock()
+		if m.pendingLogin != p {
+			m.mu.Unlock()
+			return
+		}
+		m.pendingLogin = nil
+		m.mu.Unlock()
+		s.close()
+	})
+	m.mu.Unlock()
+	if old != nil {
+		old.timer.Stop()
+		old.session.close()
+	}
+	return nil
+}
+
+func (m *Manager) streamSession(ctx context.Context, c Config) (*session, error) {
+	m.mu.Lock()
+	p := m.pendingLogin
+	if p != nil && p.address == c.Address && p.username == c.Username && p.password == c.Password && ctx.Err() == nil {
+		m.pendingLogin = nil
+		p.timer.Stop()
+		m.mu.Unlock()
+		return p.session, nil
+	}
+	m.mu.Unlock()
+	return login(ctx, c)
 }
 
 const stationLimit = 960
@@ -200,7 +248,7 @@ func (m *Manager) subscribe(ctx context.Context, c Config) {
 func (m *Manager) runStream(parent context.Context, c Config, stations string, selected map[string]bool) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	s, err := login(ctx, c)
+	s, err := m.streamSession(ctx, c)
 	if err != nil {
 		return err
 	}
@@ -408,14 +456,15 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 			if n := w.accept(f.clock, f.Frame, emit); n > 0 {
 				adjusted[f.id] += n
 			}
-			if len(batch) >= 16384 || batchBytes >= wave.WriteBufferLimit {
+			policy := m.store.IOPolicy()
+			if len(batch) >= policy.Records || batchBytes >= int64(policy.Bytes) {
 				if err := flush(); err != nil {
 					return err
 				}
 			}
 		case <-ticker.C:
 			drain(false)
-			if len(windows) >= 64 && len(batch) > 0 && time.Since(batchStart) < min(4*time.Second, time.Duration(c.Timeout)*time.Second) {
+			if len(windows) >= 64 && len(batch) > 0 && time.Since(batchStart) < min(m.store.IOPolicy().Delay, time.Duration(c.Timeout)*time.Second) {
 				continue
 			}
 			if err := flush(); err != nil {

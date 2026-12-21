@@ -4,12 +4,18 @@ import ElButton from 'element-plus/es/components/button/index'
 import ElInput from 'element-plus/es/components/input/index'
 import { Clock, DataLine, Download, Search, Connection, RefreshRight } from '@element-plus/icons-vue'
 
+function stationTime(value) {
+  if (!value) return '—'
+  const [time, fraction = ''] = value.split('.')
+  return time + '.' + fraction.slice(0, 6).padEnd(6, '0')
+}
+
 const props = defineProps({
   api: { type: Function, required: true },
   view: { type: String, default: 'status' },
   projectsForStation: Function,
   stationFilters: Object,
-  fileRefreshSeconds: Number,
+  realtimeRefreshSeconds: Number,
   review: Object,
 })
 const emit = defineEmits(['dirty','review','reviewed'])
@@ -70,12 +76,6 @@ const hourSummary = computed(() => {
 })
 const auto = computed(() => data.value?.auto)
 const integrity = computed(() => data.value?.integrity)
-const completeness = computed(() => {
-  const { expected, missing } = integrity.value
-  if (!expected) return '—'
-  if (!missing) return '100%'
-  return Math.floor(1000000 * (expected - missing) / expected) / 10000 + '%'
-})
 const repairLabels = [['pending','待核查'],['retrying','待重试'],['unresolved','未修复'],['fixed','已修复']]
 const phase = computed(() => {
   const s = data.value
@@ -147,7 +147,7 @@ const feeds = computed(() => {
       period:'本分钟', range:clock(currentMinute.value,true)+' – '+clock(s.round_window_end,true),
       counts:live.value, trend:liveTrend.value, legend,
       axis:clock(currentMinute.value-3540)+' – '+clock(currentMinute.value),
-      info:[['最近处理波形时间',s.last_received || '—'],['最新数据包时间',s.last_sample || '—'],
+      info:[['最新波形时间',stationTime(s.last_received)],['最新数据时间',stationTime(s.last_sample)],
         ['重连 / 写入失败',number(live.value?.reconnects)+' / '+number(live.value?.failed)+' 次'],
         ['解码失败 / 写入重试',number(live.value?.decode_errors ?? 0)+' / '+number(live.value?.write_retries ?? 0)+' 次']]
     },
@@ -158,18 +158,12 @@ const feeds = computed(() => {
       period:'上一轮', range:r ? clock(r.start,true)+' – '+clock(r.end,true) : a.running ? '等待首轮完成' : '暂无记录',
       counts:r, trend:roundTrend.value, legend:[['good','有收数'],['danger','失败或缺测'],['idle','无收数']],
       axis:clock(s.round_window_end-3600)+' – '+clock(s.round_window_end),
-      info:[['最近处理波形时间',a.last_write || '—'],a.current ? ['正在采集',a.current] : ['下次执行',a.running && a.next || '—'],
+      info:[['最新波形时间',stationTime(a.last_write)],a.current ? ['正在采集',a.current] : ['下次执行',a.running && a.next || '—'],
         ['跳过 / 失败或缺测',r ? number(r.skipped)+' / '+number(r.failed)+' 次' : '—'],
         ...(a.running && s.shared ? [['与实时采集重叠',s.shared+' 个通道，仅补缺测点']] : [])]
     }
   ]
 })
-const segments = computed(() => [
-  ['complete','完整',integrity.value.complete],
-  ['partial','缺测',integrity.value.partial],
-  ['unknown','未知',integrity.value.unknown],
-])
-
 // Station and channel list
 const pageSize = 200
 const fileCounts = ref(null)
@@ -403,7 +397,7 @@ async function action(kind) {
       prepareReview(result.hour)
     } else if (kind === 'login') {
       await request('/login', { address: cfg.address, username: cfg.username, password: cfg.password })
-      message.value = 'SSS 连接验证通过'
+      message.value = 'SSS 登录成功'
     } else if (kind === 'menu') {
       const ids = await request('/menu', { address: cfg.address })
       message.value = '已同步 ' + ids.length + ' 个通道'
@@ -426,7 +420,7 @@ async function action(kind) {
   } catch (e) {
     const fallback = {
       save: '保存连接设置失败，请检查配置后重试。',
-      login: '登录测试失败，请检查服务器地址、用户名和密码。',
+      login: '登录失败，请检查服务器地址、用户名和密码。',
       menu: '同步通道失败，请检查服务器地址和连接状态。',
     }
     error.value = errorText(e, fallback[kind] || '补采操作失败，请稍后重试。')
@@ -533,24 +527,6 @@ async function action(kind) {
           </div>
         </template>
         <p v-else>暂无启用的采集通道</p>
-        <details v-if="integrity.running" class="hour-detail realtime-check">
-        <summary>实时核查 · 已知通道完整率 {{ completeness }}<span v-if="integrity.expected"> · 缺测 {{ number(integrity.missing) }} 点</span></summary>
-        <div class="cache-health-heading">
-          <small>{{ integrity.end ? clock(integrity.end - integrity.period,true) + ' – ' + clock(integrity.end,true) : '等待首轮结果' }}</small>
-          <small>每 {{ integrity.period }} 秒核查 · 等待迟到数据 {{ integrity.grace }} 秒</small>
-        </div>
-        <dl class="cache-metrics">
-          <div><dt>已知通道完整率</dt><dd>{{ completeness }}</dd></div>
-          <div><dt>实收样点</dt><dd>{{ integrity.expected ? number(integrity.expected-integrity.missing) : '—' }}</dd></div>
-          <div><dt>应收样点</dt><dd>{{ integrity.expected ? number(integrity.expected) : '—' }}</dd></div>
-          <div><dt>缺测样点</dt><dd :class="{loss:integrity.missing}">{{ integrity.expected ? number(integrity.missing) : '—' }}</dd></div>
-        </dl>
-        <div v-if="integrity.end" class="coverage">
-          <div class="rail" aria-hidden="true"><i v-for="[key,label,n] in segments" :key="key" :class="key" :style="{flexGrow:n}" /></div>
-          <span v-for="[key,label,n] in segments" :key="key"><i :class="key" />{{ label }} {{ n }} 个通道</span>
-          <small>未知通道不计入完整率</small>
-        </div>
-        </details>
         <p v-if="integrity.running && integrity.scan_error" class="failure">{{ integrity.scan_error }}</p>
 
       </section>
@@ -577,7 +553,7 @@ async function action(kind) {
     <div class="panel-heading">
       <h2>JOPENS 台站列表 <span v-if="config && !error" class="badge good" title="同一台网下，任一实时通道在线即计为一台">在线 {{ onlineStationCount }} 台</span></h2>
       <span>{{ stationCountAll }} 台 · {{ rows.length }} 个通道</span>
-      <small>实时状态每 3 秒刷新 · 文件数每 {{ fileRefreshSeconds }} 秒刷新</small>
+      <small>实时状态每 {{ realtimeRefreshSeconds }} 秒刷新</small>
     </div>
     <component :is="stationFilters" v-model:search="search" v-model:filter="filter" label="搜索 JOPENS 台站" />
     <p v-if="error || menuError" class="failure" role="alert">{{ error || menuError }}</p>
@@ -589,11 +565,11 @@ async function action(kind) {
           <th :title="'按最近 ' + (config?.timeout ?? '—') + ' 秒的实时收数判断'">状态</th>
           <th>位置码</th><th>分量</th><th>采样率</th><th>采集模式</th>
           <th title="当前通道已封存且仍在索引中的 SAC 文件，包含已转存文件">SAC 文件数</th>
-          <th>最近处理波形时间</th><th>最新数据包时间</th>
+          <th>最新波形时间</th><th>最新数据时间</th>
         </tr></thead>
         <tbody>
           <tr v-for="r in shown" :key="r.id" class="station-row">
-            <td><strong>{{ r.station }}</strong></td>
+            <td>{{ r.station }}</td>
             <td data-label="项目" class="station-project">{{ projectsForStation(r.stationCode) || '—' }}</td>
             <td class="connection"><span v-if="r.online || r.offline" class="badge" :class="r.online ? 'good' : 'offline'">{{ r.online ? '在线' : '离线' }}</span><span v-else>—</span></td>
             <td data-label="位置码">{{ r.location || '—' }}</td>
@@ -601,8 +577,8 @@ async function action(kind) {
             <td data-label="采样率">{{ r.rate ? r.rate + ' Hz' : '—' }}</td>
             <td data-label="采集模式">{{ r.mode }}<span v-if="r.supplement" class="supplement">{{ r.supplement }}</span></td>
             <td class="file-count" data-label="SAC 文件数">{{ fileCounts ? number(fileCounts[r.id] ?? 0) : '—' }}</td>
-            <td class="timestamp" data-label="最近处理波形时间">{{ r.live?.written || '—' }}</td>
-            <td class="timestamp" data-label="最新数据包时间">{{ r.live?.latest || '—' }}</td>
+            <td class="timestamp" data-label="最新波形时间">{{ stationTime(r.live?.written) }}</td>
+            <td class="timestamp" data-label="最新数据时间">{{ stationTime(r.live?.latest) }}</td>
           </tr>
           <tr v-if="!shown.length"><td colspan="10" class="empty">{{ loading || !config ? '正在获取通道…' : config.address ? '没有匹配的通道' : '请先在系统设置中保存 JOPENS 服务器地址' }}</td></tr>
         </tbody>
@@ -634,7 +610,7 @@ async function action(kind) {
               :placeholder="passwordStored ? '留空使用已保存的密码' : '请输入密码'" />
           </label>
           <div class="server-buttons">
-            <ElButton :loading="busy === 'login'" :disabled="!config.address || !config.username" @click="action('login')">测试登录</ElButton>
+            <ElButton :loading="busy === 'login'" :disabled="!config.address || !config.username" @click="action('login')">登录</ElButton>
             <ElButton :icon="RefreshRight" :loading="busy === 'menu'" :disabled="!config.address" @click="action('menu')">同步通道</ElButton>
           </div>
         </fieldset>
@@ -785,7 +761,7 @@ async function action(kind) {
 
 <style scoped>
 .jo-status {container-type:inline-size;font-variant-numeric:tabular-nums;--pad:20px}
-.jo-status .panel-heading,.jo-status header,.jo-status .chart-heading,.jo-status .chart-foot,.jo-status .coverage {display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
+.jo-status .panel-heading,.jo-status header,.jo-status .chart-heading,.jo-status .chart-foot {display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
 .jo-status .panel-heading h2 {margin-right:auto}
 .jo-status .panel-heading .config-path,.jo-status h3 small {font-weight:400;margin-left:6px}
 .jo-status .modes {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));overflow-wrap:anywhere;font-size:13px}
@@ -818,7 +794,7 @@ async function action(kind) {
 .jo-status .cache-metrics dd {margin-top:2px;color:#184c45;font-size:15px;line-height:1.35}
 .jo-status .cache-metrics progress {position:absolute;bottom:2px;left:8%;width:84%;height:3px;margin:0}
 .jo-status .cache-health p {margin-top:6px;line-height:1.45}
-.jo-status .cache-health .hour-line,.jo-status .cache-health .coverage {margin-top:7px;font-size:12px}
+.jo-status .cache-health .hour-line {margin-top:7px;font-size:12px}
 .jo-status .cache-health .hour-detail {margin:4px 0 0}
 .jo-status .cache-health .failure {padding:6px 9px;font-size:12px}
 @container(max-width:470px){
@@ -845,9 +821,6 @@ async function action(kind) {
 .jo-status .cache-metrics dd.unresolved {color:#b42318}
 .jo-status .warn,.jo-status .cache-metrics dd.loss {color:#a05200}
 .jo-status .warn {background:#fff1db}
-.jo-status .coverage {font-size:12px;gap:8px 15px;margin-bottom:10px}
-.jo-status .rail {display:flex;width:100%;height:7px;overflow:hidden;border-radius:6px}
-.jo-status .coverage span i {display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}
 .jo-status .complete {background:#12947d}
 .jo-status .partial {background:#e49736}
 .jo-status .unknown {background:#bac8d9}
@@ -872,19 +845,11 @@ async function action(kind) {
 
   .jo-status .panel-heading .config-path {display:block;margin:4px 0 0}
 }
-.jo-stations {container-type:inline-size}
 .jo-stations td.station-project {max-width:16em;white-space:normal;overflow-wrap:anywhere}
 .jo-stations .supplement {display:block;color:var(--accent);font-weight:600}
 .jo-stations .panel-heading {display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:flex-start;font-size:13px;color:var(--muted)}
 .jo-stations .panel-heading small {margin-left:auto}
 .jo-stations h2 {color:#192c45}
-.jo-stations td,.jo-stations th {padding:10px 9px;font-variant-numeric:tabular-nums}
-.jo-stations :is(td,th):first-child {padding-left:18px}
-.jo-stations :is(td,th):last-child:not(.empty) {padding-right:18px}
-@container(max-width:1000px){
-  .jo-stations table {font-size:12px}
-  .jo-stations td,.jo-stations th {padding-inline:6px}
-}
 @container(max-width:850px){
   .jo-stations thead {position:absolute;clip-path:inset(100%);width:1px;height:1px;overflow:hidden}
   .jo-stations table,.jo-stations tbody {display:block}
@@ -981,8 +946,6 @@ async function action(kind) {
 .jo-status .pending-file {background:#458be9}
 .jo-status .hour-line {display:flex;align-items:center;gap:6px 15px;flex-wrap:wrap}
 .jo-status .hour-line button {border:none;background:none;color:var(--accent);padding:0;font-weight:600;cursor:pointer}
-.jo-status .hour-detail {margin:8px 0;font-size:12px;color:var(--muted)}
-.jo-status .realtime-check[open] > summary {margin-bottom:8px}
 
 
 
