@@ -574,7 +574,7 @@ func TestMaximumDrainBeforeAck(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if early != 0 || pending == 0 || len(ack) != 128 || c.IOStats().Syncs != 64 || c.pendingBytes.Load() != 0 {
+	if early != 0 || pending == 0 || len(ack) != 128 || c.IOStats().SyncsLastMinute != 64 || c.pendingBytes.Load() != 0 {
 		t.Fatalf("early=%d pending=%d ack=%d stats=%+v", early, pending, len(ack), c.IOStats())
 	}
 	var files int

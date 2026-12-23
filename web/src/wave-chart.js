@@ -18,7 +18,9 @@ export function createWaveChart(box) {
   return {
     resize: () => chart.resize(),
     dispose: () => chart.dispose(),
-    draw(traces, normalization, gain, rows) {
+    draw(traces, normalization, gain, rows, countsPerMV) {
+      const unit = countsPerMV ? 'mV' : 'count'
+      const reading = (counts, digits) => Number((counts / (countsPerMV || 1)).toPrecision(digits))
       let first = Math.min(...traces.map(({ header }) => Date.parse(header.start)))
       let last = Math.max(...traces.map(({ header }) => Date.parse(header.start) + header.points * header.delta * 1000))
       for (const { start, points, delta } of rows) {
@@ -56,7 +58,7 @@ export function createWaveChart(box) {
           return [time, (trace.values[i] - trace.mean) * scale]
         })
 
-        grid.push({ left: 37, right: labelWidth + (traces.length > 1 ? 18 : 9), top, height: rowHeight - 7 })
+        grid.push({ left: 87, right: labelWidth + (traces.length > 1 ? 18 : 9), top, height: rowHeight - 7 })
         xAxis.push({
           gridIndex: index, type: 'value', min: 0, max: span, interval: tick,
           splitNumber: box.clientWidth < 600 ? 4 : 10, splitLine: { show: false },
@@ -68,7 +70,8 @@ export function createWaveChart(box) {
         yAxis.push({
           gridIndex: index, type: 'value', min: -1, max: 1, interval: 1,
           axisLine: { show: true, lineStyle: { color: '#334155' } }, axisTick: { show: true, length: 3 },
-          axisLabel: { color: '#334155', fontSize: 10 },
+          axisLabel: { color: '#334155', fontSize: 10, hideOverlap: true,
+            formatter: value => String(reading(trace.mean + value / scale, 7)) },
           splitLine: { lineStyle: { color: '#e1e8f2' } },
         })
         series.push({
@@ -88,7 +91,12 @@ export function createWaveChart(box) {
         animation: false, grid, xAxis, yAxis, graphic, series,
         tooltip: { trigger: 'axis', renderMode: 'richText', confine: true,
           formatter: params => params.length ? [detailedClock.format(first + params[0].value[0]),
-            ...params.map(({ seriesName, value }) => `${seriesName}  ${value[1] == null ? '缺失' : value[1].toFixed(3)}`)].join('\n') : '' },
+            ...params.map(({ seriesName, seriesIndex, dataIndex, value }) => {
+              if (value[1] == null) return `${seriesName}  缺失`
+              // Read the original sample so display gain never changes the measurement.
+              const counts = traces[seriesIndex].trace.values[dataIndex]
+              return `${seriesName}  ${reading(counts, 10)} ${unit}`
+            })].join('\n') : '' },
       }, { notMerge: true })
     },
   }

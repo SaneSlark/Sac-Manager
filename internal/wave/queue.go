@@ -241,7 +241,7 @@ const (
 	realtimeBatchSize = 16384
 	queueTurnSize     = 256
 	WriteBufferLimit  = 32 << 20
-	batchDelay        = 4 * time.Second
+	batchDelay        = 5 * time.Second
 	backfillBatchSize = 1024
 	backfillQueueSize = backfillQueueLimit
 	liveFlushInterval = 750 * time.Millisecond

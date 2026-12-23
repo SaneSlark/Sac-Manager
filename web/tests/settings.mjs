@@ -43,6 +43,16 @@ try {
   await click('运行总览')
   const jopensStatus = page.getByRole('heading', { name: /JOPENS 运行状态/ })
   await jopensStatus.waitFor()
+  const metrics = page.locator('[aria-labelledby=ingest-health-title] .ingest-metrics')
+  await metrics.getByText('进程磁盘读写').waitFor()
+  assert.equal(await metrics.locator(':scope > div').count(), 8)
+  assert.equal(await metrics.getByText('繁忙时写入周期 5 秒', { exact: true }).count(), 1)
+  assert.equal(await metrics.getByText(/^近 1 分钟 [\d,]+ 次$/).count(), 1)
+  for (const [width, columns] of [[1920, 8], [1280, 4], [390, 2]]) {
+    await page.setViewportSize({ width, height: 800 })
+    assert.equal(await metrics.evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), columns)
+  }
+  await page.setViewportSize({ width: 1280, height: 720 })
   await click('系统设置')
   await click('运行状态')
   await page.getByRole('heading', { name: '归档位置运行状态' }).waitFor()
@@ -58,7 +68,9 @@ try {
   const streamQueue = page.getByLabel('JOPENS 接收队列（包）')
   assert.equal(await mqttQueue.inputValue(), '128')
   assert.equal(await streamQueue.inputValue(), '4096')
-  await click('填入最大合并配置')
+  assert.deepEqual(await page.getByLabel('磁盘写入模式').locator('option').allTextContents(),
+    ['实时优先 · 5 秒 / 32 MiB', '均衡模式 · 10 秒 / 128 MiB', '低频写入 · 30 秒 / 256 MiB'])
+  await click('填入低频写入配置')
   assert.equal(await page.getByLabel('磁盘写入模式').inputValue(), 'maximum')
   assert.equal(await page.getByLabel('归档总限速（MiB/s）').inputValue(), '20')
   assert.equal(await mqttQueue.inputValue(), '256')

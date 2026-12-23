@@ -46,17 +46,52 @@ func (c *Collector) ConfigureIO(profile string, archiveMiB int) {
 	c.ioPolicy.Store(&p)
 }
 
+// Keep one bucket per second so the window is independent of dashboard polling.
+type syncCounter struct {
+	mu      sync.Mutex
+	seconds [60]struct {
+		at    int64
+		count uint64
+	}
+}
+
+func (c *syncCounter) record() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.recordAt(time.Now().Unix())
+}
+
+func (c *syncCounter) recordAt(now int64) {
+	b := &c.seconds[now%60]
+	if b.at != now {
+		b.at, b.count = now, 0
+	}
+	b.count++
+}
+
+func (c *syncCounter) lastMinute(now int64) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var recent uint64
+	for _, b := range c.seconds {
+		if b.at > now-60 && b.at <= now {
+			recent += b.count
+		}
+	}
+	return recent
+}
+
 type IOStats struct {
-	ReadBytes  *uint64 `json:"read_bytes,omitempty"`
-	WriteBytes *uint64 `json:"write_bytes,omitempty"`
-	SampleMS   int64   `json:"sample_ms"`
-	Handles    int     `json:"handles"`
-	Limit      int     `json:"limit"`
-	Hits       uint64  `json:"hits"`
-	Misses     uint64  `json:"misses"`
-	Syncs      uint64  `json:"syncs"`
-	Delay      int     `json:"delay_seconds"`
-	ArchiveMiB int     `json:"archive_mib_s"`
+	ReadBytes       *uint64 `json:"read_bytes,omitempty"`
+	WriteBytes      *uint64 `json:"write_bytes,omitempty"`
+	SampleMS        int64   `json:"sample_ms"`
+	Handles         int     `json:"handles"`
+	Limit           int     `json:"limit"`
+	Hits            uint64  `json:"hits"`
+	Misses          uint64  `json:"misses"`
+	SyncsLastMinute uint64  `json:"syncs_last_minute"`
+	Delay           int     `json:"delay_seconds"`
+	ArchiveMiB      int     `json:"archive_mib_s"`
 }
 
 func (c *Collector) IOStats() IOStats {
@@ -69,7 +104,7 @@ func (c *Collector) IOStats() IOStats {
 	h.mu.Lock()
 	s.Handles, s.Limit, s.Hits, s.Misses = h.lru.Len(), h.limit, h.hits, h.misses
 	h.mu.Unlock()
-	s.Syncs = c.archive.syncCount.Load()
+	s.SyncsLastMinute = c.archive.syncCount.lastMinute(time.Now().Unix())
 	if runtime.GOOS != "linux" {
 		return s
 	}

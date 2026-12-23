@@ -341,6 +341,11 @@ const waveFailures = shallowRef([])
 const waveBox = ref(null)
 const waveNormalization = ref('station')
 const waveGain = ref(1)
+const waveCalibration = ref('')
+const countsPerMV = computed(() => {
+  const value = Number(waveCalibration.value)
+  return Number.isFinite(value) && value > 0 ? value : null
+})
 const waveInterval = ref(40)
 const waveSampling = ref('decimate')
 const waveError = ref('')
@@ -1093,6 +1098,7 @@ function toggleWaveChoice(row) {
 }
 
 function preview(rows) {
+  waveCalibration.value = ''
   waveRows.value = rows
   wavePage.value = 1
   dialog.value = 'wave'
@@ -1150,7 +1156,7 @@ async function drawWave() {
       waveChartBox = box
     }
     waveChart.resize()
-    waveChart.draw(waveTraces.value, waveNormalization.value, waveGain.value, waveRows.value)
+    waveChart.draw(waveTraces.value, waveNormalization.value, waveGain.value, waveRows.value, countsPerMV.value)
   } catch {
     chartModule = null
     if (waveBox.value === box && dialog.value === 'wave') waveError.value = '波形图加载失败，请重试。'
@@ -1172,7 +1178,7 @@ watch(dialog, value => {
 watch([dialog, waveRows, wavePage, waveInterval, waveSampling], () => {
   if (dialog.value === 'wave') loadWave()
 })
-watch([waveTraces, waveNormalization, waveGain], drawWave, { flush: 'post' })
+watch([waveTraces, waveNormalization, waveGain, countsPerMV], drawWave, { flush: 'post' })
 const resize = () => { if (waveChart) drawWave() }
 
 // Watchers
@@ -1347,7 +1353,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 {{ ingestHealthUnavailable ? '统计暂不可用' : ingestAlert ? '告警：正在丢弃数据' : ingestStall ? '注意：归档落后' : ingestMissing ? '统计缺失' : ingestLatest.empty_payload > 0 ? '收到空报文，详见丢帧台站' : ingestLatest.submitted ? '正常' : ingestLatest.minute != null ? '无提交' : '等待统计' }}
               </span>
             </div>
-            <div class="ingest-metrics">
+            <div class="ingest-metrics" :class="{ 'with-disk': diskIO }">
               <div>
                 <div class="metric-label">每分钟提交 / 写入</div>
                 <p>{{ ingestLatest.submitted ?? '—' }} / {{ ingestLatest.written ?? '—' }}</p>
@@ -1357,11 +1363,6 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <p><span :class="{ danger: ingestAlert }">{{ ingestLatest.dropped ?? '—' }}</span> / {{ ingestLatest.empty_payload ?? '—' }}</p>
               </div>
               <div>
-                <div class="metric-label">写入队列积压</div>
-                <p>{{ size(ingestLatest.queue_bytes) }} / {{ size(ingestHealth.queue_capacity) }}</p>
-                <small>内存待写 {{ size(ingestHealth.pending_bytes) }} / {{ size(ingestHealth.buffer_limit) }}</small>
-              </div>
-              <div>
                 <div class="metric-label">入队等待（最大）</div>
                 <p :class="{ danger: ingestStall }">{{ ingestLatest.push_max_ms == null ? '—' : `${ingestLatest.push_max_ms} ms` }}</p>
               </div>
@@ -1369,12 +1370,29 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <div class="metric-label">解码失败 / 时间越界</div>
                 <p>{{ ingestLatest.invalid ?? '—' }} / {{ ingestLatest.stale ?? '—' }}</p>
               </div>
+              <div>
+                <div class="metric-label">写入队列积压</div>
+                <p>{{ size(ingestLatest.queue_bytes) }} / {{ size(ingestHealth.queue_capacity) }}</p>
+                <small>内存待写 {{ size(ingestHealth.pending_bytes) }} / {{ size(ingestHealth.buffer_limit) }}</small>
+              </div>
+              <template v-if="diskIO">
+                <div>
+                  <div class="metric-label">SAC 文件保存</div>
+                  <p>近 1 分钟 {{ diskIO.syncs_last_minute?.toLocaleString('zh-CN') ?? '—' }} 次</p>
+                  <small>繁忙时写入周期 {{ diskIO.delay_seconds }} 秒</small>
+                </div>
+                <div>
+                  <div class="metric-label">SAC 文件复用</div>
+                  <p>{{ diskIO.handles }} / {{ diskIO.limit }}</p>
+                  <small v-if="diskIO.hits + diskIO.misses">复用率 {{ (100 * diskIO.hits / (diskIO.hits + diskIO.misses)).toFixed(1) }}%</small>
+                </div>
+                <div>
+                  <div class="metric-label">进程磁盘读写</div>
+                  <p>读 {{ diskRates ? diskRates[0] + '/s' : '—' }}</p>
+                  <small>写 {{ diskRates ? diskRates[1] + '/s' : '—' }}</small>
+                </div>
+              </template>
             </div>
-            <p v-if="diskIO" class="settings-note">
-              繁忙写入周期 {{ diskIO.delay_seconds }} 秒 · 实时 SAC 同步 {{ diskIO.syncs }} 次 · 句柄缓存 {{ diskIO.handles }} / {{ diskIO.limit }}
-              <span v-if="diskIO.hits + diskIO.misses"> · 命中率 {{ (100 * diskIO.hits / (diskIO.hits + diskIO.misses)).toFixed(1) }}%</span>
-              <span v-if="diskRates"> · 进程磁盘读 {{ diskRates[0] }}/s · 写 {{ diskRates[1] }}/s</span>
-            </p>
             <template v-if="ingestBars.length">
               <div class="ingest-chart" role="img" aria-label="每分钟提交量趋势，颜色对应采集状态">
                 <span v-for="row in ingestBars" :key="row.minute"
@@ -1586,7 +1604,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             <section aria-labelledby="settings-buffer-title">
               <div class="panel-heading settings-section-heading">
                 <h2 id="settings-buffer-title">本地采集</h2>
-                <ElButton native-type="button" :disabled="!state.settings || settingsStatus.storage.saving" @click="useMaximumIO">填入最大合并配置</ElButton>
+                <ElButton native-type="button" :disabled="!state.settings || settingsStatus.storage.saving" @click="useMaximumIO">填入低频写入配置</ElButton>
               </div>
               <fieldset class="settings-edit-fields settings-buffer-fields" :disabled="settingsStatus.storage.saving">
                 <label>本地缓冲路径
@@ -1595,9 +1613,9 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 </label>
                 <label>磁盘写入模式
                   <select v-model="settingsForm.io_profile" aria-label="磁盘写入模式" @change="markSettingsDirty('storage')">
-                    <option value="standard">实时优先 · 4 秒 / 32 MiB</option>
-                    <option value="balanced">均衡 · 10 秒 / 128 MiB</option>
-                    <option value="maximum">最大合并 · 30 秒 / 256 MiB</option>
+                    <option value="standard">实时优先 · 5 秒 / 32 MiB</option>
+                    <option value="balanced">均衡模式 · 10 秒 / 128 MiB</option>
+                    <option value="maximum">低频写入 · 30 秒 / 256 MiB</option>
                   </select>
                   <span class="settings-note">每路独立计量。延长合并时间会增加断电时未落盘的数据量。</span>
                 </label>
@@ -1941,6 +1959,11 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
       :show-close="!savingProject" :close-on-click-modal="!savingProject" :close-on-press-escape="!savingProject"
       @update:model-value="value => { if (!value && !savingProject) dialog = '' }" @opened="drawWave">
       <template v-if="dialog==='wave'">
+        <div class="wave-controls">
+          <label>标定系数 <input v-model="waveCalibration" type="number" min="0" step="any" placeholder="每毫伏计数"> count/mV</label>
+          <span aria-live="polite">{{ countsPerMV ? '纵轴单位 mV' : '纵轴单位 count，请输入正数换算为 mV' }}</span>
+          <span v-if="waveRows.length > 1" class="wave-interval">本次对比的所有波形共用该系数</span>
+        </div>
         <div class="wave-controls">
           <div class="wave-control-group" role="group" aria-label="归一化">
             <button type="button" :aria-pressed="waveNormalization==='station'" @click="waveNormalization='station'">单台归一化</button>

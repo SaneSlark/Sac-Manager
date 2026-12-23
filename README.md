@@ -2,57 +2,56 @@
 
 [![CI](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml/badge.svg)](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml)
 
-[下载 v1.1.2](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.1.2) · [更新日志](CHANGELOG.md) · [使用 JOPENS 采集波形](#jopens-波形采集)
+[下载 v1.1.3](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.1.3) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
 
-`SacManager` 支持通过 MQTT 和 JOPENS SSS 实时采集地动仪波形，也可以从 JOPENS AWS 获取历史波形。服务按样本时间写入 SAC，内置 Web 管理台用于查看采集健康、台站状态、归档文件和系统设置。
+SacManager 通过 MQTT 和 JOPENS SSS 实时采集地动仪波形，按样本时间、台站、分量和采样率生成每小时的 SAC 文件。缺失采样点用 NaN 标记，迟到样本可回填。JOPENS 还支持通过 AWS 补采历史波形。
 
-**v1.1.2 支持在线切换[磁盘写入模式](#磁盘写入模式)和归档限速。** 默认沿用实时优先。最大合并模式可减少同步次数，断电时可能丢失更多尚未落盘的 QoS 0 数据。
+内置 Web 管理台可查看在线台站、采集积压和磁盘读写速率。波形先写入本地缓冲盘，归档到磁盘或 NAS 并校验通过后再清理本地副本。
 
-**从 v1.1.x 升级** 请先排空积压并正常停机，保留原配置、数据库和存储挂载。新增参数均可选。更换缓冲盘后，可在管理台[保存存储设置并恢复采集](#缓冲存储暂停与恢复)。
+| 要做什么 | 查看说明 |
+| --- | --- |
+| 接入数据源 | [MQTT 订阅](#mqtt-订阅) · [JOPENS 波形采集](#jopens-波形采集) |
+| 调整写盘频率和归档限速 | [磁盘写入模式](#磁盘写入模式) · [配置参考](#配置参考) |
+| 排查积压、丢帧或磁盘写入偏高 | [采集健康](#采集健康) · [常见问题](#常见问题) |
+| 更换缓冲盘或增加归档盘 | [存储保护与迁移](#存储保护与迁移) · [归档位置](#归档位置) |
+| 部署或开发 | [部署](#部署) · [HTTP API](#http-api) · [构建、测试与 CI](#构建测试与-ci) |
 
-**从 v1.0.x 更新需要全新部署。** 请保留旧程序、配置和历史数据。为新版准备独立配置目录、空数据库、本地缓冲目录和归档目录。Docker 部署请使用新的数据卷。新版不转换旧数据库，也不扫描导入外部 SAC 文件。
+## 快速开始
 
-- **直采入库**：MQTT 回调只把报文复制进内存队列，归档协程负责解码与写盘，慢磁盘不会阻塞收包。
-- **完整 SAC**：按小时、台站、分量、采样率合并；迟到样本回填，缺失采样点补 NaN，文件名标注缺失点数。
-- **可诊断**：每分钟统计提交、解码、写入与丢弃，并按台站记录时间越界、解码失败的具体原因。
-- **可扩展存储**：本地缓冲盘 + 多个 NAS/磁盘归档位置，复制校验后清理本地副本。
-- **部署简单**：前端通过 Go embed 打进二进制，运行时只需要可执行文件和一个 YAML 配置。
+下载与操作系统和处理器架构匹配的文件。管理台和 SQLite 已内置，无需单独安装 Go、Node.js 或数据库。首次部署请为配置、数据库和波形数据准备可写目录。
 
----
+### 1. 启动服务
 
-## 目录结构
+Linux 用户解压 `SacManager-linux-<架构>.tar.gz`，在可执行文件所在目录运行以下命令。
 
-```text
-Sac-Manager/
-├── service/
-│   ├── cmd/SacManager/            # 服务入口（flag: -config）
-│   ├── deploy/systemd/            # systemd 单元示例
-│   └── bin/                       # 构建产物（git 忽略）
-├── internal/
-│   ├── broker/                    # MQTT 连接、订阅与重连
-│   ├── config/                    # YAML 加载、校验与原子保存
-│   ├── protocol/                  # 主题/标识校验、文件 ID
-│   ├── sac/                       # SAC 头解析、网格写入、重采样
-│   ├── server/                    # HTTP API、文件索引、归档目标
-│   ├── state/                     # SQLite 连接、WAL 检查点与回收
-│   └── wave/                      # 采集队列、解码、SAC 写入、封存对账
-├── web/
-│   ├── src/                       # Vue 3 + Element Plus 管理台
-│   ├── dist/                      # 构建产物，随仓库提交以供 go build 内嵌
-│   └── assets.go                  # go:embed dist
-├── configs/                       # 配置模板（实际配置 git 忽略）
-├── data/                          # 运行数据：SQLite、日志（git 忽略）
-├── storage/                       # 本地 SAC 缓冲目录（git 忽略）
-├── .github/workflows/SacManager.yml
-├── Dockerfile
-├── compose.yaml
-├── Makefile
-└── README.md
+```sh
+mkdir -p data storage
+./SacManager -config configs/server.yaml
 ```
 
-`service/bin`、`data`、`storage`、`configs/server.yaml`、`configs/server.docker.yaml` 都在 `.gitignore` 中，不会被提交。
+Windows 用户在下载目录打开 PowerShell，运行以下命令。
 
----
+```powershell
+.\SacManager-windows-amd64.exe -config configs\server.yaml
+```
+
+### 2. 登录管理台
+
+在服务所在机器打开 [管理台](http://127.0.0.1:8080)。
+
+首次启动时，如果指定的配置文件和 `.bak` 备份均不存在，程序会创建配置文件和数据目录。填全 `webadmin.username` 和 `webadmin.password` 后可直接登录。
+
+任一项缺失或为空时，服务会在日志中输出随机临时密码（`Initial admin password`）。使用已填的用户名登录，未填时使用 `admin`。登录后必须设置至少 8 位的新密码。临时密码不会写入 YAML，改密前重启会重新生成。请妥善保管配置文件和日志。
+
+首次改密后可在 **系统设置** 中调整本地存储、MQTT 和运行参数。默认暂停 MQTT 订阅。已有配置会继续使用，文件损坏或缺少必填项时不会被默认值覆盖。需要预先配置时可参考 `configs/server.example.yaml`。
+
+YAML 中的相对路径以**配置文件所在目录**为基准解析；`archive_targets` 必须使用绝对路径。
+
+### 3. 接入数据并检查写入
+
+1. 在 **系统设置 → 存储设置** 确认缓冲目录和可用空间。初次使用可保留默认的[实时优先](#磁盘写入模式)。
+2. 根据数据源配置 [MQTT 订阅](#mqtt-订阅)或 [JOPENS 实时采集](#sss-实时采集)，保存并启用采集。
+3. 打开 **运行总览**。使用 MQTT 时，查看[采集健康](#采集健康)中的提交、写入和队列积压。使用 JOPENS 时，查看运行状态中的在线通道、最近收数时间和新增数据点。
 
 ## 系统要求
 
@@ -67,52 +66,21 @@ Sac-Manager/
 
 ---
 
-## 快速开始
-
-### 1. 首次初始化
-
-首次启动时，如果指定的配置文件和 `.bak` 备份均不存在，程序会创建配置文件和数据目录。填全 `webadmin.username` 和 `webadmin.password` 后可直接登录。
-
-任一项缺失或为空时，服务会在日志中输出随机临时密码（`Initial admin password`）。使用已填的用户名登录，未填时使用 `admin`。登录后必须设置至少 8 位的新密码。临时密码不会写入 YAML，改密前重启会重新生成。请妥善保管配置文件和日志。
-
-首次改密后可在 **系统设置** 中调整本地存储、MQTT 和运行参数。默认暂停 MQTT 订阅。已有配置会继续使用，文件损坏或缺少必填项时不会被默认值覆盖。需要预先配置时可参考 `configs/server.example.yaml`。
-
-YAML 中的相对路径以**配置文件所在目录**为基准解析；`archive_targets` 必须使用绝对路径。
-
-### 2. 构建
+### 从源码构建
 
 ```sh
 make            # npm ci + 前端构建 + 当前平台二进制
 ```
 
-Windows 下产物为 `service/bin/SacManager.exe`，Linux/macOS 下为 `service/bin/SacManager`。也可以手动执行：
+在仓库根目录运行 `./service/bin/SacManager -config configs/server.yaml`（Linux 或 macOS）或 `.\service\bin\SacManager.exe -config configs\server.yaml`（Windows）。启动后按[快速开始](#快速开始)登录。
+
+没有 Make 的 Windows 环境可用以下命令构建。
 
 ```sh
 npm --prefix web ci
 npm --prefix web run build
 go build -trimpath -o service/bin/SacManager.exe ./service/cmd/SacManager   # Windows
 ```
-
-### 3. 运行
-
-```sh
-mkdir -p data storage
-./service/bin/SacManager -config configs/server.yaml
-```
-
-Windows：
-
-```powershell
-.\service\bin\SacManager.exe -config configs\server.yaml
-```
-
-浏览器打开 `http://127.0.0.1:8080`，使用 `webadmin` 中的账号登录。
-
-### 4. 管理台回归测试
-
-完成前端构建后，在安装了 Chrome 且本机 8080 端口空闲的环境执行 `npm --prefix web run test:settings`。测试使用临时服务与数据库，覆盖首次改密、服务设置保存、JOPENS 台站筛选及手动补采时间布局。GitHub Actions 也会执行此测试和 Go 并发检测。
-
----
 
 ## Docker Compose
 
@@ -228,7 +196,7 @@ Compose 将 `./configs` 以可写方式挂载到 `/config`（管理台保存设�
 | `archive_targets` | list | `[]` | 归档位置列表，见下文 |
 | `online` | duration | `1m` | 台站在线判定窗口 |
 | `MemoryCache` | integer | `1024` | MQTT 报文回查缓存容量预算（MiB），用于补缺 |
-| `io_profile` | string | `standard` | 实时写入模式，可选 `standard`、`balanced`、`maximum` |
+| `io_profile` | string | `standard` | [磁盘写入模式](#磁盘写入模式)，可选实时优先 `standard`、均衡模式 `balanced`、低频写入 `maximum` |
 | `archive_mib_s` | integer | `0` | 所有归档目标共享的复制限速，0–1024 MiB/s，0 表示不限速 |
 | `mqtt_queue_mib` | integer | `128` | MQTT 接收队列容量（1–16384 MiB），可在线调整 |
 | `jopens_queue_packets` | integer | `4096` | JOPENS 实时接收队列容量（1–131072 包），可在线调整 |
@@ -281,6 +249,8 @@ database: ../data/manager.db
 storage: ../storage
 online: 1m
 MemoryCache: 1024
+io_profile: standard
+archive_mib_s: 0
 mqtt_queue_mib: 128
 jopens_queue_packets: 4096
 
@@ -361,19 +331,38 @@ MQTT 与 JOPENS 实时流各自维护接收队列和内存待写区。各批按�
 
 #### 磁盘写入模式
 
-在 **系统设置 → 存储设置** 选择模式并保存即可在线切换。未配置时沿用实时优先。任一批次达到时间、记录数或数据量阈值就会安排写入，低流量时会提前写入。JOPENS 合并周期还受收数超时限制。
+在 **系统设置 → 存储设置 → 磁盘写入模式** 选择一档并保存，配置在线生效。MQTT 和 JOPENS 实时流使用同一档位，各自独立累计和写入数据。
 
-| 模式 | 繁忙时目标周期 | 每路数据量 | 每路记录数 | Linux 空闲句柄上限 |
-|---|---:|---:|---:|---:|
-| 实时优先 `standard` | 4 秒 | 32 MiB | 16384 | 0 |
-| 均衡 `balanced` | 10 秒 | 128 MiB | 65536 | 1024 |
-| 最大合并 `maximum` | 30 秒 | 256 MiB | 131072 | 2048 |
+| 管理台选项 | `io_profile` | 繁忙写入周期 | 每路数据量阈值 | 每路记录数阈值 | Linux 空闲句柄上限 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 实时优先（默认） | `standard` | 5 秒 | 32 MiB | 16,384 | 0 |
+| 均衡模式 | `balanced` | 10 秒 | 128 MiB | 65,536 | 1,024 |
+| 低频写入 | `maximum` | 30 秒 | 256 MiB | 131,072 | 2,048 |
 
-**填入最大合并配置** 会选择最大合并、把波形回查缓存和 MQTT 接收队列分别提高到至少 2048 MiB 和 256 MiB，并将归档限速设为 20 MiB/s，已有更低的正数限速会保留。点击保存前可自行调整。两路待写区、原始报文、回查索引和接收队列分别占用内存，表中数据量不代表整个进程的内存上限。
+**如何选择**
 
-正常停机时排空待写批次。异常退出或掉电会丢失尚未落盘的 QoS 0 数据，最大档的风险窗口约为 30 秒，队列积压或磁盘阻塞时可能更长。QoS 1 仍在文件同步及元数据提交后确认。对数据时效要求高的采集点建议保留实时优先。
+需要尽快看到最新波形时，保留实时优先。持续采集时如果磁盘同步频繁，可先试均衡模式，在[采集健康](#采集健康)中观察队列积压和读写速率。能接受更长的落盘延迟且内存充足时，可选低频写入。
 
-Linux 只复用已同步的句柄，最多占进程文件描述符软限额的一半，并预留至少 256 个描述符。复用前核对文件身份、长度和时间戳。文件封存、缓存缩容或服务退出时释放相应句柄。采集健康面板显示同步次数与缓存命中率，Linux 可读取进程 I/O 统计时，还显示两次采样间的平均读写速率，包含所有存储位置。
+表中周期是繁忙时的目标值。时间、记录数或数据量任一达到阈值就会安排写入。低流量时可能提前写入，JOPENS 还受收数超时限制。
+
+**断电风险**
+
+正常停机会排空待写批次。异常退出或掉电时，尚未落盘的 QoS 0 数据可能丢失。低频写入的风险窗口约为 30 秒，队列积压或磁盘阻塞时可能更长。QoS 1 在文件同步及元数据提交后确认。
+
+**填入低频写入配置** 会同时修改以下设置，保存前可以逐项调整。
+
+| 设置 | 填入后的值 |
+| --- | --- |
+| 磁盘写入模式 | 低频写入 |
+| 波形缓存容量 | 至少 2048 MiB |
+| MQTT 接收队列 | 至少 256 MiB |
+| 归档总限速 | 20 MiB/s，保留已有的更低正数限速 |
+
+只想改变写入频率时，直接选择下拉框中的档位即可。两路待写区、原始报文、回查索引和接收队列分别占用内存，估算总内存时需分别计入。
+
+Linux 只复用已同步的句柄，最多占进程文件描述符软限额的一半，并预留至少 256 个描述符。复用前核对文件身份、长度和时间戳。文件封存、缓存缩容或服务退出时释放相应句柄。
+
+#### 归档限速与分盘部署
 
 归档限速按复制的数据量计，不包含副本回读校验和恢复读取。开启限速后，MQTT 实时写入或队列积压达 4 MiB 时减半，积压达 32 MiB 时暂停。SAC 同步失败或耗时达到 100 毫秒时，接下来 5 秒降至四分之一。
 
@@ -415,7 +404,26 @@ direct:
 
 **JOPENS 设置** 在当前页面会话内保留草稿，切换菜单或分区后可以继续编辑。退出登录或重新加载网页会丢弃未保存的更改。
 
+### 波形预览
+
+在波形预览中输入设备标定系数（每 1 mV 对应的 count 数），纵轴和悬浮读数按 `mV = count / 标定系数` 换算。未填写有效系数时显示 count。系数仅用于本次预览，多文件对比时请选择标定系数相同的设备。归一化和幅值倍数只调整显示范围，原始采样值和 SAC 文件保持不变。
+
 ### 采集健康
+
+**运行总览 → 采集健康** 每 3 秒刷新，趋势图覆盖最近 60 分钟。图上方的八张卡片在宽屏上排成一行，窗口较窄时自动换行。
+
+| 卡片 | 如何解读 |
+| --- | --- |
+| 每分钟提交 / 写入 | 本分钟进入 MQTT 采集队列的报文数和已写入并提交索引的报文数。批次跨分钟时，两者可能不同。 |
+| 丢弃报文 / 空报文 | 丢弃和空载荷分别计数。出现异常时查看下方台站明细。 |
+| 入队等待（最大） | 本分钟最长入队耗时。达到 500 ms 时检查队列和磁盘负载。 |
+| 解码失败 / 时间越界 | 分别检查报文格式、设备时钟和允许接收的时间范围。 |
+| 写入队列积压 | 上方为队列用量与容量，下方为内存待写量与当前档位的数据量阈值。 |
+| SAC 文件保存 | 仅统计近 60 秒内向系统发起的 SAC 文件保存请求（`File.Sync`），按秒滚动更新。一次保存可包含多条报文。下方显示当前模式在繁忙时的目标写入周期。 |
+| SAC 文件复用 | 当前可复用的空闲文件数 / 缓存上限。实时优先或非 Linux 环境下显示 `0 / 0` 属正常情况。复用率表示缓存查询中成功复用已打开文件的比例。 |
+| 进程磁盘读写 | Linux 下按相邻两次采样计算平均速率，覆盖进程访问的所有存储位置。首次采样或无法读取 `/proc/self/io` 时显示 `—`。 |
+
+#### MQTT 分钟统计
 
 MQTT 按自然分钟独立结算，时间标签为统计区间起点。启动后的第一个区间可能不足一分钟。提交、解码和写入按各自发生的时间计数，积压时可以跨分钟。采集队列每处理最多 256 条就检查定时任务，无需等到队列清空。
 
@@ -440,7 +448,7 @@ MQTT 按自然分钟独立结算，时间标签为统计区间起点。启动后
 | `arrival_gaps` / `arrival_max_ms` | 同一主题到达间隔异常次数 / 最大间隔 |
 
 - `GET /api/ingest/health` 返回最近 60 分钟趋势、当前分钟的实时计数、最近 10 分钟丢弃最多的台站及详情；当前分钟直接读取采集器计数，其余分钟读取 SQLite。
-- 本分钟 `dropped > 0` 时页面显示红色告警；接收队列占用达到配置容量的一半 或 `push_max_ms ≥ 500 ms` 时显示黄色提示。
+- 本分钟 `dropped > 0` 时页面显示红色告警；接收队列占用达到配置容量的一半或 `push_max_ms ≥ 500 ms` 时显示黄色提示。
 - “详情”列给出最近一次丢弃原因，例如：
 
   ```text
@@ -456,7 +464,7 @@ MQTT 按自然分钟独立结算，时间标签为统计区间起点。启动后
 
 通过解码和时间检查的原始报文会继续留在本进程的回查缓存中。缓存按需增长，容量预算默认为 1 GiB，满后按接收顺序淘汰最早的报文和索引。SAC 实时写入或封包扫描发现缺口后，后台按台站、分量、采样率和位置查询缓存，并将找到的原始样本交回同一个写入器补缺。日志中的 `frame_cache_bytes` 和 `frame_cache_packets` 分别记录缓存用量和报文数，`frame_cache_replayed_windows` 记录成功重放的样本区间数，`frame_cache_gap_dropped` 记录补写通知溢出数。缓存只在进程运行期间有效。
 
-周期巡检在低负载时约每 5 秒调度一个已经稳定的接收窗口，繁忙时随合并周期延长，最大档约 31 秒，由只读任务检查近期 SAC 的实际样本，包括写入时未报告的内部缺点。实时队列积压时巡检暂停，发现缺口后走同一个缓存补写流程。日志 `SAC periodic cache audit` 记录已检查窗口、发现的缺口、读取失败和积压溢出数，`frame_cache_span_seconds` 是当前缓存中最早到最新报文的接收时间跨度。
+周期巡检在低负载时约每 6 秒调度一个已经稳定的接收窗口，繁忙时随合并周期延长，低频写入模式约 31 秒，由只读任务检查近期 SAC 的实际样本，包括写入时未报告的内部缺点。实时队列积压时巡检暂停，发现缺口后走同一个缓存补写流程。日志 `SAC periodic cache audit` 记录已检查窗口、发现的缺口、读取失败和积压溢出数，`frame_cache_span_seconds` 是当前缓存中最早到最新报文的接收时间跨度。
 
 Web「采集健康」的波形缓存区显示当前用量、实际留存、报文数、每分钟淘汰和回补区间，并绘制最近 60 分钟的占用与留存趋势。缺失的统计分钟用斜纹标记。
 
@@ -561,7 +569,7 @@ go run ./service/cmd/jopens-rebuild -channel GU.B3001.00.EHE -hour "2026-12-01 0
 | GET | `/api/mqtt/status` | 连接与订阅状态 |
 | GET | `/api/stations/live` | 在线台站 |
 | GET | `/api/overview` | 总览统计与最近 7 天归档量 |
-| GET | `/api/ingest/health` | 采集健康趋势与丢弃详情 |
+| GET | `/api/ingest/health` | 采集健康趋势、丢弃详情和磁盘统计 `disk_io` |
 | GET | `/api/projects` | 项目列表与文件统计 |
 | PUT | `/api/projects/:id` | 新建或更新项目。提供 `new_id` 可修改已存在的普通项目编号，提供 `create_only: true` 可防止覆盖同编号项目 |
 | DELETE | `/api/projects/:id` | 删除普通项目，保留已有 SAC 文件。默认采集项目不可删除或改编号 |
@@ -632,18 +640,18 @@ sudo systemctl enable --now SacManager
 
 在 GitHub Actions 中运行 `SacManager` 工作流并填写 `vX.Y.Z`。测试和构建通过后，工作流会创建 GitHub Release 及对应标签。附件包含 Windows amd64、Linux amd64、Linux arm64 二进制、Linux amd64 Docker 镜像和 SHA-256 校验文件。同一个 Docker 镜像会发布到 GitHub Packages，最新正式发行版也会更新镜像的 `latest` 标签。
 
-从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.1.2`。
+从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.1.3`。
 
 ```sh
-docker pull ghcr.io/saneslark/sac-manager:v1.1.2
-SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.1.2 docker compose up -d --no-build
+docker pull ghcr.io/saneslark/sac-manager:v1.1.3
+SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.1.3 docker compose up -d --no-build
 ```
 
 也可以下载 Release 附件，导入镜像后启动。
 
 ```sh
 docker load -i SacManager-docker-linux-amd64.tar.gz
-SAC_IMAGE=sacmanager:v1.1.2 docker compose up -d --no-build
+SAC_IMAGE=sacmanager:v1.1.3 docker compose up -d --no-build
 ```
 
 ```sh
@@ -689,6 +697,41 @@ make release
 
 ---
 
+## 目录结构
+
+```text
+Sac-Manager/
+├── service/
+│   ├── cmd/SacManager/            # 服务入口（flag: -config）
+│   ├── deploy/systemd/            # systemd 单元示例
+│   └── bin/                       # 构建产物（git 忽略）
+├── internal/
+│   ├── broker/                    # MQTT 连接、订阅与重连
+│   ├── config/                    # YAML 加载、校验与原子保存
+│   ├── jopens/                   # SSS 实时流、AWS 补采与完整性检查
+│   ├── protocol/                  # 主题/标识校验、文件 ID
+│   ├── sac/                       # SAC 头解析、网格写入、重采样
+│   ├── server/                    # HTTP API、文件索引、归档目标
+│   ├── state/                     # SQLite 连接、WAL 检查点与回收
+│   └── wave/                      # 采集队列、解码、SAC 写入、封存对账
+├── web/
+│   ├── src/                       # Vue 3 + Element Plus 管理台
+│   ├── dist/                      # 构建产物，随仓库提交以供 go build 内嵌
+│   └── assets.go                  # go:embed dist
+├── configs/                       # 配置模板（实际配置 git 忽略）
+├── data/                          # 运行数据：SQLite、日志（git 忽略）
+├── storage/                       # 本地 SAC 缓冲目录（git 忽略）
+├── .github/workflows/SacManager.yml
+├── Dockerfile
+├── compose.yaml
+├── Makefile
+└── README.md
+```
+
+`service/bin`、`data`、`storage`、`configs/server.yaml`、`configs/server.docker.yaml` 都在 `.gitignore` 中，不会被提交。
+
+---
+
 ## 构建、测试与 CI
 
 ```sh
@@ -700,6 +743,8 @@ go test ./...
 ```
 
 `make test` 会先构建前端再执行 `go test ./...`。
+
+管理台回归测试需要 Chrome 和空闲的 8080 端口。完成前端构建后执行 `npm --prefix web run test:settings`。测试使用临时服务和数据库，覆盖首次改密、采集健康卡片布局、磁盘写入模式、设置保存和缓冲存储恢复。
 
 CI 工作流为 [`.github/workflows/SacManager.yml`](.github/workflows/SacManager.yml)，使用 Go 1.27.5 和 Node 24，依次执行 `npm ci`、前端构建、`go build`、`go vet`、`go test`。
 

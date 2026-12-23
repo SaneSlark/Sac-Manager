@@ -23,7 +23,7 @@ var errLiveHeader = errors.New("unreadable live SAC header")
 
 // One sync per trace per write batch, before metadata commit and MQTT ACK.
 func (a *Archive) syncLiveFile(file *os.File, name string) error {
-	a.syncCount.Add(1)
+	a.syncCount.record()
 	started := time.Now()
 	err := file.Sync()
 	if err != nil || time.Since(started) >= 100*time.Millisecond {

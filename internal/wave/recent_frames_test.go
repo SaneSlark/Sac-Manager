@@ -135,11 +135,12 @@ func TestPeriodicAuditFindsSilentGapInPreviouslyWrittenSAC(t *testing.T) {
 	}
 	now := time.Now()
 	c.recentAudit.rotate(now)
-	c.recentAudit.rotate(now.Add(recentAuditPeriod))
+	period := max(recentAuditPeriod, batchDelay+liveFlushInterval)
+	c.recentAudit.rotate(now.Add(period))
 	if len(c.recentAudit.ready) != 0 {
 		t.Fatal("unsettled windows scheduled too early")
 	}
-	c.recentAudit.rotate(now.Add(2 * recentAuditPeriod))
+	c.recentAudit.rotate(now.Add(2 * period))
 	select {
 	case windows := <-c.recentAudit.ready:
 		if err := c.auditRecentSAC(ctx, root, windows); err != nil {

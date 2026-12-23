@@ -16,7 +16,7 @@ import (
 type Archive struct {
 	handles          traceCache
 	transfer         *Collector
-	syncCount        atomic.Uint64
+	syncCount        syncCounter
 	slowSyncUntil    atomic.Int64
 	db               *sql.DB
 	reader           *sql.DB

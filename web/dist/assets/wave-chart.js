@@ -37021,7 +37021,9 @@ function createWaveChart(box) {
   return {
     resize: () => chart.resize(),
     dispose: () => chart.dispose(),
-    draw(traces, normalization, gain, rows) {
+    draw(traces, normalization, gain, rows, countsPerMV) {
+      const unit = countsPerMV ? "mV" : "count";
+      const reading = (counts, digits) => Number((counts / (countsPerMV || 1)).toPrecision(digits));
       let first = Math.min(...traces.map(({ header }) => Date.parse(header.start)));
       let last = Math.max(...traces.map(({ header }) => Date.parse(header.start) + header.points * header.delta * 1e3));
       for (const { start: start2, points: points2, delta } of rows) {
@@ -37057,7 +37059,7 @@ function createWaveChart(box) {
           }
           return [time, (trace.values[i] - trace.mean) * scale2];
         });
-        grid.push({ left: 37, right: labelWidth + (traces.length > 1 ? 18 : 9), top, height: rowHeight - 7 });
+        grid.push({ left: 87, right: labelWidth + (traces.length > 1 ? 18 : 9), top, height: rowHeight - 7 });
         xAxis.push({
           gridIndex: index,
           type: "value",
@@ -37086,7 +37088,12 @@ function createWaveChart(box) {
           interval: 1,
           axisLine: { show: true, lineStyle: { color: "#334155" } },
           axisTick: { show: true, length: 3 },
-          axisLabel: { color: "#334155", fontSize: 10 },
+          axisLabel: {
+            color: "#334155",
+            fontSize: 10,
+            hideOverlap: true,
+            formatter: (value) => String(reading(trace.mean + value / scale2, 7))
+          },
           splitLine: { lineStyle: { color: "#e1e8f2" } }
         });
         series.push({
@@ -37132,7 +37139,11 @@ function createWaveChart(box) {
           confine: true,
           formatter: (params) => params.length ? [
             detailedClock.format(first + params[0].value[0]),
-            ...params.map(({ seriesName, value }) => `${seriesName}  ${value[1] == null ? "缺失" : value[1].toFixed(3)}`)
+            ...params.map(({ seriesName, seriesIndex, dataIndex, value }) => {
+              if (value[1] == null) return `${seriesName}  缺失`;
+              const counts = traces[seriesIndex].trace.values[dataIndex];
+              return `${seriesName}  ${reading(counts, 10)} ${unit}`;
+            })
           ].join("\n") : ""
         }
       }, { notMerge: true });

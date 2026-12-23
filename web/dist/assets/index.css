@@ -4316,9 +4316,14 @@ h2 {
   align-items: center;
   gap: 4px;
 }
+.wave-controls input {
+  width: 125px;
+  padding: 2px 6px;
+}
 .wave-controls button,
 .wave-controls select,
-.wave-controls output {
+.wave-controls output,
+.wave-controls input {
   min-height: 25px;
   border: 1px solid #d5dde9;
   border-radius: 4px;
@@ -5261,6 +5266,17 @@ h2 {
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 12px;
   padding: 0 20px 16px;
+}
+@media (min-width: 901px) {
+  .ingest-metrics.with-disk {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1500px) {
+  .ingest-metrics.with-disk {
+    grid-template-columns: 1fr 1fr 1fr 1.15fr 1.55fr 1.3fr 0.85fr 1fr;
+    gap: 8px;
+  }
 }
 .ingest-metrics > div {
   min-width: 0;
