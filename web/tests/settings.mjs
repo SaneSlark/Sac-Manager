@@ -43,14 +43,28 @@ try {
   await click('运行总览')
   const jopensStatus = page.getByRole('heading', { name: /JOPENS 运行状态/ })
   await jopensStatus.waitFor()
-  const metrics = page.locator('[aria-labelledby=ingest-health-title] .ingest-metrics')
-  await metrics.getByText('进程磁盘读写').waitFor()
-  assert.equal(await metrics.locator(':scope > div').count(), 8)
-  assert.equal(await metrics.getByText('繁忙时写入周期 5 秒', { exact: true }).count(), 1)
+  await page.locator('.jo-status .queue-charts').waitFor()
+  assert.equal(await page.locator('.jo-status .queue-charts .mini-metric').count(), 4)
+  assert.equal(await page.locator('.jo-status .feed').count(), 2)
+  assert.equal(await page.locator('.jo-status .feed-info:visible').count(), 2)
+  assert.equal(await page.locator('.jo-status .feed header').filter({ hasText: /本分钟|上一轮/ }).count(), 0)
+  const metrics = page.locator('.ingest-details .metric-grid')
+  await metrics.getByText('繁忙时写入周期 5 秒', { exact: true }).waitFor()
+  assert.equal(await metrics.locator('.metric-trend').count(), 8)
+  assert.equal(await metrics.locator('select').count(), 0)
+  assert.equal(await page.locator('.ingest-details .metric-trend').count(), 8)
   assert.equal(await metrics.getByText(/^近 1 分钟 [\d,]+ 次$/).count(), 1)
-  for (const [width, columns] of [[1920, 8], [1280, 4], [390, 2]]) {
+  for (const [width, columns] of [[1920, 4], [1280, 4], [390, 2]]) {
     await page.setViewportSize({ width, height: 800 })
+    if (columns === 4) {
+      const cards = await page.locator('.jo-status .modes > *').evaluateAll(nodes => nodes.map(el => [el.offsetTop, el.offsetWidth, el.offsetHeight]))
+      assert.equal(cards.length, 6)
+      for (let i = 0; i < cards.length; i += 2) assert.deepEqual(cards[i], cards[i + 1])
+    }
+    assert.ok(await page.locator('.jo-status').evaluate(el => el.scrollWidth <= el.clientWidth))
     assert.equal(await metrics.evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), columns)
+    if (columns === 4) assert.ok((await page.locator('.ingest-details').boundingBox()).height < 260)
+    assert.equal(await page.evaluate(() => document.body.scrollWidth), width)
   }
   await page.setViewportSize({ width: 1280, height: 720 })
   await click('系统设置')

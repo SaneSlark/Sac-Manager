@@ -2,7 +2,7 @@
 import { computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ElButton from 'element-plus/es/components/button/index'
 import ElInput from 'element-plus/es/components/input/index'
-import { Clock, DataLine, Download, Search, Connection, RefreshRight } from '@element-plus/icons-vue'
+import { Clock, DataLine, CircleCheck, Tools, Download, Search, Connection, RefreshRight } from '@element-plus/icons-vue'
 
 function stationTime(value) {
   if (!value) return '—'
@@ -71,8 +71,9 @@ const localStamp = seconds => new Date((seconds + 28800) * 1000).toISOString().s
 const hourTitle = computed(() => hour.value ? localStamp(hour.value.start).slice(5,16).replace('T',' ') + ' – ' + clock(hour.value.start + 3600) : '')
 const hourSummary = computed(() => {
   const h = hour.value
-  if (!h?.selected) return []
-  return [['complete','完整',h.complete],['partial','缺测',h.partial.length],['pending-file','待核验',h.pending],['unknown','无记录',h.absent.length]]
+  const result = h?.selected && !data.value.hour_error ? h : null
+  return [['complete','完整',result?.complete],['partial','缺测',result?.partial.length],
+    ['pending-file','待核验',result?.pending],['unknown','无记录',result?.absent.length]]
 })
 const auto = computed(() => data.value?.auto)
 const integrity = computed(() => data.value?.integrity)
@@ -112,18 +113,28 @@ const legend = [['good','有收数'], ['warning','重连或重试'], ['danger','
 function countTip(row) {
   return countLabels.map(([key,label]) => label + ' ' + number(row[key])).join(' · ')
 }
-const liveTrend = computed(() => {
+const queueCharts = [
+  { id:'depth', title:'积压峰值', unit:'包', lines:[['queue_peak','积压峰值','#2469d6']] },
+  { id:'wait', title:'入队 / 等锁', unit:'ms', lines:[['wait_max_ms','入队','#2469d6'],['lock_wait_max_ms','等锁','#d98924']] },
+  { id:'write', title:'最长写入', unit:'ms', lines:[['write_max_ms','写入','#119887']] },
+  { id:'adjust', title:'时间校正', unit:'包', lines:[['adjusted','校正','#6281da']] },
+].map(chart => ({ ...chart, format: value => number(value) + ' ' + chart.unit, empty:'暂无统计' }))
+const liveTimeline = computed(() => {
   const byMinute = new Map(liveRows.value.map(r => [r.minute, r]))
-  const peak = Math.max(0,...liveRows.value.map(r => r.samples || 0))
-  const bars = Array.from({length:60}, (_,i) => {
+  return Array.from({length:60}, (_,i) => {
     const minute = currentMinute.value - (59-i)*60
-    const row = byMinute.get(minute)
+    return { minute, sample:byMinute.get(minute) }
+  })
+})
+const liveTrend = computed(() => {
+  const peak = Math.max(0,...liveRows.value.map(r => r.samples || 0))
+  const bars = liveTimeline.value.map(({minute, sample:row}) => {
     const tone = !row ? 'missing' : row.failed || row.decode_errors ? 'danger' : row.reconnects || row.write_retries ? 'warning' : row.samples ? 'good' : 'idle'
     const height = row ? Math.max(tone === 'danger' || tone === 'warning' ? 12 : 4, 100*(row.samples || 0)/Math.max(peak,1))+'%' : '100%'
     const tip = clock(minute) + ' · ' + (row ? countTip(row)+' · 重连 '+number(row.reconnects)+' · 写入失败 '+number(row.failed)+' · 写入重试 '+number(row.write_retries ?? 0)+' · 解码失败 '+number(row.decode_errors ?? 0)+(row.last_decode_error ? ' · '+row.last_decode_error : '') : '无统计')
     return {minute,tone,height,tip}
   })
-  return {bars,peak}
+  return {bars:liveRows.value.length ? bars : [],peak}
 })
 const roundTrend = computed(() => {
   const peak = Math.max(0,...rounds.value.map(r=>r.samples))
@@ -145,9 +156,9 @@ const feeds = computed(() => {
       tone:s.error ? 'offline' : !s.enabled ? 'neutral' : !s.online || s.online < s.selected ? 'warning' : 'good',
       metrics:[['在线 / 已选',s.online+' / '+s.selected],['速率（点/秒）',number(s.connected ? s.speed : 0)],['订阅方式',s.connected ? (s.wide ? '全站订阅' : s.compact ? '正则订阅' : '按台站订阅') : '未连接']],
       period:'本分钟', range:clock(currentMinute.value,true)+' – '+clock(s.round_window_end,true),
-      counts:live.value, trend:liveTrend.value, legend,
+      counts:live.value, trend:liveTrend.value, legend, empty:s.enabled ? '等待实时数据' : '实时采集已关闭',
       axis:clock(currentMinute.value-3540)+' – '+clock(currentMinute.value),
-      info:[['最新波形时间',stationTime(s.last_received)],['最新数据时间',stationTime(s.last_sample)],
+      info:[['最新波形',stationTime(s.last_received)],['最新数据',stationTime(s.last_sample)],
         ['重连 / 写入失败',number(live.value?.reconnects)+' / '+number(live.value?.failed)+' 次'],
         ['解码失败 / 写入重试',number(live.value?.decode_errors ?? 0)+' / '+number(live.value?.write_retries ?? 0)+' 次']]
     },
@@ -156,11 +167,11 @@ const feeds = computed(() => {
       tone:a.error ? 'offline' : a.running ? 'good' : 'neutral',
       metrics:[['已选通道',number(s.scheduled_count)],['采集周期',duration(s.interval)],['采集延迟',duration(s.delay)]],
       period:'上一轮', range:r ? clock(r.start,true)+' – '+clock(r.end,true) : a.running ? '等待首轮完成' : '暂无记录',
-      counts:r, trend:roundTrend.value, legend:[['good','有收数'],['danger','失败或缺测'],['idle','无收数']],
+      counts:r, trend:roundTrend.value, empty:a.running ? '等待首轮采集完成' : '定时采集已关闭', legend:[['good','有收数'],['danger','失败或缺测'],['idle','无收数']],
       axis:clock(s.round_window_end-3600)+' – '+clock(s.round_window_end),
-      info:[['最新波形时间',stationTime(a.last_write)],a.current ? ['正在采集',a.current] : ['下次执行',a.running && a.next || '—'],
+      info:[['最新波形',stationTime(a.last_write)],a.current ? ['正在采集',a.current] : ['下次执行',a.running && a.next || '—'],
         ['跳过 / 失败或缺测',r ? number(r.skipped)+' / '+number(r.failed)+' 次' : '—'],
-        ...(a.running && s.shared ? [['与实时采集重叠',s.shared+' 个通道，仅补缺测点']] : [])]
+        ['与实时采集重叠',number(s.shared)+' 个通道'+(a.running && s.shared ? '，仅补缺测点' : '')]]
     }
   ]
 })
@@ -433,7 +444,6 @@ async function action(kind) {
   <section v-if="view === 'status'" class="panel ingest-panel jo-status">
     <div class="panel-heading status-heading">
       <h2>JOPENS 运行状态 <span class="config-path">每 3 秒更新 · 近 60 分钟</span></h2>
-
     </div>
     <p v-if="error" class="failure" role="alert">{{ error }}</p>
     <div v-else-if="data" class="modes">
@@ -442,30 +452,24 @@ async function action(kind) {
           <component :is="feed.icon" /><h3>{{ feed.title }} <small>{{ feed.protocol }}</small></h3>
           <span class="badge" :class="feed.tone" role="status">{{ feed.state }}</span>
         </header>
-        <div class="ingest-metrics">
+        <dl class="feed-stats">
           <div v-for="[label,value] in feed.metrics" :key="label">
-            <div class="metric-label">{{ label }}</div><p>{{ value }}</p>
+            <dt>{{ label }}</dt><dd>{{ value }}</dd>
           </div>
-        </div>
-        <div class="chart-heading">
-          <strong>{{ feed.period }}统计（点）</strong>
-          <small>{{ feed.range }}</small>
-        </div>
-        <dl class="feed-counts">
-          <div v-for="[key,label] in countLabels" :key="key">
-            <dt>{{ label }}</dt>
+          <div v-for="[key,label] in countLabels" :key="key" :title="feed.range">
+            <dt>{{ feed.period }}{{ label }}（点）</dt>
             <dd>{{ number(feed.counts?.[key]) }}</dd>
           </div>
         </dl>
         <div class="chart-heading">
-          <strong>近 60 分钟 · {{ feed.key==='live' ? '每分钟' : '每轮' }}接收点数</strong>
-          <small>峰值 {{ feed.trend.bars.length ? number(feed.trend.peak) : '—' }} 点</small>
+          <strong>{{ feed.key==='live' ? '每分钟' : '每轮' }}接收点数</strong>
+          <small v-if="feed.trend.bars.length">峰值 {{ number(feed.trend.peak) }} 点</small>
         </div>
-        <div class="ingest-chart" role="img" :aria-label="feed.title+'近 60 分钟接收点数'">
+        <div class="ingest-chart" :class="{empty:!feed.trend.bars.length}" role="img" :aria-label="feed.title+'近 60 分钟接收点数'">
           <span v-for="(bar,i) in feed.trend.bars" :key="i" :class="bar.tone" :style="{height:bar.height,left:bar.left,width:bar.width}" :title="bar.tip"></span>
-          <small v-if="!feed.trend.bars.length">{{ auto.running ? '等待首轮采集完成' : '定时采集已关闭' }}</small>
+          <small v-if="!feed.trend.bars.length">{{ feed.empty }}</small>
         </div>
-        <div class="chart-foot">
+        <div v-if="feed.trend.bars.length" class="chart-foot">
           <ul class="ingest-legend">
             <li v-for="[color,label] in feed.legend" :key="color"><i :class="color"></i>{{ label }}</li>
           </ul>
@@ -476,24 +480,55 @@ async function action(kind) {
         </dl>
         <p v-if="feed.error" class="failure" role="alert">{{ feed.error }}</p>
       </article>
-      <section class="cache-health">
+      <section class="cache-health queue">
         <div class="cache-health-heading">
-          <h3>实时接收队列</h3>
-          <small>当前积压 {{ number(data.queue_depth) }} / {{ number(data.queue_capacity) }} 包</small>
+          <h3><Connection />实时接收队列</h3>
+          <small>积压 {{ number(data.queue_depth) }} / {{ number(data.queue_capacity) }} 包</small>
           <small>内存待写 {{ ((data.pending_bytes || 0) / 1048576).toFixed(2) }} / {{ data.buffer_limit / 1048576 }} MiB</small>
         </div>
-        <dl class="cache-metrics">
-          <div><dt title="本分钟积压峰值">积压峰值</dt><dd>{{ number(live?.queue_peak) }} <small>包</small></dd>
-            <progress v-if="data.queue_capacity" :value="live?.queue_peak || 0" :max="data.queue_capacity" aria-label="队列峰值占比" /></div>
-          <div><dt title="本分钟最长入队等待和写入锁等待">入队 / 等锁</dt><dd>{{ number(live?.wait_max_ms) }} / {{ number(live?.lock_wait_max_ms) }} <small>ms</small></dd></div>
-          <div><dt title="本分钟最长批次写入">最长写入</dt><dd>{{ number(live?.write_max_ms) }} <small>ms</small></dd></div>
-          <div><dt>时间校正</dt><dd>{{ number(live?.adjusted) }} <small>包</small></dd></div>
-        </dl>
+        <div class="queue-charts">
+          <section class="mini-metric" v-for="chart in queueCharts" :key="chart.id">
+            <h4>{{ chart.title }}（{{ chart.unit }}）</h4>
+            <strong>
+              <span v-for="[key,label,color] in chart.lines" :key="key">
+                <i :style="{background:color}" :title="label"></i>{{ number(live?.[key]) }}
+              </span>
+            </strong>
+            <slot v-if="liveRows.length" name="trend" :metric="chart" :rows="liveTimeline" />
+          </section>
+        </div>
+        <p v-if="!liveRows.length"><small>近 60 分钟暂无队列统计</small></p>
       </section>
+      <section class="cache-health integrity">
+        <div class="cache-health-heading">
+          <h3><CircleCheck />SAC 完整性 <small v-if="hour?.selected">上小时 {{ hourTitle }}</small></h3>
+          <span v-if="hour?.selected && !data.hour_error" class="badge" :class="{good:hour.complete === hour.selected,warn:hour.partial.length}">
+            {{ hour.complete === hour.selected ? '全部完整' : hour.partial.length ? '存在缺测' : hour.pending ? '核验中' : '有通道无记录' }}
+          </span>
+        </div>
+        <dl class="cache-metrics hour-grid">
+            <div v-for="[key,label,n] in hourSummary" :key="key">
+              <dt><i :class="key" />{{ label }}</dt><dd>{{ number(n) }} <small v-if="n != null">个通道</small></dd>
+            </div>
+        </dl>
+        <p v-if="data.hour_error" class="failure">无法读取整小时核验记录</p>
+        <template v-else-if="hour?.selected">
+          <div class="hour-bar" aria-hidden="true">
+            <span v-for="[key,label,n] in hourSummary" :key="key" :class="key" :style="{flex:n}" :title="label+' '+number(n)"></span>
+          </div>
+          <div class="hour-line">
+            <span>已核验 {{ hour.complete + hour.partial.length }} / {{ hour.selected }} 个通道</span>
+            <span v-if="hour.expected">缺 {{ number(hour.missing) }} 点</span>
+            <button v-if="hour.partial.length" @click="emit('review',hour)">选取缺测通道补采</button>
+          </div>
+        </template>
+        <p v-else><small>暂无启用的采集通道</small></p>
+        <p v-if="integrity.running && integrity.scan_error" class="failure">{{ integrity.scan_error }}</p>
 
+      </section>
       <section class="cache-health repair">
         <div class="cache-health-heading">
-          <h3>自动修复 <small>按通道和 5 分钟时段统计</small></h3>
+          <h3><Tools />自动修复</h3>
           <span class="badge" :class="{offline:integrity.unresolved,warn:integrity.current || integrity.retrying}">{{ !integrity.running ? '等待实时采集' : !integrity.enabled ? '已暂停' : integrity.current ? '处理中' : integrity.unresolved ? '存在未修复时段' : '监测中' }}</span>
         </div>
         <dl class="cache-metrics">
@@ -501,48 +536,24 @@ async function action(kind) {
         </dl>
         <div class="hour-line">
           <span>本次监测补回 <b>{{ integrity.running ? number(integrity.added) : '—' }}</b> 点</span>
-          <small>实时写入优先，迟到数据写入后只补剩余缺点。</small>
+          <small title="实时写入优先，迟到数据写入后只补剩余缺点。">按通道和 5 分钟时段统计</small>
         </div>
         <p v-if="integrity.current">正在处理 {{ integrity.current }}</p>
         <p v-if="integrity.error" class="failure">{{ integrity.error }}</p>
       </section>
-      <section class="cache-health integrity">
-        <div class="cache-health-heading">
-          <h3>SAC 完整性 <small v-if="hour?.selected">上小时 {{ hourTitle }}</small></h3>
-          <span v-if="hour?.selected && !data.hour_error" class="badge" :class="{good:hour.complete === hour.selected,warn:hour.partial.length}">
-            {{ hour.complete === hour.selected ? '全部完整' : hour.partial.length ? '存在缺测' : hour.pending ? '核验中' : '有通道无记录' }}
-          </span>
-        </div>
-        <p v-if="data.hour_error" class="failure">无法读取整小时核验记录</p>
-        <template v-else-if="hour?.selected">
-          <dl class="cache-metrics hour-grid">
-            <div v-for="[key,label,n] in hourSummary" :key="key">
-              <dt><i :class="key" />{{ label }}</dt><dd>{{ number(n) }} <small>个通道</small></dd>
-            </div>
-          </dl>
-          <div class="hour-line">
-            <span>已核验 {{ hour.complete + hour.partial.length }} / {{ hour.selected }} 个通道</span>
-            <span v-if="hour.expected">缺 {{ number(hour.missing) }} 点</span>
-            <button v-if="hour.partial.length" @click="emit('review',hour)">选取缺测通道补采</button>
-          </div>
-        </template>
-        <p v-else>暂无启用的采集通道</p>
-        <p v-if="integrity.running && integrity.scan_error" class="failure">{{ integrity.scan_error }}</p>
-
-      </section>
       <section class="cache-health manual-state">
         <div class="cache-health-heading">
-          <h3>手动补采</h3>
+          <h3><Download />手动补采</h3>
           <span class="badge" :class="data.manual.running ? 'good' : data.manual.resumable ? 'warning' : 'neutral'">{{ data.manual.running ? '补采中' : data.manual.resumable ? '已暂停' : data.manual.total_seconds ? '已结束' : '未启动' }}</span>
         </div>
         <dl class="cache-metrics">
-          <div><dt>首轮进度</dt><dd>{{ percent(data.manual.done_seconds,data.manual.total_seconds) }}</dd>
-            <progress v-if="data.manual.total_seconds" :value="data.manual.done_seconds" :max="data.manual.total_seconds" aria-label="手动补采首轮进度" /></div>
+          <div><dt>首轮进度</dt><dd>{{ percent(data.manual.done_seconds,data.manual.total_seconds) }}</dd></div>
           <div><dt>接收样点</dt><dd>{{ data.manual.total_seconds ? number(data.manual.samples) : '—' }}</dd></div>
           <div><dt>新增样点</dt><dd>{{ data.manual.total_seconds ? number(data.manual.added) : '—' }}</dd></div>
           <div><dt title="失败或缺测次数">失败或缺测</dt><dd :class="{loss:data.manual.failed}">{{ data.manual.total_seconds ? number(data.manual.failed) : '—' }}</dd></div>
         </dl>
-        <p v-if="!data.manual.total_seconds"><small>可从上小时核验结果选取通道，也可在设置中指定时段。</small></p>
+        <progress v-if="data.manual.total_seconds" :value="data.manual.done_seconds" :max="data.manual.total_seconds" aria-label="手动补采首轮进度" />
+        <p v-if="!data.manual.total_seconds"><small>可从完整性核验中选取缺测通道，或在设置中指定时段。</small></p>
         <p v-if="data.manual.current">正在补采 {{ data.manual.current }}</p>
         <p v-if="data.manual.error" class="failure">{{ data.manual.error }}</p>
       </section>
@@ -764,45 +775,64 @@ async function action(kind) {
 .jo-status .panel-heading,.jo-status header,.jo-status .chart-heading,.jo-status .chart-foot {display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
 .jo-status .panel-heading h2 {margin-right:auto}
 .jo-status .panel-heading .config-path,.jo-status h3 small {font-weight:400;margin-left:6px}
-.jo-status .modes {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));overflow-wrap:anywhere;font-size:13px}
-.jo-status .modes > * {min-width:0}
-.jo-status .feed.scheduled,.jo-status .repair,.jo-status .manual-state {border-left:1px solid var(--border)}
-.jo-status .feed header {margin-bottom:14px}
-.jo-status .feed .ingest-metrics {padding:0;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-.jo-status .feed .ingest-metrics > div {padding:10px}
-.jo-status .feed .ingest-metrics p {font-size:16px;line-height:1.4;color:#1d385a}
-.jo-status .chart-heading,.jo-status .chart-foot {justify-content:space-between;gap:6px;margin:16px 0 8px}
-.jo-status .chart-foot {margin:0;min-height:36px}
-.jo-status .ingest-legend {margin:0;gap:5px 10px}
-.jo-status .ingest-chart {margin-inline:0;position:relative;gap:2px}
-.jo-status .ingest-chart span {max-width:none}
-.jo-status .ingest-chart span:hover {filter:brightness(.88)}
+.jo-status .modes {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:0 var(--pad) var(--pad);overflow-wrap:anywhere;font-size:13px}
+.jo-status .modes > * {min-width:0;container-type:inline-size;border:1px solid var(--border);border-radius:10px;padding:12px 16px}
+.jo-status .live {--tone:#088677;--wash:#e8f8f5;--bar:#21b29f}
+.jo-status .scheduled {--tone:#2469d6;--wash:#eef5ff;--bar:#468bf1}
+.jo-status .feed header {margin:-12px -16px 7px;padding:7px 16px;background:var(--wash);border-radius:9px 9px 0 0;color:var(--tone)}
+.jo-status .feed header svg {color:inherit}
+.jo-status .feed header .badge.neutral {background:#ffffffbd}
+.jo-status .feed-stats {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px 0;margin:0 0 7px}
+.jo-status .feed-stats div:not(:nth-child(3n+1)),.jo-status .cache-metrics div+div {padding-left:12px;border-left:1px solid var(--border)}
+.jo-status .feed-stats dd {margin:2px 0 0;font-size:15px;font-weight:650}
+.jo-status .feed-stats div:nth-child(n+4) dd {color:var(--tone)}
+.jo-status .cache-health h3 {display:flex;align-items:center;gap:6px}
+.jo-status .cache-health h3 svg {width:16px;color:var(--accent)}
+.jo-status .chart-heading,.jo-status .chart-foot {justify-content:space-between;gap:4px;font-size:12px}
+.jo-status .ingest-legend {margin:0;gap:4px 9px}
+.jo-status .ingest-chart {margin:5px 0;position:relative;gap:2px;height:48px}
+.jo-status .ingest-chart.empty {background:#f6f9fd;border:none;border-radius:6px}
+.jo-status .ingest-chart span {max-width:none;min-width:0}
+.jo-status .ingest-chart span.missing {background:#eef3fa;height:100%}
+.jo-status .ingest-legend .missing {background:#e2eaf4}
+.jo-status .feed .good {--ingest-color:var(--bar)}
+.jo-status .ingest-chart span:hover {filter:brightness(.85)}
 .jo-status .scheduled .ingest-chart span {position:absolute;bottom:0}
 .jo-status .ingest-chart > small {margin:auto}
-.jo-status .scheduled .ingest-chart:has(small) {background:#f7f9fc;border-radius:6px}
-.jo-status .feed-counts {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:0;gap:8px}
-.jo-status .feed-counts dd {margin:4px 0 0;font-size:15px;font-weight:650;color:#213d60}
-.jo-status .feed-info {display:grid;gap:7px;margin:10px 0 0;padding-top:12px;border-top:1px solid var(--border)}
-.jo-status .feed-info div {display:flex;justify-content:space-between;align-items:baseline;gap:10px}
-.jo-status .feed-info dd {text-align:right;margin:0}
+.jo-status .feed-info {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px 16px;margin:6px 0 0;padding-top:6px;border-top:1px solid var(--border);font-size:12px}
+.jo-status .feed-info div {display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.jo-status .feed-info dd {text-align:right;margin:0;font-variant-numeric:tabular-nums}
 .jo-status .feed-info dt {flex:none}
-.jo-status .cache-health,.jo-status article {border-top:1px solid var(--border);padding:16px var(--pad)}
-.jo-status .cache-health {padding-block:10px;container-type:inline-size}
+@container(max-width:540px){
+  .jo-status .feed-info dd,.jo-status .feed-info dt {font-size:11px}
+  .jo-status .feed-info div {gap:4px}
+}
+@container(max-width:435px){
+  .jo-status .feed-info {grid-template-columns:1fr}
+}
+.jo-status .queue .cache-health-heading {gap:4px 10px}
+.jo-status .queue .cache-health-heading h3 {margin-right:auto}
+.jo-status .queue-charts {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:9px -10px 0}
+.jo-status .mini-metric {padding:0 10px}
+.jo-status .queue-charts .mini-metric:nth-child(3) {border-left:1px solid var(--border)}
 .jo-status .cache-health-heading {align-items:center;min-height:22px}
-.jo-status .cache-metrics {margin:8px 0 0;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
-.jo-status .cache-metrics > div {padding:7px 9px;border-radius:6px;position:relative}
-.jo-status .cache-metrics dd {margin-top:2px;color:#184c45;font-size:15px;line-height:1.35}
-.jo-status .cache-metrics progress {position:absolute;bottom:2px;left:8%;width:84%;height:3px;margin:0}
+.jo-status .cache-metrics {margin:9px 0 0;grid-template-columns:repeat(4,minmax(0,1fr));gap:0}
+.jo-status .cache-metrics dd {margin-top:2px;font-size:14px;line-height:1.35}
+.jo-status .hour-bar {display:flex}
+.jo-status progress {display:block;appearance:none;background:#e2eaf4}
+.jo-status progress::-webkit-progress-bar {background:#e2eaf4}
+.jo-status progress::-webkit-progress-value {background:var(--accent)}
+.jo-status .hour-bar,.jo-status progress {width:100%;height:5px;margin:8px 0 0;border:0;border-radius:4px;overflow:hidden;accent-color:var(--accent)}
 .jo-status .cache-health p {margin-top:6px;line-height:1.45}
 .jo-status .cache-health .hour-line {margin-top:7px;font-size:12px}
 .jo-status .cache-health .hour-detail {margin:4px 0 0}
 .jo-status .cache-health .failure {padding:6px 9px;font-size:12px}
 @container(max-width:470px){
   .jo-status .cache-metrics {gap:3px}
-  .jo-status .cache-metrics > div {padding:6px 3px;text-align:center}
+  .jo-status .cache-metrics div+div {padding-left:5px}
   .jo-status .cache-metrics dt,.jo-status .cache-metrics small {font-size:11px}
-  .jo-status .cache-metrics dd {font-size:12px}
-  .jo-status .manual-state .cache-metrics {grid-template-columns:1fr 1.25fr 1.25fr 1fr}
+  .jo-status .cache-metrics dd {font-size:13px}
+  .jo-status .mini-metric h4 {font-size:11px}
 }
 
 .jo-status article p {line-height:1.7;margin-top:6px}
@@ -827,22 +857,18 @@ async function action(kind) {
 .jo-status > .failure,.jo-status .modes > .failure {margin:0 var(--pad) 16px}
 
 
-@container(max-width:920px){
-  .jo-status .modes {--pad:12px}
-  .jo-status .feed .ingest-metrics > div {padding:8px}
-  .jo-status .feed .ingest-metrics p {font-size:14px}
-  .jo-status .feed .metric-label {font-size:12px}
-  .jo-status .feed-counts {gap:4px}
-  .jo-status .feed-counts dd {font-size:12px}
-  .jo-status .chart-foot {align-content:start;min-height:46px}
-  .jo-status .chart-foot small {width:100%}
-  .jo-status .ingest-legend {gap:6px 9px}
-
+@container(max-width:1050px){
+  .jo-status .modes {--pad:12px;gap:10px}
 }
-@container(max-width:659px){
-  .jo-status .modes {display:block}
-  .jo-status .feed.scheduled,.jo-status .repair,.jo-status .manual-state {border-left:0}
-
+@container(max-width:445px){
+  .jo-status .feed-stats div:not(:nth-child(3n+1)) {padding-left:6px}
+  .jo-status .feed-stats dt {font-size:11px}
+  .jo-status .feed-stats dd {font-size:13px}
+  .jo-status .queue-charts {grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 0}
+  .jo-status .queue-charts .mini-metric:nth-child(3) {border:0}
+}
+@container(max-width:760px){
+  .jo-status .modes {grid-template-columns:minmax(0,1fr)}
   .jo-status .panel-heading .config-path {display:block;margin:4px 0 0}
 }
 .jo-stations td.station-project {max-width:16em;white-space:normal;overflow-wrap:anywhere}

@@ -1,7 +1,7 @@
 <script setup>
 import Jopens from './Jopens.vue'
 import { computed, defineAsyncComponent, defineComponent, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
-import { ArrowRight, Box, Check, CircleCheck, Connection, DataLine, Delete, Document, Download, EditPen, FolderOpened, Grid, Link, Monitor, Plus, RefreshRight, Search, Setting, SwitchButton } from '@element-plus/icons-vue'
+import { Clock, Odometer, ArrowRight, Box, Check, CircleCheck, Connection, DataLine, Delete, Document, Download, EditPen, FolderOpened, Grid, Link, Monitor, Plus, RefreshRight, Search, Setting, SwitchButton } from '@element-plus/icons-vue'
 import ElButton from 'element-plus/es/components/button/index'
 import ElInput from 'element-plus/es/components/input/index'
 import ElSelect, { ElOption } from 'element-plus/es/components/select/index'
@@ -10,6 +10,124 @@ import 'element-plus/es/components/dialog/style/css'
 import 'element-plus/es/components/input/style/css'
 import 'element-plus/es/components/select/style/css'
 const ElDialog = defineAsyncComponent(() => import('element-plus/es/components/dialog/index'))
+
+const BeijingTime = defineComponent({
+  name: 'BeijingTime',
+  setup() {
+    const format = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    })
+    const now = ref(format.format())
+    const timer = setInterval(() => { now.value = format.format() }, 1000)
+    onBeforeUnmount(() => clearInterval(timer))
+    return () => h('span', { class: 'beijing-time' }, [
+      h(Clock, { 'aria-hidden': 'true' }), `北京时间 ${now.value}`,
+    ])
+  },
+})
+
+const MetricTrend = defineComponent({
+  name: 'MetricTrend',
+  props: {
+    rows: { type: Array, required: true },
+    metric: { type: Object, required: true },
+  },
+  setup(props) {
+    const cursor = ref(null)
+    watch(() => props.metric.id, () => { cursor.value = null })
+    const clock = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    })
+    function stamp(i) {
+      const text = clock.format(props.rows[i].minute * 1000)
+      return props.metric.live ? text : text.slice(0, 5)
+    }
+    const values = computed(() => props.metric.lines.map(([key]) => props.rows.map(r => r.sample?.[key])))
+    const peak = computed(() => Math.max(-1, ...values.value.flat().filter(Number.isFinite)))
+    const ceiling = computed(() => {
+      const max = peak.value
+      if (max <= 2) return 2
+      const unit = 2 * 10 ** Math.max(0, Math.floor(Math.log10(max)) - 1)
+      return Math.ceil(max / unit) * unit
+    })
+    const x = i => 1000 * i / Math.max(1, props.rows.length - 1)
+    const y = value => 100 - 100 * value / ceiling.value
+    // Each contiguous run has a separate path. Missing reports must not look like zeros.
+    const curves = computed(() => values.value.map(points => {
+      const runs = []
+      points.forEach((value, i) => {
+        if (!Number.isFinite(value)) return
+        if (!Number.isFinite(points[i-1])) runs.push([])
+        runs.at(-1).push([x(i), y(value)])
+      })
+      return runs.map(run => ({
+        line: run.join(' '), fill: run[0][0] + ',100 ' + run.join(' ') + ' ' + run.at(-1)[0] + ',100',
+        end: run.at(-1),
+      }))
+    }))
+    function inspect(event) {
+      const box = event.currentTarget.getBoundingClientRect()
+      cursor.value = Math.round(Math.max(0, Math.min(1, (event.clientX - box.left) / box.width)) * (props.rows.length - 1))
+    }
+    function step(n) {
+      cursor.value = Math.max(0, Math.min(props.rows.length - 1, (cursor.value ?? props.rows.length - 1) + n))
+    }
+    const current = computed(() => Math.min(cursor.value ?? props.rows.length - 1, props.rows.length - 1))
+    const reading = computed(() => props.metric.lines.map(([, label], i) => {
+      const v = values.value[i][current.value]
+      return label + ' ' + (Number.isFinite(v) ? props.metric.format(v) : '—')
+    }).join(' · '))
+
+    function navigate(event) {
+      switch (event.key) {
+        case 'ArrowLeft': step(-1); break
+        case 'ArrowRight': step(1); break
+        case 'Home': cursor.value = 0; break
+        case 'End': cursor.value = props.rows.length - 1; break
+        default: return
+      }
+      event.preventDefault()
+    }
+    function clearCursor() { cursor.value = null }
+    function drawSeries(runs, i) {
+      return h('g', { style: { color: props.metric.lines[i][2] } }, runs.flatMap(run => [
+        h('polygon', { points: run.fill, fill: 'currentColor', opacity: .09 }),
+        h('polyline', {
+          points: run.line, stroke: 'currentColor', 'stroke-width': 1.6, fill: 'none',
+          'stroke-linejoin': 'round', 'stroke-dasharray': i ? '6 3' : undefined,
+        }),
+      ]))
+    }
+    function drawEndpoints(runs, i) {
+      return runs.map(({ end }) => h('i', {
+        class: 'dot', style: { left: end[0] / 10 + '%', top: end[1] + '%', background: props.metric.lines[i][2] },
+      }))
+    }
+    function plot() {
+      const label = stamp(current.value) + '　' + reading.value
+      return h('div', {
+        class: 'plot', role: 'slider', tabindex: 0, 'aria-label': props.metric.title + '，左右键查看数据',
+        'aria-valuemin': 0, 'aria-valuemax': props.rows.length - 1, 'aria-valuenow': current.value, 'aria-valuetext': label,
+        onPointermove: inspect, onPointerdown: inspect, onPointerleave: clearCursor,
+        onFocus: () => { cursor.value = current.value }, onBlur: clearCursor, onKeydown: navigate,
+      }, [
+        h('svg', { viewBox: '0 0 1000 100', preserveAspectRatio: 'none', 'aria-hidden': true }, [
+          h('path', { d: 'M0 100H1000', stroke: '#dbe3ef', 'stroke-dasharray': '4 4' }),
+          ...curves.value.map(drawSeries),
+        ]),
+        ...curves.value.flatMap(drawEndpoints),
+        cursor.value != null && h('div', { class: 'guide', style: { left: x(current.value) / 10 + '%' } }),
+        cursor.value != null && h('output', { class: { right: current.value > props.rows.length / 2 } }, label),
+      ])
+    }
+    return () => h('figure', { class: 'metric-trend', 'aria-label': props.metric.title + '趋势' }, [
+      peak.value < 0
+        ? h('div', { class: 'trend-empty' }, props.metric.empty || '等待统计数据…')
+        : h('div', { class: 'trend-body' }, [plot()]),
+    ])
+  },
+})
 
 const StationFilters = defineComponent({
   name: 'StationFilters',
@@ -62,15 +180,16 @@ function updateStationDetails(stations) {
 const liveLoading = ref(false)
 const ingestHealth = shallowRef(null)
 const diskIO = computed(() => ingestHealth.value?.disk_io)
-const diskRates = shallowRef(null)
+const diskSamples = shallowRef([])
+const diskRates = computed(() => diskSamples.value.at(-1)?.sample)
 const ingestHealthUnavailable = ref(false)
 const mqtt = shallowRef(null)
 const mqttUnavailable = ref(false)
 const realtimeRefreshSeconds = 3
 const cards = computed(() => {
   const data = state.overview || {}
-  return [['接入台站', data.stations, '台', Monitor],
-    ['今日归档', data.today_bytes == null ? null : size(data.today_bytes), '', Box], ['SAC 文件', data.files, '个', Document]]
+  return [['接入台站', cacheCount(data.stations), '台', Monitor],
+    ['今日归档', data.today_bytes == null ? null : size(data.today_bytes), '', Box], ['SAC 文件', cacheCount(data.files), '个', Document]]
 })
 const seenFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' })
 const trend = computed(() => {
@@ -144,8 +263,15 @@ const ingestMissing = computed(() => ingestHistory.value.length > 0 && ingestLat
 const ingestAlert = computed(() => !ingestMissing.value && Boolean(ingestHealth.value?.alert))
 const ingestStall = computed(() => !ingestMissing.value && Boolean(ingestHealth.value?.stall))
 const ingestStations = computed(() => ingestHealth.value?.stations ?? [])
-const ingestPeak = computed(() => Math.max(1, ...ingestHistory.value.map(row => Number(row.submitted) || 0)))
-const ingestBar = row => `${Math.max(['warning', 'danger'].includes(row.color) ? 12 : 4, 100 * (Number(row.submitted) || 0) / ingestPeak.value)}%`
+const trendMinutes = ref(60)
+const visibleMinutes = computed(() => ingestBars.value.slice(-trendMinutes.value))
+const ingestPeak = computed(() => Math.max(0, ...visibleMinutes.value.map(row => Number(row.submitted) || 0)))
+const trendTicks = computed(() => {
+  const rows = visibleMinutes.value
+  if (rows.length <= 5) return rows.map(row => row.minute)
+  return Array.from({ length: 5 }, (_, i) => rows[Math.round(i * (rows.length - 1) / 4)].minute)
+})
+const ingestBar = row => `${Math.max(['warning', 'danger'].includes(row.color) ? 12 : 4, 100 * (Number(row.submitted) || 0) / Math.max(1, ingestPeak.value))}%`
 const ingestLabels = { good: '正常', warning: '异常或偏高', danger: '丢弃报文', idle: '无提交', missing: '统计缺失' }
 const ingestTypicalVolume = computed(() => {
   const counts = ingestHistory.value.map(row => Number(row.submitted)).filter(count => count > 0).sort((a, b) => a - b)
@@ -179,7 +305,8 @@ function minuteTimeline(history) {
     return { minute, sample: byMinute.get(minute) }
   })
 }
-const ingestBars = computed(() => minuteTimeline(ingestHistory.value).map(({ minute, sample }) => (
+const ingestTimeline = computed(() => minuteTimeline(ingestHistory.value))
+const ingestBars = computed(() => ingestTimeline.value.map(({ minute, sample }) => (
   sample ? { ...sample, ...ingestStatus(sample) } : { minute, color: 'missing', label: ingestLabels.missing }
 )))
 const cacheCurrent = computed(() => ingestHealth.value?.frame_cache?.current)
@@ -192,12 +319,6 @@ const cacheMinute = computed(() => {
 const cacheUsage = computed(() => cacheCurrent.value?.capacity_bytes
   ? Math.min(100, 100 * cacheCurrent.value.bytes / cacheCurrent.value.capacity_bytes)
   : 0)
-const cacheTimeline = computed(() => minuteTimeline(cacheHistory.value))
-const cacheCharts = computed(() => [
-  { key: 'bytes', title: '缓存占用', ceiling: Math.max(1, cacheCurrent.value?.capacity_bytes ?? 0, ...cacheHistory.value.map(row => Math.max(row.capacity_bytes, row.bytes))), format: size },
-  { key: 'span_seconds', title: '留存时长', ceiling: Math.max(60, Math.ceil(Math.max(cacheCurrent.value?.span_seconds ?? 0, ...cacheHistory.value.map(row => row.span_seconds)) / 60) * 60), format: cacheDuration },
-])
-
 const mqttIndicator = computed(() => {
   if (mqttUnavailable.value) return { text: '不可用', tone: 'neutral' }
   if (!mqtt.value) return { text: '查询中…', tone: 'neutral' }
@@ -221,6 +342,52 @@ function cacheDuration(value) {
   const minutes = Math.floor(value / 60)
   const seconds = value % 60
   return minutes ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`
+}
+
+const blue = '#3176e1'
+const green = '#15a88f'
+const rate = n => Number.isFinite(n) ? size(n) + '/s' : '—'
+const ingestCharts = computed(() => {
+  const m = ingestLatest.value
+  const io = diskIO.value
+  const count = cacheCount
+  const ratio = (used, limit) => used + ' / ' + limit
+  return [
+    { id:'volume', title:'每分钟提交 / 写入', format:count, lines:[['submitted','提交',blue],['written','写入',green]] },
+    { id:'loss', title:'丢弃报文 / 空报文', format:count, lines:[['dropped','丢弃报文','#da5147'],['empty_payload','空报文','#d58a19']], danger:ingestAlert.value },
+    { id:'wait', title:'入队等待（最大）', format:n=>n+' ms', lines:[['push_max_ms','最大等待',blue]], danger:ingestStall.value },
+    { id:'invalid', title:'解码失败 / 时间越界', format:count, lines:[['invalid','解码失败','#d58a19'],['stale','时间越界',blue]] },
+    { id:'queue', title:'写入队列积压', format:size, lines:[['queue_bytes','队列积压',blue]],
+      value:ratio(size(m.queue_bytes),size(ingestHealth.value?.queue_capacity)),
+      note:'内存待写 ' + ratio(size(ingestHealth.value?.pending_bytes),size(ingestHealth.value?.buffer_limit)) },
+    { id:'sync', title:'SAC 文件保存', live:true, format:count, lines:[['syncs_last_minute','近一分钟保存次数',green]],
+      value:'近 1 分钟 ' + count(io?.syncs_last_minute) + ' 次', note:io && '繁忙时写入周期 ' + io.delay_seconds + ' 秒' },
+    { id:'handles', title:'SAC 文件复用', live:true, format:count, lines:[['handles','打开的文件数',blue]],
+      value:ratio(count(io?.handles),count(io?.limit)), note:io && io.hits + io.misses ? '复用率 ' + (100 * io.hits / (io.hits + io.misses)).toFixed(1) + '%' : '' },
+    { id:'io', title:'进程磁盘读写', live:true, format:rate, lines:[['read','读取',blue],['write','写入',green]],
+      empty:io?.sample_ms ? '等待下一次采样…' : '当前系统暂无读写速率' },
+  ].map(chart => {
+    const sample = chart.live ? diskRates.value : m
+    const values = chart.lines.map(([key]) => sample?.[key] == null ? '—' : chart.format(sample[key]))
+    return { ...chart, values:chart.value ? [chart.value] : values }
+  })
+})
+
+// The API returns instantaneous disk counters. Keep at most five minutes in this session.
+function sampleDisk(before, after) {
+  if (!after) { diskSamples.value = []; return }
+  const seconds = (after.sample_ms - before?.sample_ms) / 1000
+  const valid = seconds > 0 && seconds <= realtimeRefreshSeconds * 2
+  const perSecond = key => valid && Number.isFinite(after[key]) && Number.isFinite(before[key]) && after[key] >= before[key]
+    ? Math.round((after[key] - before[key]) / seconds) : null
+  const minute = Math.floor(Date.now() / (1000 * realtimeRefreshSeconds)) * realtimeRefreshSeconds
+  const sample = { ...after, read:perSecond('read_bytes'), write:perSecond('write_bytes') }
+  const recent = new Map(diskSamples.value.map(r => [r.minute, r.sample]))
+  recent.set(minute, sample)
+  diskSamples.value = Array.from({ length:300 / realtimeRefreshSeconds }, (_,i) => {
+    const t = minute - 300 + (i + 1) * realtimeRefreshSeconds
+    return { minute:t, sample:recent.get(t) }
+  })
 }
 
 function show(value, key) {
@@ -452,12 +619,7 @@ async function loadIngestHealth(parentSignal = session.signal) {
   try {
     const data = await (await api('ingest/health', { signal })).json()
     if (!parentSignal.aborted) {
-      const before = diskIO.value
-      const after = data.disk_io
-      const seconds = (after?.sample_ms - before?.sample_ms) / 1000
-      diskRates.value = seconds > 0 && after.read_bytes >= before.read_bytes && after.write_bytes >= before.write_bytes
-        ? [size(Math.round((after.read_bytes - before.read_bytes) / seconds)), size(Math.round((after.write_bytes - before.write_bytes) / seconds))]
-        : null
+      sampleDisk(diskIO.value, data.disk_io)
       ingestHealth.value = data
       ingestHealthUnavailable.value = false
     }
@@ -733,6 +895,7 @@ function logout() {
   live.value = null
   liveError.value = ''
   ingestHealth.value = null
+  diskSamples.value = []
   ingestHealthUnavailable.value = false
   for (const status of Object.values(settingsStatus)) Object.assign(status, { dirty: false, saving: false, message: '', error: '' })
   Object.assign(settingsForm, emptySettingsForm())
@@ -1319,10 +1482,12 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
     <main class="workspace">
       <header class="topbar">
         <span class="breadcrumb">数据系统 <span aria-hidden="true">/</span> <strong>{{ title }}</strong></span>
+        <BeijingTime />
         <button class="refresh" @click="refreshPage" :disabled="busy || liveLoading"><RefreshRight aria-hidden="true" />{{ busy || liveLoading ? '刷新中…' : '刷新' }}</button>
       </header>
       <section class="page">
         <div class="page-title"><h1>{{ title }}</h1><ElButton v-if="page==='projects'" :icon="Plus" type="primary" @click="openProject(null)">新增项目</ElButton></div>
+
         <div class="failure" role="alert" v-if="error || refreshError">{{ error || refreshError }}</div>
         <template v-if="page === 'overview'">
           <p v-if="ingestAlert" class="failure ingest-banner" role="alert">
@@ -1331,13 +1496,13 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
           <div class="cards overview-cards">
             <article class="online-card">
               <button class="online-metric" @click="navigate('stations')">
-                <span class="metric-label"><CircleCheck class="metric-icon" aria-hidden="true" />在线台站</span>
-                <span class="metric-value">{{ live?.online ?? '—' }} <small>台</small></span>
+                <span class="metric-label"><CircleCheck class="metric-icon" aria-hidden="true" />在线台站<ArrowRight class="station-arrow" aria-hidden="true" /></span>
+                <span class="metric-value">{{ cacheCount(live?.online) }} <small>台</small></span>
               </button>
             </article>
             <article>
               <div class="metric-label"><Link class="metric-icon" aria-hidden="true" />MQTT 运行状态</div>
-              <div class="metric-value mqtt-metric" role="status">
+              <div class="metric-value mqtt-metric" :class="mqttIndicator.tone" role="status">
                 {{ mqttIndicator.text }} <small v-if="mqttIndicator.detail">{{ mqttIndicator.detail }}</small>
               </div>
             </article>
@@ -1346,78 +1511,63 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               <div class="metric-value">{{ value ?? '—' }} <small>{{ unit }}</small></div>
             </article>
           </div>
-          <article class="panel ingest-panel" :class="{ 'ingest-alert': ingestAlert }" aria-labelledby="ingest-health-title">
-            <div class="panel-heading status-heading">
-              <h2 id="ingest-health-title">采集健康 <span class="config-path">每 {{ realtimeRefreshSeconds }} 秒更新 · 近 {{ ingestHealth?.window_minutes ?? 60 }} 分钟</span></h2>
-              <span class="badge" :class="ingestAlert ? 'offline' : ingestStall || ingestMissing || ingestHealthUnavailable || ingestLatest.empty_payload > 0 ? 'warning' : ingestLatest.submitted ? 'good' : 'neutral'" role="status">
-                {{ ingestHealthUnavailable ? '统计暂不可用' : ingestAlert ? '告警：正在丢弃数据' : ingestStall ? '注意：归档落后' : ingestMissing ? '统计缺失' : ingestLatest.empty_payload > 0 ? '收到空报文，详见丢帧台站' : ingestLatest.submitted ? '正常' : ingestLatest.minute != null ? '无提交' : '等待统计' }}
-              </span>
-            </div>
-            <div class="ingest-metrics" :class="{ 'with-disk': diskIO }">
-              <div>
-                <div class="metric-label">每分钟提交 / 写入</div>
-                <p>{{ ingestLatest.submitted ?? '—' }} / {{ ingestLatest.written ?? '—' }}</p>
+          <article class="ingest-panel ingest-dashboard" aria-labelledby="ingest-health-title">
+            <section class="panel volume-panel" :class="{ 'ingest-alert': ingestAlert }">
+              <div class="panel-heading status-heading">
+                <h2 id="ingest-health-title"><DataLine aria-hidden="true" />采集健康 <span class="config-path">每 {{ realtimeRefreshSeconds }} 秒更新</span></h2>
+                <span class="badge" :class="ingestAlert ? 'offline' : ingestStall || ingestMissing || ingestHealthUnavailable || ingestLatest.empty_payload > 0 ? 'warning' : ingestLatest.submitted ? 'good' : 'neutral'" role="status">
+                  {{ ingestHealthUnavailable ? '统计暂不可用' : ingestAlert ? '告警：正在丢弃数据' : ingestStall ? '注意：归档落后' : ingestMissing ? '统计缺失' : ingestLatest.empty_payload > 0 ? '收到空报文，详见丢帧台站' : ingestLatest.submitted ? '正常' : ingestLatest.minute != null ? '无提交' : '等待统计' }}
+                </span>
               </div>
-              <div>
-                <div class="metric-label">丢弃报文 / 空报文</div>
-                <p><span :class="{ danger: ingestAlert }">{{ ingestLatest.dropped ?? '—' }}</span> / {{ ingestLatest.empty_payload ?? '—' }}</p>
-              </div>
-              <div>
-                <div class="metric-label">入队等待（最大）</div>
-                <p :class="{ danger: ingestStall }">{{ ingestLatest.push_max_ms == null ? '—' : `${ingestLatest.push_max_ms} ms` }}</p>
-              </div>
-              <div>
-                <div class="metric-label">解码失败 / 时间越界</div>
-                <p>{{ ingestLatest.invalid ?? '—' }} / {{ ingestLatest.stale ?? '—' }}</p>
-              </div>
-              <div>
-                <div class="metric-label">写入队列积压</div>
-                <p>{{ size(ingestLatest.queue_bytes) }} / {{ size(ingestHealth.queue_capacity) }}</p>
-                <small>内存待写 {{ size(ingestHealth.pending_bytes) }} / {{ size(ingestHealth.buffer_limit) }}</small>
-              </div>
-              <template v-if="diskIO">
-                <div>
-                  <div class="metric-label">SAC 文件保存</div>
-                  <p>近 1 分钟 {{ diskIO.syncs_last_minute?.toLocaleString('zh-CN') ?? '—' }} 次</p>
-                  <small>繁忙时写入周期 {{ diskIO.delay_seconds }} 秒</small>
+              <template v-if="visibleMinutes.length">
+                <div class="trend-heading">
+                  <strong>每分钟提交量 <small v-if="ingestPeak">峰值 {{ cacheCount(ingestPeak) }}</small></strong>
+                  <div class="trend-period" role="group" aria-label="提交量时间范围">
+                    <button v-for="n in [15, 30, 60]" :key="n" :aria-pressed="trendMinutes === n" @click="trendMinutes = n">{{ n }} 分钟</button>
+                  </div>
                 </div>
-                <div>
-                  <div class="metric-label">SAC 文件复用</div>
-                  <p>{{ diskIO.handles }} / {{ diskIO.limit }}</p>
-                  <small v-if="diskIO.hits + diskIO.misses">复用率 {{ (100 * diskIO.hits / (diskIO.hits + diskIO.misses)).toFixed(1) }}%</small>
+                <div class="volume-plot">
+                  <div class="plot-lines" aria-hidden="true"><i v-for="n in 4" :key="n"></i></div>
+                  <span v-if="!ingestPeak" class="no-volume">所选时段暂无提交记录</span>
+                  <div class="ingest-chart" role="img" aria-label="每分钟提交量趋势，颜色对应采集状态">
+                    <span v-for="row in visibleMinutes" :key="row.minute"
+                      :class="row.color"
+                      :style="{ height: row.color === 'missing' ? '8%' : ingestBar(row) }"
+                      :title="`${minuteLabel(row.minute)} · ${row.label}${row.color === 'missing' ? '' : ` · 提交 ${row.submitted} · 写入 ${row.written} · 丢弃 ${row.dropped} · 空报文 ${row.empty_payload ?? 0} · 入队 ${row.push_max_ms ?? 0} ms`}`"></span>
+                  </div>
                 </div>
-                <div>
-                  <div class="metric-label">进程磁盘读写</div>
-                  <p>读 {{ diskRates ? diskRates[0] + '/s' : '—' }}</p>
-                  <small>写 {{ diskRates ? diskRates[1] + '/s' : '—' }}</small>
+                <div class="trend-times" aria-hidden="true">
+                  <span v-for="minute in trendTicks" :key="minute">{{ minuteLabel(minute) }}</span>
                 </div>
+                <ul class="ingest-legend" aria-label="采集状态图例">
+                  <li v-for="(label, color) in ingestLabels" :key="color"><i :class="color" aria-hidden="true"></i>{{ label }}</li>
+                </ul>
               </template>
-            </div>
-            <template v-if="ingestBars.length">
-              <div class="ingest-chart" role="img" aria-label="每分钟提交量趋势，颜色对应采集状态">
-                <span v-for="row in ingestBars" :key="row.minute"
-                  :class="row.color"
-                  :style="{ height: row.color === 'missing' ? '100%' : ingestBar(row) }"
-                  :title="`${minuteLabel(row.minute)} · ${row.label}${row.color === 'missing' ? '' : ` · 提交 ${row.submitted} · 写入 ${row.written} · 丢弃 ${row.dropped} · 空报文 ${row.empty_payload ?? 0} · 入队 ${row.push_max_ms ?? 0} ms`}`"></span>
-              </div>
-              <ul class="ingest-legend" aria-label="采集状态图例">
-                <li v-for="(label, color) in ingestLabels" :key="color"><i :class="color" aria-hidden="true"></i>{{ label }}</li>
-              </ul>
-            </template>
-            <p v-else class="panel-empty" role="status">{{ ingestHealthUnavailable ? '暂时无法读取采集统计' : '等待采集统计写入…' }}</p>
-            <section class="cache-health" aria-labelledby="cache-health-title">
+              <p v-else class="panel-empty" role="status">{{ ingestHealthUnavailable ? '暂时无法读取采集统计' : '等待采集统计写入…' }}</p>
+            </section>
+            <section class="panel cache-health" aria-labelledby="cache-health-title">
               <div class="cache-health-heading">
-                <h3 id="cache-health-title">波形缓存</h3>
-                <span v-if="cacheCurrent" class="config-path">北京时间 {{ cacheUpdateFormat.format(cacheCurrent.updated_at * 1000) }} 更新</span>
+                <h3 id="cache-health-title"><Box aria-hidden="true" />波形缓存</h3>
+                <span v-if="cacheCurrent" class="config-path">{{ cacheUpdateFormat.format(cacheCurrent.updated_at * 1000) }} 更新</span>
               </div>
               <template v-if="cacheCurrent">
-                <dl class="cache-metrics">
+                <div class="cache-summary">
+                  <div class="usage-ring" role="meter" aria-label="波形缓存占用" :aria-valuenow="cacheUsage" aria-valuemin="0" aria-valuemax="100">
+                    <svg viewBox="0 0 120 120" fill="none" stroke-width="11" aria-hidden="true">
+                      <circle cx="60" cy="60" r="53" stroke="#edf0fa" />
+                      <circle v-if="cacheUsage" cx="60" cy="60" r="53" pathLength="100" :stroke-dasharray="`${cacheUsage} 100`"
+                        stroke="currentColor" stroke-linecap="round" transform="rotate(-90 60 60)" />
+                    </svg>
+                    <strong>{{ cacheUsage.toFixed(1) }}<small>%</small></strong>
+                  </div>
                   <div>
-                    <dt class="cache-usage-label">当前占用 <span>{{ cacheUsage.toFixed(1) }}%</span></dt>
-                    <dd>{{ size(cacheCurrent.bytes) }} <small>/ {{ size(cacheCurrent.capacity_bytes) }}</small></dd>
-                    <progress :value="cacheUsage" max="100" :aria-label="`波形缓存占用 ${cacheUsage.toFixed(1)}%`"></progress>
+                    <span>当前占用</span>
+                    <strong>{{ size(cacheCurrent.bytes) }}</strong>
+                    <span>总容量 {{ size(cacheCurrent.capacity_bytes) }}</span>
                     <small v-if="cacheCurrent.bytes > cacheCurrent.capacity_bytes">正在清除最早的缓存</small>
                   </div>
+                </div>
+                <dl class="cache-metrics">
                   <div>
                     <dt>实际留存</dt>
                     <dd>{{ cacheDuration(cacheCurrent.span_seconds) }}</dd>
@@ -1435,24 +1585,23 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 </dl>
               </template>
               <p v-else class="cache-empty" role="status">{{ ingestHealthUnavailable ? '暂时无法读取波形缓存状态' : '等待波形缓存数据…' }}</p>
-              <div v-if="cacheTimeline.length" class="cache-trends">
-                <figure v-for="chart in cacheCharts" :key="chart.key" class="cache-trend" :class="`cache-trend-${chart.key}`">
-                  <figcaption>{{ chart.title }}趋势 <span>刻度 {{ chart.format(chart.ceiling) }}</span></figcaption>
-                  <div class="cache-bars" role="img" :aria-label="`最近 ${cacheTimeline.length} 分钟${chart.title}趋势，当前 ${chart.format(cacheCurrent?.[chart.key] ?? cacheMinute?.[chart.key])}`">
-                    <span v-for="{ minute, sample } in cacheTimeline" :key="minute"
-                      :class="{ 'missing': !sample }"
-                      :style="{ '--cache-bar-height': sample ? `${100 * sample[chart.key] / chart.ceiling}%` : '0%' }"
-                      :title="`${minuteLabel(minute)} · ${sample ? chart.format(sample[chart.key]) : '统计缺失'}`"></span>
-                  </div>
-                  <div class="cache-trend-axis">
-                    <span>{{ minuteLabel(cacheTimeline[0].minute) }}</span>
-                    <span>{{ minuteLabel(cacheTimeline.at(-1).minute) }}</span>
-                  </div>
-                </figure>
-              </div>
-              <p v-else-if="cacheCurrent" class="cache-empty" role="status">等待首分钟趋势数据…</p>
             </section>
-            <section v-if="ingestStations.length" class="table-panel ingest-stations" aria-labelledby="ingest-stations-title">
+            <section class="panel ingest-details">
+              <h3><Odometer aria-hidden="true" />采集指标 <small>近 {{ ingestHealth?.window_minutes ?? 60 }} 分钟</small></h3>
+              <div class="metric-grid">
+                <section v-for="item in ingestCharts" :key="item.id" class="mini-metric">
+                  <h4>{{ item.title }}<small v-if="item.live" title="本页实时采样">近 5 分钟</small></h4>
+                  <strong :class="{danger:item.danger}">
+                    <span v-for="(value,i) in item.values" :key="i">
+                      <i :style="{background:item.lines[i][2]}" :title="item.lines[i][1]"></i>{{ value }}
+                    </span>
+                  </strong>
+                  <MetricTrend :metric="item" :rows="item.live ? diskSamples : ingestTimeline" />
+                  <small v-if="item.note">{{ item.note }}</small>
+                </section>
+              </div>
+            </section>
+            <section v-if="ingestStations.length" class="panel table-panel ingest-stations" aria-labelledby="ingest-stations-title">
               <div class="panel-heading">
                 <h3 id="ingest-stations-title">丢帧台站</h3>
                 <span class="config-path">最近 10 分钟累计 · 详情为最近一次异常原因</span>
@@ -1466,7 +1615,11 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               </table></div>
             </section>
           </article>
-          <Jopens view="status" :api="api" @review="openHourReview" />
+          <Jopens view="status" :api="api" @review="openHourReview">
+            <template #trend="{ metric, rows }">
+              <MetricTrend :metric="metric" :rows="rows" />
+            </template>
+          </Jopens>
           <article class="panel table-panel">
             <div class="panel-heading station-heading status-heading">
               <h2>在线台站 <span class="badge good" v-if="live">{{ live.online }} 台</span> <span v-if="live" class="config-path">每 {{ realtimeRefreshSeconds }} 秒刷新 · 近 {{ live.window_seconds }} 秒波形</span></h2>
@@ -1869,7 +2022,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <option v-for="hour in fileHours" :key="hour" :value="hour">{{ hour }}:00–{{ hour }}:59</option>
               </select>
             </label>
-            <ElInput v-model="filter" aria-label="搜索文件" placeholder="按文件名或台站搜索" clearable />
+            <ElInput v-model="filter" :prefix-icon="Search" aria-label="搜索文件" placeholder="按文件名或台站搜索" clearable />
             <ElButton type="primary" native-type="submit" :disabled="busy">搜索</ElButton>
             <div class="file-batch-actions">
               <ElButton native-type="button" :type="canCompareWaves ? 'primary' : undefined" :disabled="!canCompareWaves" @click="preview(waveChoices)">对比波形<span v-if="waveChoices.length">（{{ waveChoices.length }}）</span></ElButton>
@@ -1919,11 +2072,11 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                     </div>
                   </td>
                 </tr>
-                <tr v-if="!rows.length">
-                  <td :colspan="columns[page].length + (page === 'files' ? 1 : 0)" class="empty">{{ busy ? '加载中…' : '暂无记录' }}</td>
-                </tr>
               </tbody>
             </table>
+          </div>
+          <div v-if="!rows.length" class="empty" role="status">
+            <FolderOpened v-if="!busy" aria-hidden="true" />{{ busy ? '加载中…' : '暂无记录' }}
           </div>
           <footer v-if="page === 'files' || page === 'stations'" class="pagination">
             <div class="page-size">
@@ -2017,6 +2170,17 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
 </template>
 
 <style>
+.metric-trend { margin:0; font-size:12px; color:var(--muted); min-width:0; }
+.metric-trend .trend-body, .metric-trend .trend-empty { height:25px; margin:4px 3px 3px; display:flex; }
+.metric-trend .trend-empty { justify-content:center; align-items:center; font-size:11px; }
+.metric-trend .plot { flex:1; position:relative; cursor:crosshair; min-width:0; }
+.metric-trend svg { width:100%; height:100%; overflow:visible; }
+.metric-trend svg * { vector-effect:non-scaling-stroke; }
+.metric-trend .dot { position:absolute; width:5px; height:5px; border-radius:50%; transform:translate(-50%,-50%); }
+.metric-trend .guide { position:absolute; inset:0 auto 0; border-left:1px dashed #8092b4; }
+.metric-trend output { position:absolute; bottom:100%; font-size:11px; left:0; z-index:1; padding:6px 9px; border-radius:6px; background:#243a58; color:white; pointer-events:none; }
+.metric-trend output.right { left:auto; right:0; }
+
 .station-filters,.station-filters .choices {display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:13px;color:var(--muted)}
 .station-filters {padding:0 20px 15px}
 .station-filters .el-input {width:240px}

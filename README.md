@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml/badge.svg)](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml)
 
-[下载 v1.1.3](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.1.3) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
+[下载 v1.2.0](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.0) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
 
 SacManager 通过 MQTT 和 JOPENS SSS 实时采集地动仪波形，按样本时间、台站、分量和采样率生成每小时的 SAC 文件。缺失采样点用 NaN 标记，迟到样本可回填。JOPENS 还支持通过 AWS 补采历史波形。
 
@@ -145,6 +145,8 @@ docker compose logs -f SacManager
 | `SAC_STORAGE` | `./storage` | 本地 SAC 缓冲目录（必须是已存在的宿主机路径） |
 | `SAC_WEB_BIND` | `127.0.0.1` | 管理台映射到的宿主地址 |
 | `SAC_WEB_PORT` | `8080` | 管理台映射到的宿主端口 |
+
+SacManager 默认关闭 Gin 路由调试日志，无需配置环境变量。如需开启，请在 Compose 的 `SacManager` 服务下添加 `environment: { GIN_MODE: debug }` 并重新创建容器。
 
 Compose 将 `./configs` 以可写方式挂载到 `/config`（管理台保存设置时需要），SQLite 数据放在 `./data/server`。容器内配置路径固定为 `/config/server.docker.yaml`。
 
@@ -425,6 +427,10 @@ direct:
 
 #### MQTT 分钟统计
 
+默认只在发现缺口、巡检异常、写入失败或消息丢弃等情况时输出采集告警。台站空报文、无效报文和时间戳异常按台站限频，同一台站每 10 分钟最多提示一次，每次显示当分钟的计数，最多列出 5 个台站。限频不影响统计入库和管理台展示。
+
+如需查看每分钟的 MQTT 和 SAC 巡检详情并取消台站日志限频，设置环境变量 `SAC_INGEST_DEBUG=1`。Docker Compose 可在 `SacManager` 服务下添加 `environment: { SAC_INGEST_DEBUG: "1" }` 并重新创建容器。
+
 MQTT 按自然分钟独立结算，时间标签为统计区间起点。启动后的第一个区间可能不足一分钟。提交、解码和写入按各自发生的时间计数，积压时可以跨分钟。采集队列每处理最多 256 条就检查定时任务，无需等到队列清空。
 
 统计写入任务最多缓存 60 份待写报表，数据库短时繁忙时按原分钟顺序写入；队列满时丢弃新报表并记录日志，不阻塞采集主循环。分钟汇总保存在 `wave_ingest_stats`，台站明细保存在 `wave_ingest_station_stats`，保留 24 小时。历史缺失分钟不补零。
@@ -640,18 +646,18 @@ sudo systemctl enable --now SacManager
 
 在 GitHub Actions 中运行 `SacManager` 工作流并填写 `vX.Y.Z`。测试和构建通过后，工作流会创建 GitHub Release 及对应标签。附件包含 Windows amd64、Linux amd64、Linux arm64 二进制、Linux amd64 Docker 镜像和 SHA-256 校验文件。同一个 Docker 镜像会发布到 GitHub Packages，最新正式发行版也会更新镜像的 `latest` 标签。
 
-从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.1.3`。
+从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.2.0`。
 
 ```sh
-docker pull ghcr.io/saneslark/sac-manager:v1.1.3
-SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.1.3 docker compose up -d --no-build
+docker pull ghcr.io/saneslark/sac-manager:v1.2.0
+SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.2.0 docker compose up -d --no-build
 ```
 
 也可以下载 Release 附件，导入镜像后启动。
 
 ```sh
 docker load -i SacManager-docker-linux-amd64.tar.gz
-SAC_IMAGE=sacmanager:v1.1.3 docker compose up -d --no-build
+SAC_IMAGE=sacmanager:v1.2.0 docker compose up -d --no-build
 ```
 
 ```sh

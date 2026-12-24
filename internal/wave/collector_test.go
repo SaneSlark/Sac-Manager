@@ -1,9 +1,11 @@
 package wave
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -504,6 +506,67 @@ func TestEmptyPayloadStationDetail(t *testing.T) {
 	var detail string
 	if err := db.QueryRow(`SELECT empty_payload,detail FROM wave_ingest_station_stats WHERE station='0/0/19010047'`).Scan(&count, &detail); err != nil || count != 72 || !strings.Contains(detail, "0 字节") || len(c.takeDrops()) != 0 {
 		t.Fatal(err, count, detail)
+	}
+}
+
+func TestMinuteReportLogging(t *testing.T) {
+	t.Setenv("SAC_INGEST_DEBUG", "")
+	dir := t.TempDir()
+	db, err := state.Open(filepath.Join(dir, "manager.db"), archiveTestSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c, err := NewCollector(db, "field", dir, nil, time.Hour, time.Minute, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var out bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&out)
+	start := time.Now().Truncate(time.Minute).Add(-15 * time.Minute)
+	report := func(minute int) minuteReport {
+		out.Reset()
+		return c.takeReport(start.Add(time.Duration(minute) * time.Minute))
+	}
+	c.submitted.Add(42)
+	c.arrivalGaps.Add(7)
+	c.recentAudit.checked.Add(3)
+	if r := report(0); out.Len() != 0 || r.stats.Submitted != 42 || r.checked != 3 {
+		t.Fatalf("normal minute: %+v log=%q", r, out.String())
+	}
+	station := Station{"AA", "F00A", "180101AB"}
+	c.noteDrop(station, "empty")
+	report(1)
+	if !strings.Contains(out.String(), "180101AB(empty_payload=1)") {
+		t.Fatal(out.String())
+	}
+	c.noteDrop(station, "empty")
+	c.noteDrop(Station{"AA", "F00A", "180101AC"}, "invalid")
+	r := report(2)
+	c.persistReport(r)
+	var empty int
+	err = db.QueryRow("SELECT empty_payload FROM wave_ingest_station_stats WHERE minute=? AND station=?", r.stats.Minute, "AA/F00A/180101AB").Scan(&empty)
+	if err != nil || empty != 1 || strings.Contains(out.String(), "180101AB") || !strings.Contains(out.String(), "180101AC(invalid=1)") {
+		t.Fatalf("empty=%d err=%v log=%q", empty, err, out.String())
+	}
+	c.noteDrop(station, "empty")
+	c.archive.writeFailures.Add(2)
+	c.recoveryLost.Add(1)
+	c.recentAudit.failures.Add(3)
+	report(11)
+	for _, want := range []string{"180101AB", "sac_write_failures=2", "sac_retry_dropped=1", "read_failures=3"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %s in %q", want, out.String())
+		}
+	}
+	t.Setenv("SAC_INGEST_DEBUG", "1")
+	report(12)
+	for _, want := range []string{"direct MQTT submitted=0", "arrival_gaps=0", "sac_write_failures=0", "SAC periodic cache audit", "read_failures=0"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %s in %q", want, out.String())
+		}
 	}
 }
 

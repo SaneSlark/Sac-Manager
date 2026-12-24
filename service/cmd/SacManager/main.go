@@ -8,6 +8,8 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/gin-gonic/gin"
+
 	"sacmanager/internal/server"
 	"sacmanager/web"
 )
@@ -15,6 +17,9 @@ import (
 func main() {
 	path := flag.String("config", "configs/server.yaml", "Server YAML config")
 	flag.Parse()
+	if os.Getenv(gin.EnvGinMode) == "" {
+		gin.SetMode(gin.ReleaseMode)
+	}
 	cfg, password, err := server.Initialize(*path, os.Getenv("SAC_DOCKER") == "1")
 	if password != "" {
 		log.Printf("Initial admin password (change on first login): %s", password)

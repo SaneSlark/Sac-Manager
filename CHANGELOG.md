@@ -2,6 +2,26 @@
 
 按时间倒序记录功能、修复和升级注意事项。日期使用北京时间。
 
+## 2026-12-24
+
+### [v1.2.0](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.0)
+
+#### 运行总览
+
+- 管理台采用浅色导航。采集指标用 8 张小图展示，波形缓存集中显示容量占用和留存时长。
+- JOPENS 实时采集使用绿色，定时采集使用蓝色。两种采集方式并排显示统计和异常信息，接收队列新增 4 张趋势图。
+
+#### 日志
+
+- 默认关闭 Gin 路由调试日志，Docker 无需额外配置。需要调试时设置 `GIN_MODE=debug`。
+- 默认减少 MQTT 分钟汇总和 SAC 巡检日志，对重复的台站异常限频。设置 `SAC_INGEST_DEBUG=1` 可查看详细统计。
+
+#### Docker 镜像
+
+```sh
+docker pull ghcr.io/saneslark/sac-manager:v1.2.0
+```
+
 ## 2026-12-23
 
 ### [v1.1.3](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.1.3)

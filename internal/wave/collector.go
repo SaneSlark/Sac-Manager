@@ -100,6 +100,7 @@ type Collector struct {
 	liveWriting      atomic.Bool
 	dropMu           sync.Mutex
 	dropStats        map[string]*stationDrops
+	stationLogNext   map[string]time.Time // owned by the minute reporter
 	arrivalMu        sync.Mutex
 	arrivals         map[string]arrivalState
 	arrivalLast      time.Time
@@ -492,19 +493,41 @@ func (c *Collector) takeDrops() []stationDrop {
 	return rows
 }
 
-func formatDrops(rows []stationDrop) string {
-	if len(rows) == 0 {
-		return ""
+func (c *Collector) logStationDrops(now time.Time, rows []stationDrop, verbose bool) {
+	for station, next := range c.stationLogNext {
+		if !now.Before(next) {
+			delete(c.stationLogNext, station)
+		}
 	}
-	shown := rows
-	if len(shown) > 5 {
-		shown = shown[:5]
+	var parts []string
+	for _, entry := range rows {
+		if !verbose {
+			if _, muted := c.stationLogNext[entry.Station]; muted {
+				continue
+			}
+			if c.stationLogNext == nil {
+				c.stationLogNext = make(map[string]time.Time)
+			}
+			c.stationLogNext[entry.Station] = now.Add(10 * time.Minute)
+		}
+		var counts []string
+		if entry.Stale > 0 {
+			counts = append(counts, fmt.Sprintf("stale=%d", entry.Stale))
+		}
+		if entry.Invalid > 0 {
+			counts = append(counts, fmt.Sprintf("invalid=%d", entry.Invalid))
+		}
+		if entry.Empty > 0 {
+			counts = append(counts, fmt.Sprintf("empty_payload=%d", entry.Empty))
+		}
+		parts = append(parts, entry.Station+"("+strings.Join(counts, ",")+")")
+		if len(parts) == 5 {
+			break
+		}
 	}
-	parts := make([]string, 0, len(shown))
-	for _, entry := range shown {
-		parts = append(parts, fmt.Sprintf("%s(stale=%d,invalid=%d,empty_payload=%d)", entry.Station, entry.Stale, entry.Invalid, entry.Empty))
+	if len(parts) > 0 {
+		log.Printf("dropped_by_station=%s", strings.Join(parts, " "))
 	}
-	return "dropped_by_station=" + strings.Join(parts, " ")
 }
 
 // BacklogBytes is the not-yet-archived size of the in-memory ingest queue.
@@ -632,24 +655,34 @@ func (c *Collector) takeReport(scheduledAt time.Time) minuteReport {
 	evicted := c.recentFrames.evicted.Swap(0)
 	replayed := c.cacheReplayed.Swap(0)
 	checked, gaps := c.recentAudit.checked.Swap(0), c.recentAudit.gaps.Swap(0)
-	log.Printf("direct MQTT submitted=%d qos0=%d decoded=%d written=%d invalid=%d stale=%d dropped=%d acks_pending=%d acks_dropped=%d push_max_ms=%d push_wait_ms=%d queue_len=%d queue_bytes=%d queue_capacity=%d sac_write_failures=%d read_gap_max_ms=%d arrival_gaps=%d arrival_max_ms=%d raw_layout_deferred=%d raw_layout_overflow=%d sac_retry_pending=%d sac_retry_bytes=%d sac_retry_recovered=%d sac_retry_dropped=%d frame_cache_bytes=%d frame_cache_packets=%d frame_cache_replayed_windows=%d frame_cache_gap_dropped=%d",
-		stats.Submitted, qos0, stats.Decoded, stats.Written, stats.Invalid, stats.Stale, stats.Dropped, queueDepth,
-		stats.AcksDropped, stats.PushMaxMS, stats.PushWaitMS, c.queue.Len(), stats.QueueBytes,
-		c.queue.Capacity(), c.archive.writeFailures.Swap(0), c.readerMax.Swap(0)/int64(time.Millisecond),
-		c.arrivalGaps.Swap(0), c.arrivalMax.Swap(0)/int64(time.Millisecond),
-		stats.LayoutDeferred, stats.LayoutOverflow, c.writeRecovery.Len(), c.writeRecovery.Bytes(),
-		c.writeRecovered.Swap(0), c.recoveryLost.Swap(0),
-		snapshot.Bytes, snapshot.Packets, replayed, c.cacheGapDrops.Swap(0))
-	log.Printf("SAC periodic cache audit frame_cache_span_seconds=%d checked_windows=%d gaps=%d dropped_windows=%d read_failures=%d",
-		snapshot.SpanSeconds, checked, gaps,
-		c.recentAudit.dropped.Swap(0), c.recentAudit.failures.Swap(0))
+	// Rotate all counters even when the detailed minute log is disabled.
+	verbose := os.Getenv("SAC_INGEST_DEBUG") == "1"
+	writeFailures, retryLost := c.archive.writeFailures.Swap(0), c.recoveryLost.Swap(0)
+	cacheDrops, recovered := c.cacheGapDrops.Swap(0), c.writeRecovered.Swap(0)
+	readMax, arrivalGaps, arrivalMax := c.readerMax.Swap(0), c.arrivalGaps.Swap(0), c.arrivalMax.Swap(0)
+	auditDrops, readFailures := c.recentAudit.dropped.Swap(0), c.recentAudit.failures.Swap(0)
+	if verbose {
+		log.Printf("direct MQTT submitted=%d qos0=%d decoded=%d written=%d invalid=%d stale=%d dropped=%d acks_pending=%d acks_dropped=%d push_max_ms=%d push_wait_ms=%d queue_len=%d queue_bytes=%d queue_capacity=%d sac_write_failures=%d read_gap_max_ms=%d arrival_gaps=%d arrival_max_ms=%d raw_layout_deferred=%d raw_layout_overflow=%d sac_retry_pending=%d sac_retry_bytes=%d sac_retry_recovered=%d sac_retry_dropped=%d frame_cache_bytes=%d frame_cache_packets=%d frame_cache_replayed_windows=%d frame_cache_gap_dropped=%d",
+			stats.Submitted, qos0, stats.Decoded, stats.Written, stats.Invalid, stats.Stale, stats.Dropped, queueDepth,
+			stats.AcksDropped, stats.PushMaxMS, stats.PushWaitMS, c.queue.Len(), stats.QueueBytes,
+			c.queue.Capacity(), writeFailures, readMax/int64(time.Millisecond),
+			arrivalGaps, arrivalMax/int64(time.Millisecond),
+			stats.LayoutDeferred, stats.LayoutOverflow, c.writeRecovery.Len(), c.writeRecovery.Bytes(),
+			recovered, retryLost,
+			snapshot.Bytes, snapshot.Packets, replayed, cacheDrops)
+	} else if stats.Dropped != 0 || stats.AcksDropped != 0 || stats.LayoutOverflow != 0 || writeFailures != 0 || retryLost != 0 || cacheDrops != 0 {
+		log.Printf("MQTT ingest warning dropped=%d acks_dropped=%d raw_layout_overflow=%d sac_write_failures=%d sac_retry_dropped=%d frame_cache_gap_dropped=%d",
+			stats.Dropped, stats.AcksDropped, stats.LayoutOverflow, writeFailures, retryLost, cacheDrops)
+	}
+	if verbose || gaps != 0 || auditDrops != 0 || readFailures != 0 {
+		log.Printf("SAC periodic cache audit frame_cache_span_seconds=%d checked_windows=%d gaps=%d dropped_windows=%d read_failures=%d",
+			snapshot.SpanSeconds, checked, gaps, auditDrops, readFailures)
+	}
 	drops := c.takeDrops()
 	for _, drop := range drops {
 		stats.EmptyPayload += drop.Empty
 	}
-	if summary := formatDrops(drops); summary != "" {
-		log.Print(summary)
-	}
+	c.logStationDrops(scheduledAt, drops, verbose)
 	return minuteReport{stats, drops, snapshot, evicted, replayed, checked, gaps}
 }
 
