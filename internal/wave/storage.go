@@ -34,14 +34,30 @@ const archiveBatchSize = 24
 
 var errArchiveCandidate = errors.New("暂时无法归档 SAC 文件")
 
-type archiveTargetKey struct {
-	id, root    string
-	slot, count int
+// One worker owns the remote namespace for each target path. Local writers
+// only invalidate moves and enqueue obsolete copies; they never publish to NAS.
+type archiveScan struct {
+	mu                        sync.Mutex
+	cursor                    directHourCursor
+	localAfter, obsoleteAfter int64
+	filesDone                 bool
 }
 
-type archiveScan struct {
-	mu     sync.Mutex
-	cursor directHourCursor
+func (a *Archive) scanFor(root string) *archiveScan {
+	value, _ := a.storageScans.LoadOrStore(root, &archiveScan{})
+	return value.(*archiveScan)
+}
+
+// Each queue advances independently, even past errors. A negative cursor
+// means this queue is exhausted until all three scans finish their round.
+func (s *archiveScan) more() bool {
+	if !s.filesDone || s.localAfter >= 0 || s.obsoleteAfter >= 0 {
+		return true
+	}
+	s.cursor = directHourCursor{}
+	s.filesDone = false
+	s.localAfter, s.obsoleteAfter = 0, 0
+	return false
 }
 
 // ResetArchiveScans drops cursors after the old archive workers have stopped.
@@ -99,9 +115,7 @@ func (c *Collector) ArchiveTo(ctx context.Context, targetID, targetPath string, 
 		return 0, false, nil
 	}
 	a := c.archive
-	scanKey := archiveTargetKey{targetID, targetPath, slot, count}
-	value, _ := a.storageScans.LoadOrStore(scanKey, &archiveScan{})
-	scan := value.(*archiveScan)
+	scan := a.scanFor(targetPath)
 	scan.mu.Lock()
 	defer scan.mu.Unlock()
 	local, err := os.OpenRoot(a.storage)
@@ -131,8 +145,16 @@ func (c *Collector) ArchiveTo(ctx context.Context, targetID, targetPath string, 
 	if err := a.checkArchiveRoot(ctx, target, targetPath); err != nil {
 		return 0, false, err
 	}
-	cleanupErr := errors.Join(a.retryArchiveCleanup(ctx, local, target, targetID, targetPath),
-		a.retryObsoleteArchiveCleanup(ctx, target, targetPath))
+	var cleanupErr error
+	if scan.localAfter >= 0 {
+		cleanupErr = a.retryArchiveCleanup(ctx, local, target, targetID, targetPath)
+	}
+	if scan.obsoleteAfter >= 0 {
+		cleanupErr = errors.Join(cleanupErr, a.retryObsoleteArchiveCleanup(ctx, target, targetPath))
+	}
+	if scan.filesDone {
+		return 0, scan.more(), cleanupErr
+	}
 	cursor := scan.cursor
 	if cursor.rowID == 0 {
 		cursor.hour = math.MinInt64
@@ -176,10 +198,8 @@ func (c *Collector) ArchiveTo(ctx context.Context, targetID, targetPath string, 
 		// Retry skipped files after scanning the rest of this target's queue.
 		scan.cursor = directHourCursor{file.hour, file.rowID}
 	}
-	if len(files) < archiveBatchSize {
-		scan.cursor = directHourCursor{}
-	}
-	return moved, len(files) == archiveBatchSize, cleanupErr
+	scan.filesDone = len(files) < archiveBatchSize
+	return moved, scan.more(), cleanupErr
 }
 
 func (a *Archive) archiveTrace(ctx context.Context, local, target *os.Root, targetID, targetPath string, file archiveTransfer, usable uint64) (bool, error) {
@@ -213,10 +233,8 @@ func (a *Archive) archiveTrace(ctx context.Context, local, target *os.Root, targ
 		return false, nil
 	}
 	dest := filepath.ToSlash(file.relative)
-	lock := a.publishLock(file.hour)
-	lock.Lock()
+	// Remote cleanup runs under the target scan mutex, never a writer lock.
 	err = a.clearObsoleteCopy(ctx, target, targetPath, dest)
-	lock.Unlock()
 	if err != nil {
 		source.Close()
 		return false, err
@@ -233,6 +251,7 @@ func (a *Archive) archiveTrace(ctx context.Context, local, target *os.Root, targ
 	if err := verifyVolume(ctx, a.reader, target, targetPath); err != nil {
 		return false, err
 	}
+	lock := a.publishLock(file.hour)
 	lock.Lock()
 	committed, moveErr := a.recordArchiveMove(ctx, local, targetID, targetPath, file, dest, digest, info)
 	// Keep late writers out until they can either see the retained local
@@ -300,27 +319,35 @@ func (a *Archive) recordArchiveMove(ctx context.Context, local *os.Root, targetI
 func (a *Archive) clearObsoleteCopy(ctx context.Context, target *os.Root, targetPath, dest string) error {
 	var size int64
 	var digest string
-	err := a.reader.QueryRowContext(ctx, `SELECT size,digest FROM sac_archive_cleanup WHERE target_root=? AND target_relative=?`, targetPath, dest).Scan(&size, &digest)
+	var active bool
+	err := a.reader.QueryRowContext(ctx, `SELECT size,digest,
+        EXISTS(SELECT 1 FROM sac_archive_moves WHERE target_root=?1 AND target_relative=?2)
+        FROM sac_archive_cleanup WHERE target_root=?1 AND target_relative=?2`, targetPath, dest).Scan(&size, &digest, &active)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err := verifyVolume(ctx, a.reader, target, targetPath); err != nil {
-		return err
-	}
-	switch err := verifySACCopy(ctx, target, dest, size, digest); {
-	case err == nil:
-		if err := target.Remove(dest); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if !active {
+		if err := verifyVolume(ctx, a.reader, target, targetPath); err != nil {
 			return err
 		}
-		if err := syncStorageDir(target, path.Dir(dest)); err != nil {
-			return err
+		switch err := verifySACCopy(ctx, target, dest, size, digest); {
+		case err == nil:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := target.Remove(dest); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if err := syncStorageDir(target, path.Dir(dest)); err != nil {
+				return err
+			}
+		case errors.Is(err, os.ErrNotExist):
+		default:
+			return fmt.Errorf("%w %s: 旧归档副本校验失败: %v", errArchiveCandidate, dest, err)
 		}
-	case errors.Is(err, os.ErrNotExist):
-	default:
-		return fmt.Errorf("%w %s: 旧归档副本校验失败: %v", errArchiveCandidate, dest, err)
 	}
 	_, err = a.db.ExecContext(ctx, `DELETE FROM sac_archive_cleanup WHERE target_root=? AND target_relative=? AND digest=?`, targetPath, dest, digest)
 	return err
@@ -362,25 +389,28 @@ func (a *Archive) discardUnrecordedCopy(ctx context.Context, target *os.Root, ta
 // retryObsoleteArchiveCleanup removes old remote copies that were replaced by
 // late rewrites. A copy reused by a newer move is left alone.
 func (a *Archive) retryObsoleteArchiveCleanup(ctx context.Context, target *os.Root, targetPath string) error {
-	rows, err := a.reader.QueryContext(ctx, `SELECT target_relative,hour,size,digest FROM sac_archive_cleanup WHERE target_root=? LIMIT ?`, targetPath, archiveBatchSize)
+	scan := a.scanFor(targetPath)
+	after := scan.obsoleteAfter
+	scan.obsoleteAfter = -1
+	rows, err := a.reader.QueryContext(ctx, `SELECT rowid,target_relative FROM sac_archive_cleanup
+        WHERE target_root=? AND rowid>? ORDER BY rowid LIMIT ?`, targetPath, after, archiveBatchSize)
 	if err != nil {
 		return err
 	}
 	type obsolete struct {
-		relative   string
-		hour, size int64
-		digest     string
+		rowID    int64
+		relative string
 	}
 	var files []obsolete
 	for rows.Next() {
 		var file obsolete
-		if err := rows.Scan(&file.relative, &file.hour, &file.size, &file.digest); err != nil {
+		if err := rows.Scan(&file.rowID, &file.relative); err != nil {
 			rows.Close()
 			return err
 		}
 		files = append(files, file)
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(files) == 0 {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
 	var cleanupErr error
@@ -388,33 +418,12 @@ func (a *Archive) retryObsoleteArchiveCleanup(ctx context.Context, target *os.Ro
 		if err := ctx.Err(); err != nil {
 			return errors.Join(cleanupErr, err)
 		}
-		lock := a.publishLock(file.hour)
-		lock.Lock()
-		var active bool
-		err := a.reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sac_archive_moves WHERE target_root=? AND target_relative=?)`, targetPath, file.relative).Scan(&active)
-		if err == nil && active {
-			_, err = a.db.ExecContext(ctx, `DELETE FROM sac_archive_cleanup WHERE target_root=? AND target_relative=?`, targetPath, file.relative)
-		} else if err == nil {
-			if err = verifyVolume(ctx, a.reader, target, targetPath); err == nil {
-				switch verifyErr := verifySACCopy(ctx, target, file.relative, file.size, file.digest); {
-				case verifyErr == nil:
-					if err = target.Remove(file.relative); err == nil || errors.Is(err, os.ErrNotExist) {
-						err = syncStorageDir(target, path.Dir(file.relative))
-					}
-					if err == nil {
-						_, err = a.db.ExecContext(ctx, `DELETE FROM sac_archive_cleanup WHERE target_root=? AND target_relative=? AND digest=?`, targetPath, file.relative, file.digest)
-					}
-				case errors.Is(verifyErr, os.ErrNotExist):
-					_, err = a.db.ExecContext(ctx, `DELETE FROM sac_archive_cleanup WHERE target_root=? AND target_relative=? AND digest=?`, targetPath, file.relative, file.digest)
-				default:
-					err = fmt.Errorf("%w %s: 旧归档副本校验失败: %v", errArchiveCandidate, file.relative, verifyErr)
-				}
-			}
-		}
-		lock.Unlock()
-		if err != nil {
+		if err := a.clearObsoleteCopy(ctx, target, targetPath, file.relative); err != nil {
 			cleanupErr = errors.Join(cleanupErr, err)
 		}
+	}
+	if len(files) == archiveBatchSize {
+		scan.obsoleteAfter = files[len(files)-1].rowID
 	}
 	return cleanupErr
 }
@@ -441,15 +450,18 @@ func (a *Archive) removeArchiveSource(ctx context.Context, local *os.Root, id, r
 }
 
 func (a *Archive) retryArchiveCleanup(ctx context.Context, local, target *os.Root, id, root string) error {
-	rows, err := a.reader.QueryContext(ctx, `SELECT file_id,local_relative,hour,size,target_relative,digest,source_mtime
-		FROM sac_archive_moves WHERE target_id=? AND target_root=? AND local_removed=0 LIMIT ?`, id, root, archiveBatchSize)
+	scan := a.scanFor(root)
+	after := scan.localAfter
+	scan.localAfter = -1
+	rows, err := a.reader.QueryContext(ctx, `SELECT rowid,file_id,local_relative,hour,size,target_relative,digest,source_mtime
+		FROM sac_archive_moves WHERE target_id=? AND target_root=? AND local_removed=0 AND rowid>? ORDER BY rowid LIMIT ?`, id, root, after, archiveBatchSize)
 	if err != nil {
 		return err
 	}
 	var files []retainedArchive
 	for rows.Next() {
 		var file retainedArchive
-		if err := rows.Scan(&file.id, &file.relative, &file.hour, &file.size, &file.remote, &file.digest, &file.modified); err != nil {
+		if err := rows.Scan(&file.rowID, &file.id, &file.relative, &file.hour, &file.size, &file.remote, &file.digest, &file.modified); err != nil {
 			rows.Close()
 			return err
 		}
@@ -460,6 +472,9 @@ func (a *Archive) retryArchiveCleanup(ctx context.Context, local, target *os.Roo
 	}
 	var cleanupErr error
 	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(cleanupErr, err)
+		}
 		if err := verifySACCopy(ctx, target, file.remote, file.size, file.digest); err != nil {
 			cleanupErr = errors.Join(cleanupErr, err)
 			continue
@@ -471,7 +486,7 @@ func (a *Archive) retryArchiveCleanup(ctx context.Context, local, target *os.Roo
 		lock.Lock()
 		var unchanged bool
 		err := a.reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sac_archive_moves
-			WHERE file_id=? AND target_relative=? AND local_removed=0)`, file.id, file.remote).Scan(&unchanged)
+			WHERE rowid=? AND file_id=? AND target_root=? AND target_relative=? AND digest=? AND local_removed=0)`, file.rowID, file.id, root, file.remote, file.digest).Scan(&unchanged)
 		if err == nil && unchanged {
 			err = a.removeArchiveSource(ctx, local, file.id, file.relative, file.size, file.modified)
 		}
@@ -479,6 +494,9 @@ func (a *Archive) retryArchiveCleanup(ctx context.Context, local, target *os.Roo
 		if err != nil {
 			cleanupErr = errors.Join(cleanupErr, err)
 		}
+	}
+	if len(files) == archiveBatchSize {
+		scan.localAfter = files[len(files)-1].rowID
 	}
 	return cleanupErr
 }

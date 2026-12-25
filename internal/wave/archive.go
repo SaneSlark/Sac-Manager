@@ -27,23 +27,78 @@ type Archive struct {
 	liveHour         int64
 	liveOwners       map[int64]map[Key]bool
 	liveOwnersMu     sync.Mutex
-	publishLocks     [24]sync.RWMutex
-	sourceLocks      [24][2]sync.Mutex
+	hoursMu          sync.Mutex
+	hours            map[int64]*hourGate
 	finalizeCursor   directHourCursor
 	reconcileCursor  directHourCursor
 	reconcileMissing []missingDirectFile
-	storageScans     sync.Map // archiveTargetKey to *archiveScan
+	storageScans     sync.Map // target path to *archiveScan
 	finalizeBoundary int64
 	writeFailures    atomic.Uint64
 	project, storage string
 }
 
-func (a *Archive) publishLock(hour int64) *sync.RWMutex {
-	return &a.publishLocks[a.publishLockIndex(hour)]
+// A slow archive volume must not serialize unrelated hours (including the
+// same clock hour on different days). Count waiters too, so a gate cannot
+// be replaced while another goroutine is acquiring it.
+type hourGate struct {
+	publication sync.RWMutex
+	source      [2]sync.Mutex
+	refs        int
 }
 
-func (a *Archive) publishLockIndex(hour int64) int {
-	return int(uint64(hour/3600) % uint64(len(a.publishLocks)))
+func (a *Archive) pinHour(hour int64) *hourGate {
+	a.hoursMu.Lock()
+	defer a.hoursMu.Unlock()
+	if a.hours == nil {
+		a.hours = make(map[int64]*hourGate)
+	}
+	g := a.hours[hour]
+	if g == nil {
+		g = new(hourGate)
+		a.hours[hour] = g
+	}
+	g.refs++
+	return g
+}
+
+func (a *Archive) unpinHour(hour int64) {
+	a.hoursMu.Lock()
+	defer a.hoursMu.Unlock()
+	g := a.hours[hour]
+	g.refs--
+	if g.refs == 0 {
+		delete(a.hours, hour)
+	}
+}
+
+type publicationLock struct {
+	a    *Archive
+	hour int64
+}
+
+func (a *Archive) publishLock(hour int64) publicationLock {
+	return publicationLock{a, hour}
+}
+
+func (l publicationLock) Lock() {
+	l.a.pinHour(l.hour).publication.Lock()
+}
+
+func (l publicationLock) TryLock() bool {
+	if l.a.pinHour(l.hour).publication.TryLock() {
+		return true
+	}
+	l.a.unpinHour(l.hour)
+	return false
+}
+
+func (l publicationLock) Unlock() {
+	l.a.hoursMu.Lock()
+	g := l.a.hours[l.hour]
+	l.a.hoursMu.Unlock()
+	g.publication.Unlock()
+	l.a.unpinHour(l.hour)
 }
 
 func NewArchive(db *sql.DB, project, storage string) (*Archive, error) {

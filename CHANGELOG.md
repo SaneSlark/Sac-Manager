@@ -2,6 +2,26 @@
 
 按时间倒序记录功能、修复和升级注意事项。日期使用北京时间。
 
+## 2026-12-25
+
+### [v1.2.1](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.1)
+
+#### 运行总览
+
+- 调整采集指标图表和 JOPENS 卡片排列。波形缓存并排显示内存占用环图和实际留存时长曲线。
+- JOPENS 刷新失败或超时时保留上次有效数据，标注更新时间并自动重试。
+
+#### 归档
+
+- 按完整日期和小时隔离归档与写入锁，避免不同日期的同一时段互相等待。远端副本校验和清理移出实时写入锁。
+- 本地与远端清理队列独立分页。遇到校验失败的记录时继续处理后续记录，下一轮重试失败项。
+
+#### Docker 镜像
+
+```bash
+docker pull ghcr.io/saneslark/sac-manager:v1.2.1
+```
+
 ## 2026-12-24
 
 ### [v1.2.0](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.0)

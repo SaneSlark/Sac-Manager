@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml/badge.svg)](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml)
 
-[下载 v1.2.0](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.0) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
+[下载 v1.2.1](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.1) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
 
 SacManager 通过 MQTT 和 JOPENS SSS 实时采集地动仪波形，按样本时间、台站、分量和采样率生成每小时的 SAC 文件。缺失采样点用 NaN 标记，迟到样本可回填。JOPENS 还支持通过 AWS 补采历史波形。
 
@@ -646,18 +646,18 @@ sudo systemctl enable --now SacManager
 
 在 GitHub Actions 中运行 `SacManager` 工作流并填写 `vX.Y.Z`。测试和构建通过后，工作流会创建 GitHub Release 及对应标签。附件包含 Windows amd64、Linux amd64、Linux arm64 二进制、Linux amd64 Docker 镜像和 SHA-256 校验文件。同一个 Docker 镜像会发布到 GitHub Packages，最新正式发行版也会更新镜像的 `latest` 标签。
 
-从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.2.0`。
+从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.2.1`。
 
 ```sh
-docker pull ghcr.io/saneslark/sac-manager:v1.2.0
-SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.2.0 docker compose up -d --no-build
+docker pull ghcr.io/saneslark/sac-manager:v1.2.1
+SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.2.1 docker compose up -d --no-build
 ```
 
 也可以下载 Release 附件，导入镜像后启动。
 
 ```sh
 docker load -i SacManager-docker-linux-amd64.tar.gz
-SAC_IMAGE=sacmanager:v1.2.0 docker compose up -d --no-build
+SAC_IMAGE=sacmanager:v1.2.1 docker compose up -d --no-build
 ```
 
 ```sh

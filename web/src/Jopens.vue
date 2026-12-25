@@ -23,7 +23,11 @@ const config = ref(null)
 const error = ref('')
 const search = ref('')
 const controller = new AbortController()
-const read = async path => (await props.api('jopens' + path, { signal: controller.signal })).json()
+const read = async (path, signal = controller.signal) => (await props.api('jopens' + path, { signal })).json()
+const lastStatusUpdate = ref('')
+const statusClock = new Intl.DateTimeFormat('zh-CN', {
+  timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23',
+})
 let timer
 
 function errorText(err, fallback) {
@@ -40,10 +44,20 @@ function errorText(err, fallback) {
 async function refresh() {
   try {
     if (props.view === 'stations') await loadStations()
-    else data.value = await read('/status')
+    else {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)])
+      const snapshot = await read('/status', signal)
+      signal.throwIfAborted()
+      if (!snapshot?.auto || !snapshot.manual || !snapshot.integrity || !Array.isArray(snapshot.history)
+          || !Number.isFinite(snapshot.window_end_minute) || !Number.isFinite(snapshot.round_window_end)) {
+        throw new Error('运行状态数据不完整')
+      }
+      data.value = snapshot
+      lastStatusUpdate.value = statusClock.format()
+    }
     error.value = ''
   } catch (e) {
-    error.value = errorText(e, '状态更新失败，正在重试。')
+    error.value = errorText(e, data.value ? '状态更新失败。' : '状态更新失败，正在重试。')
   }
   if (!controller.signal.aborted) timer = setTimeout(refresh, 3000)
 }
@@ -152,7 +166,7 @@ const feeds = computed(() => {
   const s = data.value, a = auto.value, r = lastRound.value
   return [
     {
-      key:'live', title:'实时采集', icon:DataLine, protocol:'SSS', state:phase.value, error:s.error,
+      key:'live', title:'实时采集', icon:DataLine, protocol:'SSS', state:phase.value,
       tone:s.error ? 'offline' : !s.enabled ? 'neutral' : !s.online || s.online < s.selected ? 'warning' : 'good',
       metrics:[['在线 / 已选',s.online+' / '+s.selected],['速率（点/秒）',number(s.connected ? s.speed : 0)],['订阅方式',s.connected ? (s.wide ? '全站订阅' : s.compact ? '正则订阅' : '按台站订阅') : '未连接']],
       period:'本分钟', range:clock(currentMinute.value,true)+' – '+clock(s.round_window_end,true),
@@ -163,7 +177,7 @@ const feeds = computed(() => {
         ['解码失败 / 写入重试',number(live.value?.decode_errors ?? 0)+' / '+number(live.value?.write_retries ?? 0)+' 次']]
     },
     {
-      key:'scheduled', title:'定时采集', icon:Clock, protocol:'AWS', state:scheduled.value, error:a.error,
+      key:'scheduled', title:'定时采集', icon:Clock, protocol:'AWS', state:scheduled.value,
       tone:a.error ? 'offline' : a.running ? 'good' : 'neutral',
       metrics:[['已选通道',number(s.scheduled_count)],['采集周期',duration(s.interval)],['采集延迟',duration(s.delay)]],
       period:'上一轮', range:r ? clock(r.start,true)+' – '+clock(r.end,true) : a.running ? '等待首轮完成' : '暂无记录',
@@ -445,8 +459,11 @@ async function action(kind) {
     <div class="panel-heading status-heading">
       <h2>JOPENS 运行状态 <span class="config-path">每 3 秒更新 · 近 60 分钟</span></h2>
     </div>
-    <p v-if="error" class="failure" role="alert">{{ error }}</p>
-    <div v-else-if="data" class="modes">
+    <p v-if="error && data" class="status-stale" role="status">
+      {{ error }} 显示上次更新的数据（北京时间 {{ lastStatusUpdate }}），正在重试。
+    </p>
+    <p v-else-if="error" class="failure" role="alert">{{ error }}</p>
+    <div v-if="data" class="modes">
       <article v-for="feed in feeds" :key="feed.key" class="feed" :class="feed.key">
         <header>
           <component :is="feed.icon" /><h3>{{ feed.title }} <small>{{ feed.protocol }}</small></h3>
@@ -478,7 +495,7 @@ async function action(kind) {
         <dl class="feed-info">
           <div v-for="[label,value] in feed.info" :key="label"><dt>{{ label }}</dt><dd>{{ value }}</dd></div>
         </dl>
-        <p v-if="feed.error" class="failure" role="alert">{{ feed.error }}</p>
+        <p v-if="feed.key === 'live' && data.error" class="failure" role="alert">{{ data.error }}</p>
       </article>
       <section class="cache-health queue">
         <div class="cache-health-heading">
@@ -498,6 +515,21 @@ async function action(kind) {
           </section>
         </div>
         <p v-if="!liveRows.length"><small>近 60 分钟暂无队列统计</small></p>
+      </section>
+      <section class="cache-health repair">
+        <div class="cache-health-heading">
+          <h3><Tools />自动修复</h3>
+          <span class="badge" :class="{offline:integrity.unresolved,warn:integrity.current || integrity.retrying}">{{ !integrity.running ? '等待实时采集' : !integrity.enabled ? '已暂停' : integrity.current ? '处理中' : integrity.unresolved ? '存在未修复时段' : '监测中' }}</span>
+        </div>
+        <dl class="cache-metrics">
+          <div v-for="[key,label] in repairLabels" :key="key"><dt>{{ label }}</dt><dd :class="{unresolved:key==='unresolved' && integrity[key]}">{{ integrity.running ? number(integrity[key]) : '—' }}</dd></div>
+        </dl>
+        <div class="hour-line">
+          <span>本次监测补回 <b>{{ integrity.running ? number(integrity.added) : '—' }}</b> 点</span>
+          <small title="实时写入优先，迟到数据写入后只补剩余缺点。">按通道和 5 分钟时段统计</small>
+        </div>
+        <p v-if="integrity.current">正在处理 {{ integrity.current }}</p>
+        <p v-if="integrity.error" class="failure">{{ integrity.error }}</p>
       </section>
       <section class="cache-health integrity">
         <div class="cache-health-heading">
@@ -526,21 +558,6 @@ async function action(kind) {
         <p v-if="integrity.running && integrity.scan_error" class="failure">{{ integrity.scan_error }}</p>
 
       </section>
-      <section class="cache-health repair">
-        <div class="cache-health-heading">
-          <h3><Tools />自动修复</h3>
-          <span class="badge" :class="{offline:integrity.unresolved,warn:integrity.current || integrity.retrying}">{{ !integrity.running ? '等待实时采集' : !integrity.enabled ? '已暂停' : integrity.current ? '处理中' : integrity.unresolved ? '存在未修复时段' : '监测中' }}</span>
-        </div>
-        <dl class="cache-metrics">
-          <div v-for="[key,label] in repairLabels" :key="key"><dt>{{ label }}</dt><dd :class="{unresolved:key==='unresolved' && integrity[key]}">{{ integrity.running ? number(integrity[key]) : '—' }}</dd></div>
-        </dl>
-        <div class="hour-line">
-          <span>本次监测补回 <b>{{ integrity.running ? number(integrity.added) : '—' }}</b> 点</span>
-          <small title="实时写入优先，迟到数据写入后只补剩余缺点。">按通道和 5 分钟时段统计</small>
-        </div>
-        <p v-if="integrity.current">正在处理 {{ integrity.current }}</p>
-        <p v-if="integrity.error" class="failure">{{ integrity.error }}</p>
-      </section>
       <section class="cache-health manual-state">
         <div class="cache-health-heading">
           <h3><Download />手动补采</h3>
@@ -555,10 +572,9 @@ async function action(kind) {
         <progress v-if="data.manual.total_seconds" :value="data.manual.done_seconds" :max="data.manual.total_seconds" aria-label="手动补采首轮进度" />
         <p v-if="!data.manual.total_seconds"><small>可从完整性核验中选取缺测通道，或在设置中指定时段。</small></p>
         <p v-if="data.manual.current">正在补采 {{ data.manual.current }}</p>
-        <p v-if="data.manual.error" class="failure">{{ data.manual.error }}</p>
       </section>
     </div>
-    <p v-else class="panel-empty">正在读取运行状态…</p>
+    <p v-else-if="!error" class="panel-empty">正在读取运行状态…</p>
   </section>
   <article v-else-if="view === 'stations'" class="panel table-panel jo-stations">
     <div class="panel-heading">
@@ -774,6 +790,7 @@ async function action(kind) {
 .jo-status {container-type:inline-size;font-variant-numeric:tabular-nums;--pad:20px}
 .jo-status .panel-heading,.jo-status header,.jo-status .chart-heading,.jo-status .chart-foot {display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
 .jo-status .panel-heading h2 {margin-right:auto}
+.jo-status .status-stale {margin:0 var(--pad) 12px;padding:8px 12px;border-radius:7px;color:#875010;background:#fff5df;font-size:13px}
 .jo-status .panel-heading .config-path,.jo-status h3 small {font-weight:400;margin-left:6px}
 .jo-status .modes {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:0 var(--pad) var(--pad);overflow-wrap:anywhere;font-size:13px}
 .jo-status .modes > * {min-width:0;container-type:inline-size;border:1px solid var(--border);border-radius:10px;padding:12px 16px}

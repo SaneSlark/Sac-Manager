@@ -523,7 +523,7 @@ func (a *Archive) reconcileDirectFiles(ctx context.Context, root *os.Root, now t
 }
 
 func (a *Archive) removeMissingDirectFiles(ctx context.Context, root *os.Root, files []missingDirectFile) (int, error) {
-	var locked [len(a.publishLocks)]bool
+	locked := make(map[int64]bool)
 	var missing []missingDirectFile
 	processed := 0
 	for i, file := range files {
@@ -533,13 +533,13 @@ func (a *Archive) removeMissingDirectFiles(ctx context.Context, root *os.Root, f
 		if a.ingestBusy != nil && a.ingestBusy() {
 			break
 		}
-		bucket := a.publishLockIndex(file.hour)
-		if !locked[bucket] {
-			if !a.publishLocks[bucket].TryLock() {
+		if !locked[file.hour] {
+			lock := a.publishLock(file.hour)
+			if !lock.TryLock() {
 				break
 			}
-			locked[bucket] = true
-			defer a.publishLocks[bucket].Unlock()
+			locked[file.hour] = true
+			defer lock.Unlock()
 		}
 		_, err := root.Lstat(file.path)
 		if errors.Is(err, os.ErrNotExist) {

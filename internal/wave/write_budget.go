@@ -3,6 +3,7 @@ package wave
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -23,38 +24,43 @@ const WriteTimeout = 60 * time.Second
 // A finalizer owns the whole hour exclusively. Live writers can share it
 // after serializing by source. reserveLivePaths still enforces file ownership.
 func (a *Archive) acquireWriters(ctx context.Context, keys []Key, jopens bool) (func(), error) {
-	var needed [len(a.publishLocks)]bool
+	// Acquire multiple hours in a consistent order, independent of source.
+	hours := make([]int64, 0, 2)
+	seen := make(map[int64]bool)
 	for _, key := range keys {
-		needed[a.publishLockIndex(key.Hour)] = true
+		if !seen[key.Hour] {
+			seen[key.Hour] = true
+			hours = append(hours, key.Hour)
+		}
 	}
+	slices.Sort(hours)
 	source := 0
 	if jopens {
 		source = 1
 	}
-	acquired := 0
+	held := make([]*hourGate, 0, len(hours))
 	release := func() {
-		for i := acquired - 1; i >= 0; i-- {
-			if needed[i] {
-				a.publishLocks[i].RUnlock()
-				a.sourceLocks[i][source].Unlock()
-			}
+		for i := len(held) - 1; i >= 0; i-- {
+			g := held[i]
+			g.publication.RUnlock()
+			g.source[source].Unlock()
+			a.unpinHour(hours[i])
 		}
 	}
-	for i, yes := range needed {
-		if !yes {
-			continue
-		}
+	for _, hour := range hours {
+		g := a.pinHour(hour)
 		for {
 			if err := ctx.Err(); err != nil {
+				a.unpinHour(hour)
 				release()
 				return nil, fmt.Errorf("SAC 等待写入锁：%w", err)
 			}
-			if a.sourceLocks[i][source].TryLock() {
-				if a.publishLocks[i].TryRLock() {
-					acquired = i + 1
+			if g.source[source].TryLock() {
+				if g.publication.TryRLock() {
+					held = append(held, g)
 					break
 				}
-				a.sourceLocks[i][source].Unlock()
+				g.source[source].Unlock()
 			}
 			select {
 			case <-ctx.Done():

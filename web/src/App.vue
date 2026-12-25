@@ -90,6 +90,15 @@ const MetricTrend = defineComponent({
       event.preventDefault()
     }
     function clearCursor() { cursor.value = null }
+    function drawBars() {
+      const width = 700 / props.rows.length
+      return values.value[0].map((v, i) => {
+        if (!Number.isFinite(v)) return null
+        const height = Math.max(4, 100 - y(v))
+        return h('rect', { x:x(i) - width/2, y:100-height, width, height, rx:2,
+          fill:props.metric.lines[0][2], opacity:v ? .85 : .25 })
+      })
+    }
     function drawSeries(runs, i) {
       return h('g', { style: { color: props.metric.lines[i][2] } }, runs.flatMap(run => [
         h('polygon', { points: run.fill, fill: 'currentColor', opacity: .09 }),
@@ -114,14 +123,14 @@ const MetricTrend = defineComponent({
       }, [
         h('svg', { viewBox: '0 0 1000 100', preserveAspectRatio: 'none', 'aria-hidden': true }, [
           h('path', { d: 'M0 100H1000', stroke: '#dbe3ef', 'stroke-dasharray': '4 4' }),
-          ...curves.value.map(drawSeries),
+          ...(props.metric.bars ? drawBars() : curves.value.map(drawSeries)),
         ]),
-        ...curves.value.flatMap(drawEndpoints),
+        ...(props.metric.bars ? [] : curves.value.flatMap(drawEndpoints)),
         cursor.value != null && h('div', { class: 'guide', style: { left: x(current.value) / 10 + '%' } }),
         cursor.value != null && h('output', { class: { right: current.value > props.rows.length / 2 } }, label),
       ])
     }
-    return () => h('figure', { class: 'metric-trend', 'aria-label': props.metric.title + '趋势' }, [
+    return () => h('figure', { class: 'metric-trend', 'aria-label': props.metric.title + '历史' }, [
       peak.value < 0
         ? h('div', { class: 'trend-empty' }, props.metric.empty || '等待统计数据…')
         : h('div', { class: 'trend-body' }, [plot()]),
@@ -180,7 +189,9 @@ function updateStationDetails(stations) {
 const liveLoading = ref(false)
 const ingestHealth = shallowRef(null)
 const diskIO = computed(() => ingestHealth.value?.disk_io)
+const diskSampleKey = 'sac-io-history-v1'
 const diskSamples = shallowRef([])
+const healthUpdated = ref(0)
 const diskRates = computed(() => diskSamples.value.at(-1)?.sample)
 const ingestHealthUnavailable = ref(false)
 const mqtt = shallowRef(null)
@@ -311,6 +322,11 @@ const ingestBars = computed(() => ingestTimeline.value.map(({ minute, sample }) 
 )))
 const cacheCurrent = computed(() => ingestHealth.value?.frame_cache?.current)
 const cacheHistory = computed(() => ingestHealth.value?.frame_cache?.history ?? [])
+const cacheTimeline = computed(() => minuteTimeline(cacheHistory.value))
+const retentionMetric = {
+  id: 'retention', title: '缓存留存时长', format: cacheDuration,
+  lines: [['span_seconds', '实际留存', '#0d9c89']], empty: '等待留存记录…',
+}
 const cacheMinute = computed(() => {
   const row = cacheHistory.value[0]
   const minute = Math.floor((cacheCurrent.value?.updated_at ?? 0) / 60) * 60
@@ -341,6 +357,7 @@ function cacheDuration(value) {
   if (value == null) return '—'
   const minutes = Math.floor(value / 60)
   const seconds = value % 60
+  if (minutes >= 100) return [Math.floor(minutes / 60), minutes % 60, seconds].map(n => String(n).padStart(2,'0')).join(':')
   return minutes ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`
 }
 
@@ -351,43 +368,61 @@ const ingestCharts = computed(() => {
   const m = ingestLatest.value
   const io = diskIO.value
   const count = cacheCount
+  const usage = (used, limit) => Number.isFinite(used) && limit > 0 ? 100 * used / limit : null
   const ratio = (used, limit) => used + ' / ' + limit
   return [
-    { id:'volume', title:'每分钟提交 / 写入', format:count, lines:[['submitted','提交',blue],['written','写入',green]] },
-    { id:'loss', title:'丢弃报文 / 空报文', format:count, lines:[['dropped','丢弃报文','#da5147'],['empty_payload','空报文','#d58a19']], danger:ingestAlert.value },
-    { id:'wait', title:'入队等待（最大）', format:n=>n+' ms', lines:[['push_max_ms','最大等待',blue]], danger:ingestStall.value },
-    { id:'invalid', title:'解码失败 / 时间越界', format:count, lines:[['invalid','解码失败','#d58a19'],['stale','时间越界',blue]] },
-    { id:'queue', title:'写入队列积压', format:size, lines:[['queue_bytes','队列积压',blue]],
+    { id:'volume', title:'每分钟提交 / 写入', format:count, lines:[['submitted','每分钟提交',blue],['written','每分钟写入',green]] },
+    { id:'loss', warning:m.empty_payload > 0 || m.dropped > 0, title:'丢弃报文 / 空报文', format:count, lines:[['dropped','丢弃报文','#da5147'],['empty_payload','空报文','#d58a19']], danger:ingestAlert.value },
+    { id:'wait', bars:true, title:'入队等待（最大）', format:n=>n+' ms', lines:[['push_max_ms','最大等待',blue]], danger:ingestStall.value },
+    { id:'invalid', warning:m.invalid > 0 || m.stale > 0, title:'解码失败 / 时间越界', format:count, lines:[['invalid','解码失败','#d58a19'],['stale','时间越界',blue]] },
+    { id:'queue', usage:usage(m.queue_bytes, ingestHealth.value?.queue_capacity), title:'写入队列积压', format:size, lines:[['queue_bytes','队列积压',blue]],
       value:ratio(size(m.queue_bytes),size(ingestHealth.value?.queue_capacity)),
       note:'内存待写 ' + ratio(size(ingestHealth.value?.pending_bytes),size(ingestHealth.value?.buffer_limit)) },
-    { id:'sync', title:'SAC 文件保存', live:true, format:count, lines:[['syncs_last_minute','近一分钟保存次数',green]],
+    { id:'sync', bars:true, title:'SAC 文件保存', live:true, format:count, lines:[['syncs_last_minute','近一分钟保存次数',green]],
       value:'近 1 分钟 ' + count(io?.syncs_last_minute) + ' 次', note:io && '繁忙时写入周期 ' + io.delay_seconds + ' 秒' },
-    { id:'handles', title:'SAC 文件复用', live:true, format:count, lines:[['handles','打开的文件数',blue]],
+    { id:'handles', usage:usage(io?.handles, io?.limit), title:'SAC 文件复用', live:true, format:count, lines:[['handles','打开的文件数',blue]],
       value:ratio(count(io?.handles),count(io?.limit)), note:io && io.hits + io.misses ? '复用率 ' + (100 * io.hits / (io.hits + io.misses)).toFixed(1) + '%' : '' },
-    { id:'io', title:'进程磁盘读写', live:true, format:rate, lines:[['read','读取',blue],['write','写入',green]],
+    { id:'io', title:'进程磁盘读写', live:true, format:rate, lines:[['read','磁盘读取',blue],['write','磁盘写入',green]],
       empty:io?.sample_ms ? '等待下一次采样…' : '当前系统暂无读写速率' },
   ].map(chart => {
     const sample = chart.live ? diskRates.value : m
     const values = chart.lines.map(([key]) => sample?.[key] == null ? '—' : chart.format(sample[key]))
-    return { ...chart, values:chart.value ? [chart.value] : values }
+    const flagged = chart.lines.map(([key]) => (chart.warning || chart.danger) && sample?.[key] > 0)
+    return { ...chart, flagged, values:chart.value ? [chart.value] : values }
   })
 })
 
 // The API returns instantaneous disk counters. Keep at most five minutes in this session.
-function sampleDisk(before, after) {
+function sampleDisk(after) {
   if (!after) { diskSamples.value = []; return }
+  const minute = Math.floor(Date.now() / (1000 * realtimeRefreshSeconds)) * realtimeRefreshSeconds
+  let rows = diskSamples.value
+  if (!rows.length) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(diskSampleKey))
+      if (Array.isArray(saved)) rows = saved.filter(r => Number.isFinite(r?.minute) && r.sample)
+    } catch { /* Session storage can be unavailable. Continue in memory. */ }
+  }
+  const recent = new Map(rows.filter(r => r.minute > minute - 300 && r.minute <= minute)
+    .map(r => [r.minute, r.sample]))
+  const before = Array.from(recent.values()).at(-1)
   const seconds = (after.sample_ms - before?.sample_ms) / 1000
   const valid = seconds > 0 && seconds <= realtimeRefreshSeconds * 2
   const perSecond = key => valid && Number.isFinite(after[key]) && Number.isFinite(before[key]) && after[key] >= before[key]
     ? Math.round((after[key] - before[key]) / seconds) : null
-  const minute = Math.floor(Date.now() / (1000 * realtimeRefreshSeconds)) * realtimeRefreshSeconds
   const sample = { ...after, read:perSecond('read_bytes'), write:perSecond('write_bytes') }
-  const recent = new Map(diskSamples.value.map(r => [r.minute, r.sample]))
+  if (before && after.sample_ms && before.sample_ms === after.sample_ms) {
+    sample.read = before.read
+    sample.write = before.write
+  }
   recent.set(minute, sample)
   diskSamples.value = Array.from({ length:300 / realtimeRefreshSeconds }, (_,i) => {
     const t = minute - 300 + (i + 1) * realtimeRefreshSeconds
     return { minute:t, sample:recent.get(t) }
   })
+  try {
+    sessionStorage.setItem(diskSampleKey, JSON.stringify(diskSamples.value.filter(r => r.sample)))
+  } catch { /* Storage quota must not interrupt live sampling. */ }
 }
 
 function show(value, key) {
@@ -619,13 +654,13 @@ async function loadIngestHealth(parentSignal = session.signal) {
   try {
     const data = await (await api('ingest/health', { signal })).json()
     if (!parentSignal.aborted) {
-      sampleDisk(diskIO.value, data.disk_io)
+      sampleDisk(data.disk_io)
+      healthUpdated.value = Date.now()
       ingestHealth.value = data
       ingestHealthUnavailable.value = false
     }
   } catch {
     if (!parentSignal.aborted) {
-      ingestHealth.value = null
       ingestHealthUnavailable.value = true
     }
   } finally {
@@ -896,6 +931,8 @@ function logout() {
   liveError.value = ''
   ingestHealth.value = null
   diskSamples.value = []
+  sessionStorage.removeItem(diskSampleKey)
+  healthUpdated.value = 0
   ingestHealthUnavailable.value = false
   for (const status of Object.values(settingsStatus)) Object.assign(status, { dirty: false, saving: false, message: '', error: '' })
   Object.assign(settingsForm, emptySettingsForm())
@@ -1511,12 +1548,13 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               <div class="metric-value">{{ value ?? '—' }} <small>{{ unit }}</small></div>
             </article>
           </div>
+          <p v-if="ingestHealthUnavailable && healthUpdated" class="failure" role="status">采集统计暂不可用，以下显示 {{ cacheUpdateFormat.format(healthUpdated) }} 的数据。</p>
           <article class="ingest-panel ingest-dashboard" aria-labelledby="ingest-health-title">
             <section class="panel volume-panel" :class="{ 'ingest-alert': ingestAlert }">
               <div class="panel-heading status-heading">
                 <h2 id="ingest-health-title"><DataLine aria-hidden="true" />采集健康 <span class="config-path">每 {{ realtimeRefreshSeconds }} 秒更新</span></h2>
                 <span class="badge" :class="ingestAlert ? 'offline' : ingestStall || ingestMissing || ingestHealthUnavailable || ingestLatest.empty_payload > 0 ? 'warning' : ingestLatest.submitted ? 'good' : 'neutral'" role="status">
-                  {{ ingestHealthUnavailable ? '统计暂不可用' : ingestAlert ? '告警：正在丢弃数据' : ingestStall ? '注意：归档落后' : ingestMissing ? '统计缺失' : ingestLatest.empty_payload > 0 ? '收到空报文，详见丢帧台站' : ingestLatest.submitted ? '正常' : ingestLatest.minute != null ? '无提交' : '等待统计' }}
+                  {{ ingestHealthUnavailable ? '统计暂不可用' : ingestAlert ? '告警：正在丢弃数据' : ingestStall ? '注意：归档落后' : ingestMissing ? '统计缺失' : ingestLatest.empty_payload > 0 ? '收到空报文' : ingestLatest.submitted ? '正常' : ingestLatest.minute != null ? '无提交' : '等待统计' }}
                 </span>
               </div>
               <template v-if="visibleMinutes.length">
@@ -1529,7 +1567,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <div class="volume-plot">
                   <div class="plot-lines" aria-hidden="true"><i v-for="n in 4" :key="n"></i></div>
                   <span v-if="!ingestPeak" class="no-volume">所选时段暂无提交记录</span>
-                  <div class="ingest-chart" role="img" aria-label="每分钟提交量趋势，颜色对应采集状态">
+                  <div class="ingest-chart" role="img" aria-label="每分钟提交量，颜色对应采集状态">
                     <span v-for="row in visibleMinutes" :key="row.minute"
                       :class="row.color"
                       :style="{ height: row.color === 'missing' ? '8%' : ingestBar(row) }"
@@ -1551,52 +1589,65 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <span v-if="cacheCurrent" class="config-path">{{ cacheUpdateFormat.format(cacheCurrent.updated_at * 1000) }} 更新</span>
               </div>
               <template v-if="cacheCurrent">
-                <div class="cache-summary">
-                  <div class="usage-ring" role="meter" aria-label="波形缓存占用" :aria-valuenow="cacheUsage" aria-valuemin="0" aria-valuemax="100">
-                    <svg viewBox="0 0 120 120" fill="none" stroke-width="11" aria-hidden="true">
-                      <circle cx="60" cy="60" r="53" stroke="#edf0fa" />
-                      <circle v-if="cacheUsage" cx="60" cy="60" r="53" pathLength="100" :stroke-dasharray="`${cacheUsage} 100`"
-                        stroke="currentColor" stroke-linecap="round" transform="rotate(-90 60 60)" />
-                    </svg>
-                    <strong>{{ cacheUsage.toFixed(1) }}<small>%</small></strong>
+                <div class="cache-columns">
+                  <div class="cache-capacity">
+                    <div class="cache-heading"><span>内存占用</span><small>总计 {{ size(cacheCurrent.capacity_bytes) }}</small></div>
+                    <div class="cache-ring" role="meter" aria-label="波形缓存占用" :aria-valuenow="cacheUsage" aria-valuemin="0" aria-valuemax="100">
+                      <svg viewBox="0 0 60 60" fill="none" stroke-width="5" aria-hidden="true">
+                        <circle cx="30" cy="30" r="27" stroke="#e5edfd" />
+                        <circle v-if="cacheUsage" cx="30" cy="30" r="27" pathLength="100" :stroke-dasharray="`${cacheUsage} 100`"
+                          stroke="currentColor" stroke-linecap="round" transform="rotate(-90 30 30)" />
+                      </svg>
+                      <div class="ring-label">
+                        <b>{{ cacheUsage.toFixed(1) }}%</b>
+                        <small>已用 {{ size(cacheCurrent.bytes) }}</small>
+                      </div>
+                    </div>
                   </div>
-                  <div>
-                    <span>当前占用</span>
-                    <strong>{{ size(cacheCurrent.bytes) }}</strong>
-                    <span>总容量 {{ size(cacheCurrent.capacity_bytes) }}</span>
-                    <small v-if="cacheCurrent.bytes > cacheCurrent.capacity_bytes">正在清除最早的缓存</small>
+                  <div class="cache-retention">
+                    <div class="cache-heading"><span>实际留存</span><small>近 {{ ingestHealth?.window_minutes ?? 60 }} 分钟</small></div>
+                    <b>{{ cacheDuration(cacheCurrent.span_seconds) }}</b>
+                    <MetricTrend :metric="retentionMetric" :rows="cacheTimeline" />
                   </div>
                 </div>
+                <small v-if="cacheCurrent.bytes > cacheCurrent.capacity_bytes">正在清除最早的缓存</small>
                 <dl class="cache-metrics">
-                  <div>
-                    <dt>实际留存</dt>
-                    <dd>{{ cacheDuration(cacheCurrent.span_seconds) }}</dd>
-                  </div>
                   <div>
                     <dt>缓存报文</dt>
                     <dd>{{ cacheCount(cacheCurrent.packets) }} <small>条</small></dd>
-                    <small v-if="cacheMinute">最近一分钟清理 {{ cacheCount(cacheMinute.evicted) }} 条</small>
+                    <small v-if="cacheMinute">近 1 分钟清理 {{ cacheCount(cacheMinute.evicted) }} 条</small>
                   </div>
                   <div>
                     <dt>数据回补</dt>
                     <dd>{{ cacheCount(cacheMinute?.replayed_windows) }} <small>个区间</small></dd>
-                    <small v-if="cacheMinute">已巡检 {{ cacheCount(cacheMinute.checked_windows) }} 个区间</small>
+                    <small v-if="cacheMinute">巡检 {{ cacheCount(cacheMinute.checked_windows) }} 个区间</small>
                   </div>
                 </dl>
               </template>
               <p v-else class="cache-empty" role="status">{{ ingestHealthUnavailable ? '暂时无法读取波形缓存状态' : '等待波形缓存数据…' }}</p>
             </section>
             <section class="panel ingest-details">
-              <h3><Odometer aria-hidden="true" />采集指标 <small>近 {{ ingestHealth?.window_minutes ?? 60 }} 分钟</small></h3>
+              <h3><Odometer aria-hidden="true" />采集指标 <small>采集 {{ ingestHealth?.window_minutes ?? 60 }} 分钟　·　文件与磁盘 5 分钟</small></h3>
               <div class="metric-grid">
-                <section v-for="item in ingestCharts" :key="item.id" class="mini-metric">
-                  <h4>{{ item.title }}<small v-if="item.live" title="本页实时采样">近 5 分钟</small></h4>
-                  <strong :class="{danger:item.danger}">
-                    <span v-for="(value,i) in item.values" :key="i">
-                      <i :style="{background:item.lines[i][2]}" :title="item.lines[i][1]"></i>{{ value }}
-                    </span>
-                  </strong>
-                  <MetricTrend :metric="item" :rows="item.live ? diskSamples : ingestTimeline" />
+                <section v-for="item in ingestCharts" :key="item.id" class="mini-metric"
+                  :class="{ 'metric-danger': item.danger, 'metric-warning': item.warning && !item.danger }">
+                  <div v-if="item.values.length > 1" class="paired-readings">
+                    <div v-for="(value,i) in item.values" :key="i" :class="{ flagged: item.flagged[i] }">
+                      <h4><i :style="{ background:item.lines[i][2] }"></i>{{ item.lines[i][1] }}</h4>
+                      <b>{{ value }}</b>
+                    </div>
+                  </div>
+                  <template v-else>
+                    <h4>{{ item.title }}</h4>
+                    <b>{{ item.values[0] }}</b>
+                  </template>
+                  <div :class="{ 'capacity-row': item.usage != null }">
+                    <div v-if="item.usage != null" class="capacity-view">
+                      <meter min="0" max="100" :value="Math.min(100,item.usage)" :aria-label="item.title + '占用率'"></meter>
+                      <span>{{ item.usage.toFixed(1) }}%</span>
+                    </div>
+                    <MetricTrend :metric="item" :rows="item.live ? diskSamples : ingestTimeline" />
+                  </div>
                   <small v-if="item.note">{{ item.note }}</small>
                 </section>
               </div>
