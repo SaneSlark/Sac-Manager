@@ -106,8 +106,17 @@ func TestRepairFromSAC(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := m.Status().Integrity
-	if s.Missing != 2 || s.Expected != 30 || s.Partial != 1 || s.Unknown != 1 {
-		t.Fatal(s)
+	if s.Missing != 2 {
+		t.Fatalf("s.Missing: got %#v, want %#v", s.Missing, 2)
+	}
+	if s.Expected != 30 {
+		t.Fatalf("s.Expected: got %#v, want %#v", s.Expected, 30)
+	}
+	if s.Partial != 1 {
+		t.Fatalf("s.Partial: got %#v, want %#v", s.Partial, 1)
+	}
+	if s.Unknown != 1 {
+		t.Fatalf("s.Unknown: got %#v, want %#v", s.Unknown, 1)
 	}
 	ids, _ := json.Marshal(cfg.Channels)
 	j, err := m.nextRepair(ctx, cfg.Address, string(ids))
@@ -115,12 +124,24 @@ func TestRepairFromSAC(t *testing.T) {
 		t.Fatal(err)
 	}
 	used, err := m.runRepair(ctx, cfg.Address, j)
-	if err != nil || !used || calls.Load() != 1 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !used || calls.Load() != 1 {
 		t.Fatal(err, calls.Load())
 	}
 	s = m.Status().Integrity
-	if s.Added != 2 || s.Missing != 0 || s.Complete != 1 || s.Unknown != 1 {
-		t.Fatal(s)
+	if s.Added != 2 {
+		t.Fatalf("s.Added: got %#v, want %#v", s.Added, 2)
+	}
+	if s.Missing != 0 {
+		t.Fatalf("s.Missing: got %#v, want %#v", s.Missing, 0)
+	}
+	if s.Complete != 1 {
+		t.Fatalf("s.Complete: got %#v, want %#v", s.Complete, 1)
+	}
+	if s.Unknown != 1 {
+		t.Fatalf("s.Unknown: got %#v, want %#v", s.Unknown, 1)
 	}
 	m.mu.Lock()
 	m.status.Config.FetchFull = true
@@ -150,7 +171,10 @@ func TestRepairQueueExtensionAndMissingSource(t *testing.T) {
 	seed(t, m, hour.Add(time.Millisecond), 4000, []int32{2})
 	w, err := m.store.InspectJOPENS(ctx, testID, hour, hour.Add(time.Second), true, true)
 	trace := w.Traces[4000]
-	if err != nil || trace == nil || w.Missing != 3997 || trace.First != 2 || trace.Last != 4000 || trace.Holes[4] || !trace.Holes[2] {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trace == nil || w.Missing != 3997 || trace.First != 2 || trace.Last != 4000 || trace.Holes[4] || !trace.Holes[2] {
 		t.Fatal(err, w.Missing, trace)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("OK 0 packets\r\n")) }))
@@ -170,8 +194,11 @@ func TestRepairQueueExtensionAndMissingSource(t *testing.T) {
 	}
 	ids, _ := json.Marshal([]string{testID})
 	got, err := m.nextRepair(ctx, base, string(ids))
-	if err != nil || got != later {
-		t.Fatal(err, got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != later {
+		t.Fatalf("got: got %#v, want %#v", got, later)
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		later.attempt = attempt
@@ -182,8 +209,11 @@ func TestRepairQueueExtensionAndMissingSource(t *testing.T) {
 	if err := m.repairCounts(ctx, base, string(ids)); err != nil {
 		t.Fatal(err)
 	}
-	if m.status.Integrity.Unresolved != 1 || m.status.Integrity.Added != 0 {
-		t.Fatal(m.status.Integrity)
+	if m.status.Integrity.Unresolved != 1 {
+		t.Fatalf("m.status.Integrity.Unresolved: got %#v, want %#v", m.status.Integrity.Unresolved, 1)
+	}
+	if m.status.Integrity.Added != 0 {
+		t.Fatalf("m.status.Integrity.Added: got %#v, want %#v", m.status.Integrity.Added, 0)
 	}
 	cancelCtx, cancel := context.WithCancel(ctx)
 	cancel()
@@ -209,12 +239,21 @@ func TestMonitorOnly4000Hz(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := m.Health().Quality
-	if len(q) != 1 || q[0].Expected != 40000 || q[0].Missing != 1 {
-		t.Fatal(q)
+	if actual := len(q); actual != 1 {
+		t.Fatalf("len(q): got %#v, want %#v", actual, 1)
+	}
+	if actual := q[0].Expected; actual != 40000 {
+		t.Fatalf("q[0].Expected: got %#v, want %#v", actual, 40000)
+	}
+	if actual := q[0].Missing; actual != 1 {
+		t.Fatalf("q[0].Missing: got %#v, want %#v", actual, 1)
 	}
 	page, err := m.Tasks(ctx, "", "all", 1)
-	if err != nil || page.Total != 0 {
-		t.Fatal(page, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 0 {
+		t.Fatalf("page.Total: got %#v, want %#v", page.Total, 0)
 	}
 	seed(t, m, start.Add(9999750*time.Microsecond), 4000, []int32{0})
 	m.refreshChecks(ctx)
@@ -241,8 +280,14 @@ func TestTaskPriorityAndExclusion(t *testing.T) {
 		t.Fatal(err)
 	}
 	page, err := m.Tasks(ctx, testID, "issues", 1)
-	if err != nil || page.Total != 1 || page.Items[0].State != "failed" {
-		t.Fatal(page, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 1 {
+		t.Fatalf("page.Total: got %#v, want %#v", page.Total, 1)
+	}
+	if actual := page.Items[0].State; actual != "failed" {
+		t.Fatalf("page.Items[0].State: got %#v, want %#v", actual, "failed")
 	}
 	key := page.Items[0].TaskKey
 	if err = m.RetryTasks(ctx, []TaskKey{key, key}); err == nil {
@@ -253,8 +298,14 @@ func TestTaskPriorityAndExclusion(t *testing.T) {
 	}
 	ids := "[\"" + testID + "\"]"
 	j, err := m.claim(ctx, c, ids)
-	if err != nil || j.begin != start || j.attempt != 0 {
-		t.Fatal(j, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.begin != start {
+		t.Fatalf("j.begin: got %#v, want %#v", j.begin, start)
+	}
+	if j.attempt != 0 {
+		t.Fatalf("j.attempt: got %#v, want %#v", j.attempt, 0)
 	}
 	if _, err = m.claim(ctx, c, ids); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
@@ -268,7 +319,7 @@ func TestDelayedTailAndClosedBucket(t *testing.T) {
 	policy := m.policy()
 	j := liveRepair(testID, start, start+30, policy, time.Time{})
 	if j.ready != start+300+int64(policy.Grace) {
-		t.Fatal(j)
+		t.Fatalf("j.ready: got %#v, want %#v", j.ready, start+300+int64(policy.Grace))
 	}
 	ids := "[\"" + testID + "\"]"
 	push := func(j repairJob) {
@@ -296,8 +347,14 @@ func TestDelayedTailAndClosedBucket(t *testing.T) {
 
 func TestLivePriorityAndScheduledDelay(t *testing.T) {
 	c := Config{Enabled: true, Realtime: true, Channels: []string{testID}, Scheduled: []string{testID, "GU.B0062.00.EHZ"}, Repair: defaultPolicy(), Delay: 10}
-	if c.SharedCount() != 1 || c.scheduleDelay(testID) != 30 || c.scheduleDelay(c.Scheduled[1]) != 10 {
-		t.Fatal(c)
+	if actual := c.SharedCount(); actual != 1 {
+		t.Fatalf("c.SharedCount(): got %#v, want %#v", actual, 1)
+	}
+	if actual := c.scheduleDelay(testID); actual != 30 {
+		t.Fatalf("c.scheduleDelay(testID): got %#v, want %#v", actual, 30)
+	}
+	if actual := c.scheduleDelay(c.Scheduled[1]); actual != 10 {
+		t.Fatalf("c.scheduleDelay(c.Scheduled[1]): got %#v, want %#v", actual, 10)
 	}
 	c.Delay = 300
 	if c.scheduleDelay(testID) != 300 {

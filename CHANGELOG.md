@@ -2,6 +2,26 @@
 
 按时间倒序记录功能、修复和升级注意事项。日期使用北京时间。
 
+## 2026-12-28
+
+### [v1.2.2](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.2)
+
+#### SAC 文件与运行总览
+
+- 新增目录索引，可浏览本地缓冲和归档位置，按名称筛选当前目录中的 SAC 文件，并刷新磁盘内容。
+- 采集量柱状图支持切换最近 7、15、30 天，按北京时间显示每天的归档量、累计、日均和单日峰值。
+
+#### 连接与界面
+
+- MQTT 设置支持配置客户端 ID、Keep Alive、重连间隔和 TLS。可单独测试连接，右侧只显示已生效的参数与实时状态。
+- 统一导航、按钮和表单配色，保留多彩统计卡片。未修改设置时禁用保存按钮。
+
+#### Docker 镜像
+
+```bash
+docker pull ghcr.io/saneslark/sac-manager:v1.2.2
+```
+
 ## 2026-12-25
 
 ### [v1.2.1](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.1)

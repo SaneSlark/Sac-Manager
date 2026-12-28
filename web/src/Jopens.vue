@@ -128,8 +128,8 @@ function countTip(row) {
   return countLabels.map(([key,label]) => label + ' ' + number(row[key])).join(' · ')
 }
 const queueCharts = [
-  { id:'depth', title:'积压峰值', unit:'包', lines:[['queue_peak','积压峰值','#2469d6']] },
-  { id:'wait', title:'入队 / 等锁', unit:'ms', lines:[['wait_max_ms','入队','#2469d6'],['lock_wait_max_ms','等锁','#d98924']] },
+  { id:'depth', title:'积压峰值', unit:'包', lines:[['queue_peak','积压峰值','var(--accent)']] },
+  { id:'wait', title:'入队 / 等锁', unit:'ms', lines:[['wait_max_ms','入队','var(--accent)'],['lock_wait_max_ms','等锁','#d98924']] },
   { id:'write', title:'最长写入', unit:'ms', lines:[['write_max_ms','写入','#119887']] },
   { id:'adjust', title:'时间校正', unit:'包', lines:[['adjusted','校正','#6281da']] },
 ].map(chart => ({ ...chart, format: value => number(value) + ' ' + chart.unit, empty:'暂无统计' }))
@@ -412,6 +412,7 @@ function dateTime(value) {
   return value.replace('T', ' ') + (value.length === 16 ? ':00' : '')
 }
 async function action(kind) {
+  if (kind === 'save' && (!dirty.value || busy.value)) return
   busy.value = kind
   message.value = error.value = ''
   try {
@@ -623,7 +624,7 @@ async function action(kind) {
       <section class="server panel">
         <header>
           <Connection /><h2>JOPENS 连接设置</h2><small v-if="dirty" class="draft">有未保存的更改</small>
-          <ElButton type="primary" :loading="busy === 'save'" :disabled="!!busy" @click="action('save')">保存设置</ElButton>
+          <ElButton class="save-button" type="primary" :loading="busy === 'save'" :disabled="!!busy || !dirty" @click="action('save')">保存设置</ElButton>
         </header>
         <fieldset class="settings-edit-fields server-line" :disabled="!!busy">
           <label>服务器地址
@@ -793,9 +794,9 @@ async function action(kind) {
 .jo-status .status-stale {margin:0 var(--pad) 12px;padding:8px 12px;border-radius:7px;color:#875010;background:#fff5df;font-size:13px}
 .jo-status .panel-heading .config-path,.jo-status h3 small {font-weight:400;margin-left:6px}
 .jo-status .modes {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:0 var(--pad) var(--pad);overflow-wrap:anywhere;font-size:13px}
-.jo-status .modes > * {min-width:0;container-type:inline-size;border:1px solid var(--border);border-radius:10px;padding:12px 16px}
+.jo-status .modes > * {min-width:0;container-type:inline-size;border:1px solid var(--border);border-radius:var(--radius-card);padding:12px 16px}
 .jo-status .live {--tone:#088677;--wash:#e8f8f5;--bar:#21b29f}
-.jo-status .scheduled {--tone:#2469d6;--wash:#eef5ff;--bar:#468bf1}
+.jo-status .scheduled {--tone:var(--accent);--wash:var(--accent-soft);--bar:var(--accent)}
 .jo-status .feed header {margin:-12px -16px 7px;padding:7px 16px;background:var(--wash);border-radius:9px 9px 0 0;color:var(--tone)}
 .jo-status .feed header svg {color:inherit}
 .jo-status .feed header .badge.neutral {background:#ffffffbd}
@@ -919,12 +920,12 @@ async function action(kind) {
 .jo .settings-note { font-size:12px; line-height:1.5; max-width:none }
 .jo .server { padding:14px 20px }
 .jo .server header,.jo .server-buttons,.jo .toggle { display:flex; align-items:center; gap:9px }
-.jo .server header svg { width:18px; color:var(--accent) }
+.jo .server header > svg { width:18px; color:var(--accent) }
 .jo .server header .el-button { margin-left:auto }
 .jo .server-buttons .el-button { margin:0 }
 .jo .server .server-line { padding:0; margin-top:10px; grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,1.2fr) auto; align-items:end }
 .jo .server p { margin:10px 0 0 }
-.jo .mode-options { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px 24px; align-items:start; padding:18px; background:#f7faff; border:1px solid var(--border); border-radius:10px }
+.jo .mode-options { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px 24px; align-items:start; padding:18px; background:var(--surface-tint); border:1px solid var(--border); border-radius:var(--radius-card) }
 .jo .mode-description p { margin-top:8px }
 .jo .mode-description .toggle { display:flex; align-items:center; gap:9px; line-height:20px }
 .jo .toggle { font-weight:650; font-size:15px; cursor:pointer; width:fit-content }
@@ -942,19 +943,19 @@ async function action(kind) {
 .jo .schedule-fields span { justify-self:end }
 .jo .schedule-fields input { grid-column:1/-1; min-width:0; width:100%; background:white; color:#29415a }
 .jo .history-grid { display:grid; grid-template-columns:minmax(0,1.1fr) minmax(0,1fr); gap:16px; font-variant-numeric:tabular-nums }
-.jo .history-grid section { min-width:0; border:1px solid var(--border); padding:16px 18px; border-radius:10px }
+.jo .history-grid section { min-width:0; border:1px solid var(--border); padding:16px 18px; border-radius:var(--radius-card) }
 .jo .history-grid header,.jo .channel-title { display:flex; align-items:center; gap:10px }
 .jo .history-grid header { min-height:32px }
 .jo .history-grid header > :last-child { margin-left:auto }
 .jo .range-box { display:grid; align-content:start; gap:14px }
 .jo .quick-ranges { display:grid; grid-template-columns:repeat(5,1fr); gap:7px }
-.jo .quick-ranges button, .jo .range-box select { padding:7px 4px; background:white; color:#29415a; border:1px solid #d6e2f0; border-radius:6px; font:inherit }
+.jo .quick-ranges button, .jo .range-box select { padding:7px 4px; background:white; color:#29415a; border:1px solid var(--border-strong); border-radius:3px; font:inherit }
 .jo .range-box h2 { white-space:nowrap }
 .jo .range-box header > select:last-child { width:auto; margin-left:0; color:#315889; padding:5px 8px }
 .jo .date-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px }
 .jo .date-pair input { width:100%; min-width:0; box-sizing:border-box; color:#29415a; font:inherit }
 .jo .range-box .settings-note { font-size:12px; line-height:1.5 }
-.jo .task-box { background:#f7faff; overflow-wrap:anywhere }
+.jo .task-box { background:var(--surface-tint); overflow-wrap:anywhere }
 .jo .task-box dl { display:grid; grid-template-columns:1.15fr 1fr; row-gap:10px; margin:12px 0; padding-bottom:12px; border-bottom:1px solid #dde7f5 }
 .jo .task-box dl > div:nth-child(even) { padding-left:18px; border-left:1px solid #dde7f5 }
 .jo .task-box dt,.jo .channel-title span { color:var(--muted); font-size:12px }
@@ -966,9 +967,9 @@ async function action(kind) {
 .jo .task-error summary { cursor:pointer; width:fit-content }
 .jo .task-error p { margin-top:4px; line-height:1.6 }
 .jo .channel-title { padding-top:4px }
-.jo .channel-title b { color:#1556b2 }
-.jo .quick-ranges button:hover { border-color:#8ebcff; color:#1556b2 }
-.jo .quick-ranges button[aria-pressed=true] { background:#176bf1; border-color:#176bf1; color:white }
+.jo .channel-title b { color:var(--accent) }
+.jo .quick-ranges button:hover { border-color:#8ebcff; color:var(--accent) }
+.jo .quick-ranges button[aria-pressed=true] { background:var(--accent); border-color:var(--accent); color:white }
 .jo .row, .jo .channels label, .jo .check, .jo nav, .jo nav button { display:flex; align-items:center; gap:8px }
 .jo .row { align-items:end; flex-wrap:wrap; gap:12px }
 .jo .row .check { min-height:32px }
@@ -978,7 +979,7 @@ async function action(kind) {
 .jo .repair-options > div {margin:14px 0}
 .jo .repair-options summary,.jo-status summary {cursor:pointer;color:#315889;line-height:1.6}
 .jo .repair-options .toggle {font-size:13px}
-.jo .overlap,.jo .hour-pick {padding:10px 12px;background:#eaf2ff;color:#274f87;border-radius:6px;line-height:1.6}
+.jo .overlap,.jo .hour-pick {padding:10px 12px;background:var(--accent-soft);color:#274f87;border-radius:6px;line-height:1.6}
 .jo .hour-pick {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .jo .hour-pick .el-button {margin:0}
 .jo nav small {font-weight:400;color:var(--muted)}
@@ -986,7 +987,7 @@ async function action(kind) {
 
 
 .jo-status .hour-grid i {display:inline-block;width:8px;height:8px;border-radius:3px;margin-right:5px}
-.jo-status .pending-file {background:#458be9}
+.jo-status .pending-file {background:var(--accent)}
 .jo-status .hour-line {display:flex;align-items:center;gap:6px 15px;flex-wrap:wrap}
 .jo-status .hour-line button {border:none;background:none;color:var(--accent);padding:0;font-weight:600;cursor:pointer}
 
@@ -1003,15 +1004,14 @@ async function action(kind) {
 .jo .schedule-fields select,.jo .wide,.jo .subscription {grid-column:1/-1}
 .jo .timing {column-gap:24px; border-top:1px solid var(--border); padding-top:14px}
 .jo progress {display:block;width:100%;accent-color:#087760}
-.jo nav { flex-wrap:wrap; margin:0 20px 18px; border-bottom:1px solid var(--border); gap:18px }
-.jo nav button { background:none; border:0; color:var(--muted); padding:15px 2px; font-weight:600; border-bottom:2px solid transparent }
-.jo nav button[aria-pressed=true] { color:var(--accent); border-color:currentColor }
+.jo nav { margin:18px 20px; flex-wrap:wrap }
+.jo nav button[aria-pressed=true] small { color:inherit }
 .jo nav svg { width:16px }
 .jo .channels { display:grid; grid-template-columns:repeat(auto-fill,minmax(166px,1fr)); gap:6px; padding:10px; max-height:210px; overflow:auto; border:1px solid var(--border); border-radius:8px; font-family:monospace }
 .jo .channels label { cursor:pointer; padding:7px 9px; border-radius:4px }
-.jo .channels label:has(:checked) { background:#ebf4ff; color:#174d94 }
+.jo .channels label:has(:checked) { background:var(--accent-soft); color:var(--accent-strong) }
 .jo input[type=checkbox] { width:15px; height:15px; margin:0; accent-color:var(--accent) }
-.jo input:not([type=checkbox]) { min-height:32px; border:1px solid var(--border); border-radius:5px; padding:4px 8px }
+.jo input:not([type=checkbox]) { min-height:32px; border:1px solid var(--border-strong); border-radius:3px; padding:4px 8px }
 @container(max-width:820px){
   .jo .history-grid {grid-template-columns:1fr}
   .jo .server .server-line {grid-template-columns:1fr 1fr}
@@ -1022,7 +1022,8 @@ async function action(kind) {
   .jo .mode-options {grid-template-columns:minmax(0,1fr)}
 }
 @container(max-width:560px){
-  .jo nav {margin-inline:12px;gap:12px}
+  .jo nav {margin-inline:12px;gap:4px}
+  .jo nav button {flex:1;padding-inline:4px}
   .jo nav svg {display:none}
   .jo .server { padding:14px 12px }
   .jo .server .server-line {grid-template-columns:minmax(0,1fr) minmax(0,1.3fr); gap:10px}

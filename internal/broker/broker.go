@@ -104,8 +104,6 @@ func connectionFailure(err error) error {
 	return errors.New("MQTT 连接失败，请检查地址、网络和 TLS 设置")
 }
 
-const subscriptionRetry = 3 * time.Second
-
 func New(ctx context.Context, db *sql.DB, cfg config.MQTT, id string, subscriptions map[string]byte, handler mqtt.MessageHandler) (*Session, error) {
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS mqtt_subscriptions(broker TEXT,client TEXT,topic TEXT,PRIMARY KEY(broker,client,topic))`); err != nil {
 		return nil, err
@@ -142,8 +140,10 @@ func connect(ctx context.Context, cfg config.MQTT, id string, subscriptions map[
 	opts.SetUsername(cfg.Username).SetPassword(cfg.Password).SetCleanSession(cleanSession).SetAutoAckDisabled(true)
 	// Blocking submissions must not spawn an unbounded goroutine per MQTT message.
 	opts.SetOrderMatters(true)
-	opts.SetAutoReconnect(true).SetConnectRetry(true).SetConnectRetryInterval(3 * time.Second)
-	opts.SetKeepAlive(30 * time.Second).SetPingTimeout(2 * time.Minute)
+	cfg = cfg.WithDefaults()
+	retry := time.Duration(cfg.ReconnectSeconds) * time.Second
+	opts.SetAutoReconnect(true).SetConnectRetry(true).SetConnectRetryInterval(retry).SetMaxReconnectInterval(retry)
+	opts.SetKeepAlive(time.Duration(cfg.KeepAliveSeconds) * time.Second).SetPingTimeout(2 * time.Minute)
 	opts.SetWriteTimeout(10 * time.Second)
 	opts.SetDefaultPublishHandler(func(client mqtt.Client, message mqtt.Message) {
 		start := time.Since(session.clockStart).Nanoseconds() + 1
@@ -192,7 +192,7 @@ func connect(ctx context.Context, cfg config.MQTT, id string, subscriptions map[
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(subscriptionRetry):
+			case <-time.After(retry):
 			}
 		}
 	})
@@ -285,6 +285,7 @@ func waitToken(ctx context.Context, token mqtt.Token) error {
 // its client ID, subscriptions and outstanding acknowledgments.
 func TestConnection(ctx context.Context, cfg config.MQTT) error {
 	opts := mqtt.NewClientOptions().AddBroker(cfg.Broker).SetProtocolVersion(4).
+		SetKeepAlive(time.Duration(cfg.WithDefaults().KeepAliveSeconds) * time.Second).
 		SetClientID("sac-test-" + rand.Text()[:14]).SetCleanSession(true).
 		SetAutoReconnect(false).SetConnectRetry(false).SetConnectTimeout(5 * time.Second).
 		SetUsername(cfg.Username).SetPassword(cfg.Password)

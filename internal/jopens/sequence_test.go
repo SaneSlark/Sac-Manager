@@ -114,7 +114,10 @@ func TestSSSReplayProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, again, err := probeReplay(t.Context(), c, "GU.B0061", sn)
-	if err != nil || len(first) != 768 || !bytes.Equal(first, again) || sessions.Load() != 2 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 768 || !bytes.Equal(first, again) || sessions.Load() != 2 {
 		t.Fatal(err, sessions.Load())
 	}
 }

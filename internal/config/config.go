@@ -21,9 +21,42 @@ import (
 )
 
 type MQTT struct {
-	Broker   string `yaml:"broker"`
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
+	Broker           string `yaml:"broker"`
+	Username         string `yaml:"username"`
+	Password         string `yaml:"password"`
+	ClientID         string `yaml:"client_id,omitempty" json:"client_id"`
+	KeepAliveSeconds int    `yaml:"keep_alive_seconds,omitempty" json:"keep_alive_seconds"`
+	ReconnectSeconds int    `yaml:"reconnect_seconds,omitempty" json:"reconnect_seconds"`
+}
+
+func (m MQTT) WithDefaults() MQTT {
+	if m.KeepAliveSeconds == 0 {
+		m.KeepAliveSeconds = 30
+	}
+	if m.ReconnectSeconds == 0 {
+		m.ReconnectSeconds = 3
+	}
+	return m
+}
+
+func (m MQTT) ValidateSession() error {
+	if len(m.ClientID) > 128 || strings.ContainsAny(m.ClientID, "\x00\r\n") || strings.TrimSpace(m.ClientID) != m.ClientID {
+		return errors.New("MQTT 客户端 ID 最多 128 字节，不能含换行、空字符或首尾空格")
+	}
+	if m.KeepAliveSeconds < 1 || m.KeepAliveSeconds > 65535 {
+		return errors.New("MQTT Keep Alive 应为 1–65535 秒")
+	}
+	if m.ReconnectSeconds < 1 || m.ReconnectSeconds > 300 {
+		return errors.New("MQTT 重连间隔应为 1–300 秒")
+	}
+	return nil
+}
+
+func (m MQTT) SessionID(serverID string) string {
+	if m.ClientID != "" {
+		return m.ClientID
+	}
+	return "sac-direct-" + serverID
 }
 
 // ValidMQTTBroker accepts the same shorthand as Paho AddBroker.
@@ -280,6 +313,10 @@ func ParseServer(path string, data []byte) (Server, error) {
 	if direct.SubscriptionQoS() > 1 {
 		return cfg, errors.New("direct.qos must be 0 or 1")
 	}
+	direct.MQTT = direct.MQTT.WithDefaults()
+	if err := direct.MQTT.ValidateSession(); err != nil {
+		return cfg, err
+	}
 	if !protocol.ValidName(cfg.ID) || strings.TrimSpace(cfg.Listen) == "" {
 		return cfg, errors.New("invalid server id or listen address")
 	}
@@ -531,10 +568,14 @@ func RenderSettings(cfg Server) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	for key, value := range map[string]string{
-		"broker":   cfg.Direct.MQTT.Broker,
-		"username": cfg.Direct.MQTT.Username,
-		"password": cfg.Direct.MQTT.Password,
+	session := cfg.Direct.MQTT.WithDefaults()
+	for key, value := range map[string]any{
+		"broker":             cfg.Direct.MQTT.Broker,
+		"username":           cfg.Direct.MQTT.Username,
+		"password":           cfg.Direct.MQTT.Password,
+		"client_id":          session.ClientID,
+		"keep_alive_seconds": session.KeepAliveSeconds,
+		"reconnect_seconds":  session.ReconnectSeconds,
 	} {
 		if err := setScalar(mqtt, key, value); err != nil {
 			return nil, err

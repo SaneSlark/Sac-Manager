@@ -41,7 +41,10 @@ func TestShortAWSResponse(t *testing.T) {
 	}))
 	defer srv.Close()
 	f, err := fetchCovered(t.Context(), srv.URL+"/", testID, start.Add(time.Second), start.Add(7*time.Second))
-	if err != nil || len(f) != 2 || len(f[0].Samples) != 3 || len(f[1].Samples) != 3 || !f[0].Start.Equal(start.Add(time.Second)) {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f) != 2 || len(f[0].Samples) != 3 || len(f[1].Samples) != 3 || !f[0].Start.Equal(start.Add(time.Second)) {
 		t.Fatal(f, err)
 	}
 }
@@ -67,7 +70,10 @@ func TestOversizedAWSWindow(t *testing.T) {
 	defer srv.Close()
 	end := start.Add(7 * time.Second)
 	frames, err := fetchWindow(t.Context(), srv.URL+"/", testID, start, end, 12*time.Minute)
-	if err != nil || calls.Load() != 5 || !continuous(frames, start, end) || len(frames) != 3 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 5 || !continuous(frames, start, end) || len(frames) != 3 {
 		t.Fatal(err, calls.Load(), frames)
 	}
 }
@@ -129,7 +135,10 @@ func TestDecodeWindow(t *testing.T) {
 	start := time.Date(2026, 12, 12, 4, 0, 0, 0, time.UTC)
 	b := fixture(start)
 	frames, err := decode(b, testID, start.Add(time.Second), start.Add(3*time.Second))
-	if err != nil || len(frames) != 1 || !slices.Equal(frames[0].Samples, []int32{12, 11}) || !frames[0].Start.Equal(start.Add(time.Second)) {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 1 || !slices.Equal(frames[0].Samples, []int32{12, 11}) || !frames[0].Start.Equal(start.Add(time.Second)) {
 		t.Fatal(frames, err)
 	}
 	for _, offset := range []int{8, 46, 54, 75, 515} {
@@ -162,7 +171,10 @@ func TestHotSettingsAndPersistence(t *testing.T) {
 	defer db.Close()
 	ctx := t.Context()
 	ids, err := Menu(ctx, srv.URL+"/jopens-sss/")
-	if err != nil || !slices.Equal(ids, []string{testID}) {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ids, []string{testID}) {
 		t.Fatal(ids, err)
 	}
 	m, err := New(ctx, db, nil)

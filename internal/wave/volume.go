@@ -178,16 +178,24 @@ func verifyVolume(ctx context.Context, db *sql.DB, root *os.Root, path string) e
 	return nil
 }
 
-func OpenArchiveFile(ctx context.Context, db *sql.DB, path, relative string) (*os.File, error) {
+func OpenArchiveRoot(ctx context.Context, db *sql.DB, path string) (*os.Root, error) {
 	root, err := os.OpenRoot(path)
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	err = verifyVolume(ctx, db, root, path)
+	if err := verifyVolume(ctx, db, root, path); err != nil {
+		root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
+func OpenArchiveFile(ctx context.Context, db *sql.DB, path, relative string) (*os.File, error) {
+	root, err := OpenArchiveRoot(ctx, db, path)
 	if err != nil {
 		return nil, err
 	}
+	defer root.Close()
 	return root.Open(relative)
 }
 

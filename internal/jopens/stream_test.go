@@ -128,8 +128,14 @@ func TestInvalidStreamTimesOutAndResubscribes(t *testing.T) {
 	}
 	base, _ := endpoint(srv.URL)
 	m.subscribe(ctx, Config{Address: base, Timeout: 1, Channels: []string{testID}})
-	if saved != 1 || subscriptions.Load() != 2 || m.status.Stream.Reconnects != 1 {
-		t.Fatal(saved, subscriptions.Load(), m.status.Stream)
+	if saved != 1 {
+		t.Fatalf("saved: got %#v, want %#v", saved, 1)
+	}
+	if actual := subscriptions.Load(); actual != 2 {
+		t.Fatalf("subscriptions.Load(): got %#v, want %#v", actual, 2)
+	}
+	if m.status.Stream.Reconnects != 1 {
+		t.Fatalf("m.status.Stream.Reconnects: got %#v, want %#v", m.status.Stream.Reconnects, 1)
 	}
 }
 
@@ -237,7 +243,7 @@ func TestWideSubscriptionFiltersLocally(t *testing.T) {
 	}
 	small, _ := subscription([]string{"GU.B0001.00.EHN", ids[0], ids[1]})
 	if small != "GU.B0001 GU.B0002" {
-		t.Fatal(small)
+		t.Fatalf("small: got %#v, want %#v", small, "GU.B0001 GU.B0002")
 	}
 }
 
@@ -256,8 +262,8 @@ func TestCompactStationCoverageAndFallback(t *testing.T) {
 	re := regexp.MustCompile(query)
 	for i := 0; i < 10000; i++ {
 		want := i >= 61 && i <= 161 || i >= 3000 && i <= 3100
-		if re.MatchString(fmt.Sprintf("GU.B%04d", i)) != want {
-			t.Fatal(i, query)
+		if actual := re.MatchString(fmt.Sprintf("GU.B%04d", i)); actual != want {
+			t.Fatalf("%s: got %#v, want %#v", "re.MatchString(fmt.Sprintf(\"GU.B%04d\", i))", actual, want)
 		}
 	}
 	for _, id := range []string{"GX.B0061", "GUxB0061", "GU.B00610", "XGU.B0061"} {

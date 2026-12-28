@@ -11,6 +11,19 @@ import (
 	"sacmanager/internal/wave"
 )
 
+func TestSyntheticAlignmentReplay(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	var packets []byte
+	for i := range 5 {
+		packets = append(packets, highPacket(start, i+1, i)...)
+	}
+	if err := os.WriteFile(filepath.Join(dir, testID+".mseed"), packets, 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkAlignmentReplay(t, dir, start)
+}
+
 // Optional local regression check. Use one NET.STA.LOC.CHA.mseed per
 // channel, with context on either side of the five-minute test interval.
 func TestRecordedAlignment(t *testing.T) {
@@ -18,14 +31,20 @@ func TestRecordedAlignment(t *testing.T) {
 	if dir == "" {
 		t.Skip("optional local MiniSEED captures")
 	}
-	files, err := filepath.Glob(filepath.Join(dir, "*.mseed"))
-	if err != nil || len(files) == 0 {
-		t.Fatal("no recordings", err)
-	}
 	start, err := time.ParseInLocation(time.DateTime, os.Getenv("SAC_JOPENS_START"), sac.China)
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkAlignmentReplay(t, dir, start)
+}
+
+func checkAlignmentReplay(t *testing.T, dir string, start time.Time) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "*.mseed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
 	end := start.Add(5 * time.Minute)
 	for _, path := range files {
 		id := strings.TrimSuffix(filepath.Base(path), ".mseed")
@@ -41,6 +60,10 @@ func TestRecordedAlignment(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
+		if len(frames) == 0 {
+			t.Fatalf("%s returned no frames", id)
+		}
+		checked++
 		var raw []wave.Frame
 		var clocks []packetTime
 		for len(b) > 128 {
@@ -78,5 +101,8 @@ func TestRecordedAlignment(t *testing.T) {
 		if after > before || frames[0].Rate != 4000 && frames[0].Rate != 2000 && before != after {
 			t.Error(id, "coverage regression")
 		}
+	}
+	if checked == 0 {
+		t.Fatal("no MiniSEED records overlap the replay window")
 	}
 }

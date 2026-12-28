@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml/badge.svg)](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml)
 
-[下载 v1.2.1](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.1) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
+[下载 v1.2.2](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.2) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
 
 SacManager 通过 MQTT 和 JOPENS SSS 实时采集地动仪波形，按样本时间、台站、分量和采样率生成每小时的 SAC 文件。缺失采样点用 NaN 标记，迟到样本可回填。JOPENS 还支持通过 AWS 补采历史波形。
 
@@ -191,7 +191,7 @@ Compose 将 `./configs` 以可写方式挂载到 `/config`（管理台保存设�
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `id` | string | `center` | 实例标识，用于 MQTT 客户端 ID `sac-direct-<id>`，同一 Broker 上需唯一 |
+| `id` | string | `center` | 实例标识，默认用于生成 MQTT 客户端 ID `sac-direct-<id>` |
 | `listen` | string | `127.0.0.1:8080` | 管理台与 API 监听地址 |
 | `database` | string | 必填 | SQLite 文件路径，例如 `../data/manager.db` |
 | `storage` | string | 必填 | 本地 SAC 缓冲目录 |
@@ -217,6 +217,9 @@ Compose 将 `./configs` 以可写方式挂载到 `/config`（管理台保存设�
 | `max_past` | duration | `720h`（30 天） | 允许的最大时间落后，最小 1 小时 |
 | `max_future` | duration | `5m` | 允许的最大时间超前，不能为负值 |
 | `mqtt.broker` | string | 空时暂停 | 例如 `tcp://192.168.1.119:1885` |
+| `mqtt.client_id` | string | 空时使用 `sac-direct-<id>` | 同一 Broker 上需唯一，最多 128 字节 |
+| `mqtt.keep_alive_seconds` | int | `30` | MQTT 心跳间隔，1–65535 秒 |
+| `mqtt.reconnect_seconds` | int | `3` | 首次连接失败及订阅失败后的重试间隔，也是断线重连退避的上限，1–300 秒 |
 | `mqtt.username` | string | 启用 MQTT 时必填 | MQTT 用户名 |
 | `mqtt.password` | string | 启用 MQTT 时必填 | MQTT 密码（明文保存） |
 
@@ -289,11 +292,15 @@ paho 回调 ──► 内存队列（默认 128 MiB） ──► 归档协程
 
 ### MQTT 订阅
 
+在 **系统设置 → MQTT 设置** 填写主机和端口，选择 TLS 和 QoS，并逐行填写订阅主题。启用 TLS 时默认端口从 1883 切换到 8883，自定义端口保持不变。配置文件通过 `mqtt.broker` 的协议标识加密方式，例如 `tls://broker.example.local:8883`。使用 WebSocket 或 Unix 套接字时选择 **完整地址**。更换地址后需重新输入密码。
+
+右侧仅显示当前连接、订阅和采集状态及已生效的参数。左侧的 **测试连接** 使用独立的临时 MQTT 3.1.1 客户端验证真实连接和认证。保存后正式客户端才会使用新的客户端 ID 和订阅参数。
+
 MQTT MiniSEED 分量码固定按协议解码，0 对应 EHZ，1 对应 EHN，2 对应 EHE，3 视为无效并拒绝解码。RAW 通道掩码的低三位依次对应 EHZ、EHN、EHE。
 
 - 主题格式为 `网络号/台站组/设备号/U`，前三段为十六进制，长度上限分别为 2、4、8 个字符，大小写不敏感。
 - 默认订阅 `+/+/+/U`，只处理上述四段式主题。
-- 客户端 ID 为 `sac-direct-<id>`，使用持久会话。断线重连后 Broker 会重投未确认的 QoS 1 消息。
+- 默认客户端 ID 为 `sac-direct-<id>`，也可单独指定。持久会话按客户端 ID 区分，沿用同一 ID 重连时，Broker 会重投未确认的 QoS 1 消息。更换 ID 后不会继承旧会话。
 - `direct.qos` 只影响订阅请求。若发布端使用 QoS 0，Broker 不会重传，可靠性由本服务的落盘行为保证。
 
 ### 解码与校验
@@ -396,7 +403,7 @@ direct:
 
 | 页面 | 内容 |
 | --- | --- |
-| 运行总览 | MQTT 状态、在线台站、采集健康趋势、被丢弃帧台站及详情、最近 7 天归档量 |
+| 运行总览 | MQTT 状态、在线台站、采集健康趋势、被丢弃帧台站及详情、最近 7、15 或 30 天的每日归档量、累计、日均和单日峰值 |
 | 项目管理 | 新建和编辑项目、删除普通项目、维护项目台站与台站显示名。普通项目可改编号，删除项目会保留已有 SAC 文件及下载链接 |
 | 台站状态 | 在线台站、最近采样时间、项目归属 |
 | SAC 文件 | 按日期/关键字/项目检索 SAC，下载、单文件波形、多文件分页对比（共享时间轴） |
@@ -574,7 +581,7 @@ go run ./service/cmd/jopens-rebuild -channel GU.B3001.00.EHE -hour "2026-12-01 0
 | POST | `/api/admin/shutdown` | 优雅停机（排空队列后退出） |
 | GET | `/api/mqtt/status` | 连接与订阅状态 |
 | GET | `/api/stations/live` | 在线台站 |
-| GET | `/api/overview` | 总览统计与最近 7 天归档量 |
+| GET | `/api/overview` | 总览统计与最近 30 天的每日归档量（按北京时间，含今天） |
 | GET | `/api/ingest/health` | 采集健康趋势、丢弃详情和磁盘统计 `disk_io` |
 | GET | `/api/projects` | 项目列表与文件统计 |
 | PUT | `/api/projects/:id` | 新建或更新项目。提供 `new_id` 可修改已存在的普通项目编号，提供 `create_only: true` 可防止覆盖同编号项目 |
@@ -646,18 +653,18 @@ sudo systemctl enable --now SacManager
 
 在 GitHub Actions 中运行 `SacManager` 工作流并填写 `vX.Y.Z`。测试和构建通过后，工作流会创建 GitHub Release 及对应标签。附件包含 Windows amd64、Linux amd64、Linux arm64 二进制、Linux amd64 Docker 镜像和 SHA-256 校验文件。同一个 Docker 镜像会发布到 GitHub Packages，最新正式发行版也会更新镜像的 `latest` 标签。
 
-从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.2.1`。
+从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.2.2`。
 
 ```sh
-docker pull ghcr.io/saneslark/sac-manager:v1.2.1
-SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.2.1 docker compose up -d --no-build
+docker pull ghcr.io/saneslark/sac-manager:v1.2.2
+SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.2.2 docker compose up -d --no-build
 ```
 
 也可以下载 Release 附件，导入镜像后启动。
 
 ```sh
 docker load -i SacManager-docker-linux-amd64.tar.gz
-SAC_IMAGE=sacmanager:v1.2.1 docker compose up -d --no-build
+SAC_IMAGE=sacmanager:v1.2.2 docker compose up -d --no-build
 ```
 
 ```sh
@@ -696,6 +703,8 @@ make release
 - SQLite、WAL 与 `.bolt` 文件目录必须留在采集服务器本地磁盘，不能放在 NAS 上。
 
 ### 索引与日志
+
+- 打开 **SAC 文件 → 目录索引**，选择本地缓冲目录或已配置的归档位置，逐层查看子目录和 SAC 文件名。计数和筛选只针对当前目录，不受文件列表日期范围限制。点击 **刷新** 重新读取磁盘。尚未入库或仍在写入的文件也可能显示，预览和下载仍通过文件列表操作。
 
 - Web 文件列表、下载和波形预览读取数据库旁的 `<database>.bolt` 轻量索引（例如 `manager.db.bolt`），索引由 SQLite 变更异步更新。
 - SQLite WAL 低于 16 MiB 时按写入模式每 8、10 或 30 秒尝试被动检查点，达到 16 MiB 时恢复 8 秒间隔，达到 32 MiB 时尝试截断；达到 128 MiB 且回收受阻时输出告警。

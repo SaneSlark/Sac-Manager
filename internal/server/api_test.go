@@ -197,6 +197,15 @@ direct:
 		},
 	}).router(nil, fstest.MapFS{})
 	badBroker := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"mqtt_broker":"http://localhost:1883"}`))
+	for _, body := range []string{`{"mqtt_keep_alive_seconds":65536}`, `{"mqtt_keep_alive_seconds":0}`, `{"mqtt_reconnect_seconds":301}`, `{"mqtt_reconnect_seconds":-1}`, `{"mqtt_client_id":"a\nb"}`, `{"qos":2}`} {
+		req := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(body))
+		req.SetBasicAuth("web-admin", "web-password")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != 400 {
+			t.Fatalf("invalid session accepted: %s status %d", body, res.Code)
+		}
+	}
 	badBroker.SetBasicAuth("web-admin", "web-password")
 	rejected := httptest.NewRecorder()
 	handler.ServeHTTP(rejected, badBroker)

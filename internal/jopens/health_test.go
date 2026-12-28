@@ -29,12 +29,27 @@ func TestMinuteWindow(t *testing.T) {
 	}
 	m.rollCounters(now)
 	h := m.health.snapshot(now)
-	if len(h.History) != 59 || h.Minutes != 60 || h.End != now.Truncate(time.Minute).Unix()-60 {
-		t.Fatal(h)
+	if actual := len(h.History); actual != 59 {
+		t.Fatalf("len(h.History): got %#v, want %#v", actual, 59)
+	}
+	if h.Minutes != 60 {
+		t.Fatalf("h.Minutes: got %#v, want %#v", h.Minutes, 60)
+	}
+	if h.End != now.Truncate(time.Minute).Unix()-60 {
+		t.Fatalf("h.End: got %#v, want %#v", h.End, now.Truncate(time.Minute).Unix()-60)
 	}
 	first, last := h.History[0], h.History[58]
-	if first.Live.Samples != 60 || last.Minute != h.End || last.Live.Samples != 1 || last.Auto.Added != 101 {
-		t.Fatal(first, last)
+	if first.Live.Samples != 60 {
+		t.Fatalf("first.Live.Samples: got %#v, want %#v", first.Live.Samples, 60)
+	}
+	if last.Minute != h.End {
+		t.Fatalf("last.Minute: got %#v, want %#v", last.Minute, h.End)
+	}
+	if last.Live.Samples != 1 {
+		t.Fatalf("last.Live.Samples: got %#v, want %#v", last.Live.Samples, 1)
+	}
+	if last.Auto.Added != 101 {
+		t.Fatalf("last.Auto.Added: got %#v, want %#v", last.Auto.Added, 101)
 	}
 	if len(m.health.snapshot(now.Add(62*time.Minute)).History) != 0 {
 		t.Fatal("stale rows")
@@ -50,12 +65,24 @@ func TestCurrentLiveRefresh(t *testing.T) {
 	now = now.Add(3 * time.Second)
 	m.minuteLocked(now).Live.Samples += 5
 	second := m.health.snapshot(now)
-	if first.CurrentLive.Samples != 10 || second.CurrentLive.Samples != 15 || len(second.History) != 0 {
-		t.Fatal(first, second)
+	if first.CurrentLive.Samples != 10 {
+		t.Fatalf("first.CurrentLive.Samples: got %#v, want %#v", first.CurrentLive.Samples, 10)
+	}
+	if second.CurrentLive.Samples != 15 {
+		t.Fatalf("second.CurrentLive.Samples: got %#v, want %#v", second.CurrentLive.Samples, 15)
+	}
+	if actual := len(second.History); actual != 0 {
+		t.Fatalf("len(second.History): got %#v, want %#v", actual, 0)
 	}
 	next := m.health.snapshot(now.Add(3 * time.Second))
-	if next.CurrentLive.Samples != 0 || len(next.History) != 1 || next.History[0].Live.Samples != 15 {
-		t.Fatal(next)
+	if next.CurrentLive.Samples != 0 {
+		t.Fatalf("next.CurrentLive.Samples: got %#v, want %#v", next.CurrentLive.Samples, 0)
+	}
+	if actual := len(next.History); actual != 1 {
+		t.Fatalf("len(next.History): got %#v, want %#v", actual, 1)
+	}
+	if actual := next.History[0].Live.Samples; actual != 15 {
+		t.Fatalf("next.History[0].Live.Samples: got %#v, want %#v", actual, 15)
 	}
 }
 
@@ -102,8 +129,14 @@ func TestRoundWindow(t *testing.T) {
 		h.rounds = append(h.rounds, ScheduledRound{Start: end - 80, End: end, Interval: 300})
 	}
 	rows := h.snapshot(now).Rounds
-	if len(rows) != 12 || rows[0].End != now.Unix()-3300 || rows[11].End != now.Unix() {
-		t.Fatal(rows)
+	if actual := len(rows); actual != 12 {
+		t.Fatalf("len(rows): got %#v, want %#v", actual, 12)
+	}
+	if actual := rows[0].End; actual != now.Unix()-3300 {
+		t.Fatalf("rows[0].End: got %#v, want %#v", actual, now.Unix()-3300)
+	}
+	if actual := rows[11].End; actual != now.Unix() {
+		t.Fatalf("rows[11].End: got %#v, want %#v", actual, now.Unix())
 	}
 }
 
@@ -133,8 +166,14 @@ func TestCompletedRoundRestart(t *testing.T) {
 	}
 	defer other.Close()
 	rows := other.Health().Rounds
-	if len(rows) != 1 || rows[0].Samples != 123 || rows[0].Failed != 0 {
-		t.Fatal(rows)
+	if actual := len(rows); actual != 1 {
+		t.Fatalf("len(rows): got %#v, want %#v", actual, 1)
+	}
+	if actual := rows[0].Samples; actual != 123 {
+		t.Fatalf("rows[0].Samples: got %#v, want %#v", actual, 123)
+	}
+	if actual := rows[0].Failed; actual != 0 {
+		t.Fatalf("rows[0].Failed: got %#v, want %#v", actual, 0)
 	}
 	c.Interval = 300
 	if err := other.Update(t.Context(), c); err != nil {

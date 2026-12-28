@@ -123,17 +123,26 @@ func serveSubscriptionTest(ctx context.Context, listener net.Listener, requested
 }
 
 func TestRejectedOrMissingSubscriptionIsNotReady(t *testing.T) {
-	desired := map[string]byte{"+/+/+/U": 1, "AA/+/+/U": 1}
-	for _, granted := range []map[string]byte{{"+/+/+/U": 1}, {"+/+/+/U": 1, "AA/+/+/U": 128}} {
-		if err := validateSubscriptions(desired, granted); err == nil {
-			t.Fatalf("accepted missing or rejected grants: %v", granted)
-		}
-	}
-	if err := validateSubscriptions(desired, map[string]byte{"+/+/+/U": 1, "AA/+/+/U": 0}); err != nil {
-		t.Fatalf("broker-downgraded QoS should be accepted: %v", err)
-	}
-	if err := validateSubscriptions(map[string]byte{"+/+/+/U": 0}, map[string]byte{"+/+/+/U": 1}); err == nil {
-		t.Fatal("a higher grant should not be treated as the configured QoS 0")
+	const a, b = "+/+/+/U", "AA/+/+/U"
+	for _, tc := range []struct {
+		name    string
+		request byte
+		grants  map[string]byte
+		ready   bool
+	}{
+		{"missing", 1, map[string]byte{a: 1}, false},
+		{"rejected", 1, map[string]byte{a: 1, b: 128}, false},
+		{"reserved", 2, map[string]byte{a: 1, b: 3}, false},
+		{"exact", 1, map[string]byte{a: 1, b: 1}, true},
+		{"downgrade", 1, map[string]byte{a: 1, b: 0}, true},
+		{"upgrade", 0, map[string]byte{a: 1, b: 1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateSubscriptions(map[string]byte{a: 1, b: tc.request}, tc.grants)
+			if (err == nil) != tc.ready {
+				t.Fatalf("grants %v, ready=%v, err=%v", tc.grants, tc.ready, err)
+			}
+		})
 	}
 }
 

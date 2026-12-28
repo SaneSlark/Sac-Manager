@@ -52,7 +52,10 @@ func TestSACCopyConcurrentWritersPreserveExistingFile(t *testing.T) {
 		}
 	}
 	payload, err := root.ReadFile(name)
-	if err != nil || winner == "" || string(payload) != winner {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if winner == "" || string(payload) != winner {
 		t.Fatalf("stored %q, winner %q, error=%v", payload, winner, err)
 	}
 	if _, _, err := publishSACCopy(ctx, bytes.NewReader(payload), root, name, int64(len(payload)), ""); err != nil {
@@ -135,7 +138,10 @@ func TestArchiveContinuesAfterCandidateCannotBeCopied(t *testing.T) {
 			}
 			if damaged != "" {
 				contents, err := os.ReadFile(damaged)
-				if err != nil || len(contents) == 0 || contents[0] != damagedFirstByte {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(contents) == 0 || contents[0] != damagedFirstByte {
 					t.Fatalf("existing archive was changed: %v", err)
 				}
 				if err := os.Remove(damaged); err != nil {
@@ -289,7 +295,10 @@ func TestMovedSACRehydratesForLateSamples(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, samples, err := sac.ReadGrid(file, info.Size(), 3600)
-	if err != nil || samples[0] != 17 || samples[1] != 23 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if samples[0] != 17 || samples[1] != 23 {
 		t.Fatalf("failed to preserve original and late samples: %v", err)
 	}
 	var archived int
@@ -398,7 +407,10 @@ func TestArchiveCleanupRequiresVerifiedVolume(t *testing.T) {
 		}
 	}
 	saved, err := recordedVolume(ctx, db, target)
-	if err != nil || saved == "" {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved == "" {
 		t.Fatal(saved, err)
 	}
 	count := func(want int) {

@@ -103,8 +103,11 @@ func TestRawAutomaticLayout(t *testing.T) {
 				}
 			}
 			frames, err := decodeRaw(Station{}, b, "")
-			if err != nil || len(frames) != channels {
-				t.Fatal(order, channels, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if actual := len(frames); actual != channels {
+				t.Fatalf("len(frames): got %#v, want %#v", actual, channels)
 			}
 			for ch, f := range frames {
 				if want := [3]string{"EHZ", "EHN", "EHE"}[ch]; f.Channel != want {
@@ -115,7 +118,7 @@ func TestRawAutomaticLayout(t *testing.T) {
 				}
 				for i, v := range f.Samples {
 					if v != int32((ch-1)*10000+i) {
-						t.Fatal(order, ch, i, v)
+						t.Fatalf("v: got %#v, want %#v", v, int32((ch-1)*10000+i))
 					}
 				}
 			}

@@ -242,7 +242,7 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 		}
 		sessionCtx, end := context.WithCancel(stop)
 		cancelSession = end
-		client, err := broker.New(sessionCtx, db, direct.MQTT, "sac-direct-"+next.ID, subscriptions, func(_ mqtt.Client, m mqtt.Message) {
+		client, err := broker.New(sessionCtx, db, direct.MQTT, direct.MQTT.SessionID(next.ID), subscriptions, func(_ mqtt.Client, m mqtt.Message) {
 			received := time.Now()
 			topic, payload := m.Topic(), m.Payload()
 			var ack func()

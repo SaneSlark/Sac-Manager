@@ -70,7 +70,10 @@ func TestDirectWriterFillsLateSamplesIntoOneSAC(t *testing.T) {
 	}
 	header, err := sac.ReadPrefix(file, info.Size())
 	file.Close()
-	if err != nil || header.Points != 3 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if header.Points != 3 {
 		t.Fatalf("current-hour SAC points=%d err=%v", header.Points, err)
 	}
 	memory = newSegment()
@@ -137,7 +140,10 @@ func TestLiveIngestDecodesStationAndWritesCurrentSAC(t *testing.T) {
 	station, frames, err := collector.decodeMessage(message{
 		topic: "0/0/191B000A/U", payload: raw24Packet(now), received: now,
 	}, true)
-	if err != nil || len(frames) == 0 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) == 0 {
 		t.Fatalf("decoded frames=%d error=%v", len(frames), err)
 	}
 	buffer.add(station, now, frames)
@@ -160,7 +166,10 @@ func TestLiveIngestDecodesStationAndWritesCurrentSAC(t *testing.T) {
 	header, err := sac.ReadPrefix(file, info.Size())
 	file.Close()
 	wantPoints := int(now.Truncate(time.Second).Sub(time.Unix(hour, 0).UTC())*250/time.Second) + 384
-	if err != nil || header.Points != wantPoints {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if header.Points != wantPoints {
 		t.Fatalf("live SAC points=%d want=%d err=%v", header.Points, wantPoints, err)
 	}
 }
@@ -217,7 +226,10 @@ func TestDirectWriterMergesMQTTAliasesIntoOneStationFile(t *testing.T) {
 	}
 	_, samples, err := sac.ReadGrid(file, info.Size(), header.Points)
 	file.Close()
-	if err != nil || len(samples) != 2 || samples[0] != 10 || samples[1] != 20 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(samples) != 2 || samples[0] != 10 || samples[1] != 20 {
 		t.Fatalf("merged station samples=%v, error=%v", samples, err)
 	}
 }
@@ -664,8 +676,14 @@ func TestSparseReplayPreservesValidSamples(t *testing.T) {
 	if err := writeLiveRange(f, 0, samples, &points, &report); err != nil {
 		t.Fatal(err)
 	}
-	if report.Added != 3 || report.Conflicts != 1 || report.Duplicates != count-4 {
-		t.Fatal(report)
+	if report.Added != 3 {
+		t.Fatalf("report.Added: got %#v, want %#v", report.Added, 3)
+	}
+	if report.Conflicts != 1 {
+		t.Fatalf("report.Conflicts: got %#v, want %#v", report.Conflicts, 1)
+	}
+	if report.Duplicates != count-4 {
+		t.Fatalf("report.Duplicates: got %#v, want %#v", report.Duplicates, count-4)
 	}
 	little.PutUint32(values, math.Float32bits(17))
 	little.PutUint32(values[4:], 0)

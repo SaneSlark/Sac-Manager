@@ -31,7 +31,10 @@ func TestBoundedCapture(t *testing.T) {
 	close(c.records)
 	<-c.done
 	data, err := os.ReadFile(path)
-	if err != nil || len(data) != len(b) || data[0] == 'X' || openCapture(selected) != nil {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != len(b) || data[0] == 'X' || openCapture(selected) != nil {
 		t.Fatal(err, len(data))
 	}
 }
@@ -57,12 +60,18 @@ func TestHighRateCoarseAlignment(t *testing.T) {
 			data = append(data, b...)
 		}
 		frames, err := decode(data, testID, start, start.Add(time.Second))
-		if err != nil || len(frames) != len(tc.want) {
-			t.Fatal(err, frames)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if actual := len(frames); actual != len(tc.want) {
+			t.Fatalf("len(frames): got %#v, want %#v", actual, len(tc.want))
 		}
 		for i, f := range frames {
-			if f.Start.Sub(start) != wave.SampleOffset(tc.want[i], tc.rate) || len(f.Samples) != tc.sizes[i] {
-				t.Fatal(tc, i, f)
+			if actual := f.Start.Sub(start); actual != wave.SampleOffset(tc.want[i], tc.rate) {
+				t.Fatalf("f.Start.Sub(start): got %#v, want %#v", actual, wave.SampleOffset(tc.want[i], tc.rate))
+			}
+			if actual := len(f.Samples); actual != tc.sizes[i] {
+				t.Fatalf("len(f.Samples): got %#v, want %#v", actual, tc.sizes[i])
 			}
 		}
 	}
@@ -75,16 +84,34 @@ func TestPreciseTimestampAtHour(t *testing.T) {
 	binary.BigEndian.PutUint16(b[56:], 1001)
 	b[61] = 255 // signed -1 microsecond, must survive decoding
 	frames, err := decode(b, testID, hour, hour.Add(time.Second))
-	if err != nil || len(frames) != 1 || frames[0].Start.Sub(hour) != -1000 || len(frames[0].Samples) != 4 {
-		t.Fatal(err, frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual := len(frames); actual != 1 {
+		t.Fatalf("len(frames): got %#v, want %#v", actual, 1)
+	}
+	if actual := frames[0].Start.Sub(hour); actual != -1000 {
+		t.Fatalf("frames[0].Start.Sub(hour): got %#v, want %#v", actual, -1000)
+	}
+	if actual := len(frames[0].Samples); actual != 4 {
+		t.Fatalf("len(frames[0].Samples): got %#v, want %#v", actual, 4)
 	}
 	if _, err = decode(b, testID, hour.Add(-time.Second), hour); err != noData {
 		t.Fatal(err)
 	}
 	b[61] = 0
 	frames, err = decode(b, testID, hour.Add(1), hour.Add(250001))
-	if err != nil || len(frames) != 1 || frames[0].Start.Sub(hour) != 250000 || len(frames[0].Samples) != 1 {
-		t.Fatal(err, frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual := len(frames); actual != 1 {
+		t.Fatalf("len(frames): got %#v, want %#v", actual, 1)
+	}
+	if actual := frames[0].Start.Sub(hour); actual != 250000 {
+		t.Fatalf("frames[0].Start.Sub(hour): got %#v, want %#v", actual, 250000)
+	}
+	if actual := len(frames[0].Samples); actual != 1 {
+		t.Fatalf("len(frames[0].Samples): got %#v, want %#v", actual, 1)
 	}
 }
 
@@ -120,8 +147,11 @@ func TestMultiRecordAlignment(t *testing.T) {
 				raw = append(raw, packet([]int{999998, 999999, 1, 2}[i], i, n)...)
 			}
 			frames, err := decode(raw, testID, start, hour.Add(time.Millisecond*3))
-			if err != nil || len(frames) != 4 {
-				t.Fatal(err, len(frames))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if actual := len(frames); actual != 4 {
+				t.Fatalf("len(frames): got %#v, want %#v", actual, 4)
 			}
 			stream := newStreamBuffer(4)
 			new(streamQueueStats).read(t.Context(), bytes.NewReader(raw), map[string]bool{testID: true}, stream)
@@ -134,8 +164,11 @@ func TestMultiRecordAlignment(t *testing.T) {
 				count += w.accept(p.clock, p.Frame, emit)
 			}
 			count += w.drain(emit)
-			if count != tc.adjusted || len(live) != len(frames) {
-				t.Fatal(count, len(live))
+			if count != tc.adjusted {
+				t.Fatalf("count: got %#v, want %#v", count, tc.adjusted)
+			}
+			if actual := len(live); actual != len(frames) {
+				t.Fatalf("len(live): got %#v, want %#v", actual, len(frames))
 			}
 			for i, f := range frames {
 				want := start.Add(time.Duration(tc.want[i]) * 250 * time.Microsecond)
@@ -150,7 +183,10 @@ func TestMultiRecordAlignment(t *testing.T) {
 			}
 			if tc.adjusted > 0 {
 				clipped, err := decode(raw, testID, hour, hour.Add(time.Millisecond))
-				if err != nil || missingPoints(clipped, hour, hour.Add(time.Millisecond)) != 0 {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if missingPoints(clipped, hour, hour.Add(time.Millisecond)) != 0 {
 					t.Fatal(err, clipped)
 				}
 			}
@@ -176,12 +212,12 @@ func TestAlignmentBufferLimit(t *testing.T) {
 		}
 	}
 	w.drain(emit)
-	if len(starts) != 40 {
-		t.Fatal(len(starts))
+	if actual := len(starts); actual != 40 {
+		t.Fatalf("len(starts): got %#v, want %#v", actual, 40)
 	}
 	for i, ts := range starts {
 		if ts != start.Add(time.Duration(i)*time.Millisecond) {
-			t.Fatal(i, ts)
+			t.Fatalf("ts: got %#v, want %#v", ts, start.Add(time.Duration(i)*time.Millisecond))
 		}
 	}
 }

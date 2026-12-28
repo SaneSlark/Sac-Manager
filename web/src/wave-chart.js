@@ -15,6 +15,7 @@ const detailedClock = new Intl.DateTimeFormat('zh-CN', {
 
 export function createWaveChart(box) {
   const chart = init(box)
+  const accent = getComputedStyle(box).getPropertyValue('--accent').trim()
   return {
     resize: () => chart.resize(),
     dispose: () => chart.dispose(),
@@ -76,8 +77,8 @@ export function createWaveChart(box) {
         })
         series.push({
           type: 'line', name: label, xAxisIndex: index, yAxisIndex: index, data, clip: true,
-          showSymbol: false, connectNulls: false, lineStyle: { color: '#506ec6', width: 1.2 },
-          itemStyle: { color: '#506ec6' }, emphasis: { disabled: true },
+          showSymbol: false, connectNulls: false, lineStyle: { color: accent, width: 1.2 },
+          itemStyle: { color: accent }, emphasis: { disabled: true },
         })
         const missingPercent = 100 * trace.missing_samples / header.points
         graphic.push({

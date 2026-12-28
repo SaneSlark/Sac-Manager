@@ -64,7 +64,10 @@ func TestDirectMetadataRefreshAndRelocation(t *testing.T) {
 		err := db.QueryRow(`SELECT h.relative,h.network,h.correction_ns,
 			d.finalized+d.archived_storage+d.finalize_retry+(h.missing IS NOT NULL)
 			FROM wave_hours h JOIN wave_direct_hours d USING(project,hour,node,channel,rate)`).Scan(&name, &network, &correction, &flags)
-		if err != nil || name != relative || network != g.Station.Network || correction != 7 || flags != 0 {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name != relative || network != g.Station.Network || correction != 7 || flags != 0 {
 			t.Fatalf("refresh %q %q %d %d %v", name, network, correction, flags, err)
 		}
 		g.Station.Network = "XX"

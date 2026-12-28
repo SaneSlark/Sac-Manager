@@ -99,7 +99,10 @@ func TestPeriodicAuditFindsSilentGapInPreviouslyWrittenSAC(t *testing.T) {
 	for i := range 4 {
 		payload := cachedRAWPacket(start.Add(time.Duration(i*384)*time.Millisecond), i*1000)
 		frames, err := Decode(station, payload, "")
-		if err != nil || len(frames) != 1 {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(frames) != 1 {
 			t.Fatalf("fixture frame %d: %v", i, err)
 		}
 		if i != 2 {
@@ -226,7 +229,10 @@ func TestRecentCacheReplaysReceivedFramesThroughSACWriter(t *testing.T) {
 				stamp := start.Add(time.Duration(frame*384) * time.Millisecond)
 				raw := cachedRAWPacket(stamp, sample)
 				frames, err := Decode(station, raw, "")
-				if err != nil || len(frames) != 1 || !frames[0].Start.Equal(stamp) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(frames) != 1 || !frames[0].Start.Equal(stamp) {
 					t.Fatalf("wrong fixture for frame %d: %v", frame, err)
 				}
 				return raw, frames
@@ -346,7 +352,10 @@ func TestSealScanReportsContinuousCacheGapsAcrossReadChunks(t *testing.T) {
 	missing, err := countMissingSamples(context.Background(), bytes.NewReader(waveform), points, nil, func(from, to int) {
 		gaps = append(gaps, [2]int{from, to})
 	})
-	if err != nil || missing != 6 || len(gaps) != 2 || gaps[0] != [2]int{points - 10, points - 6} || gaps[1] != [2]int{points - 2, points} {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missing != 6 || len(gaps) != 2 || gaps[0] != [2]int{points - 10, points - 6} || gaps[1] != [2]int{points - 2, points} {
 		t.Fatalf("missing=%d gaps=%v err=%v", missing, gaps, err)
 	}
 }
@@ -354,8 +363,17 @@ func TestSealScanReportsContinuousCacheGapsAcrossReadChunks(t *testing.T) {
 func TestMergeCachedGaps(t *testing.T) {
 	a, b := Key{Node: "a"}, Key{Node: "b"}
 	got := mergeGaps([]cachedGap{{a, 5, 10}, {b, 0, 1}, {a, 0, 6}, {a, 10, 12}, {a, 14, 18}})
-	if len(got) != 3 || got[0] != (cachedGap{a, 0, 12}) || got[1] != (cachedGap{a, 14, 18}) || got[2] != (cachedGap{b, 0, 1}) {
-		t.Fatal(got)
+	if actual := len(got); actual != 3 {
+		t.Fatalf("len(got): got %#v, want %#v", actual, 3)
+	}
+	if actual := got[0]; actual != (cachedGap{a, 0, 12}) {
+		t.Fatalf("got[0]: got %#v, want %#v", actual, (cachedGap{a, 0, 12}))
+	}
+	if actual := got[1]; actual != (cachedGap{a, 14, 18}) {
+		t.Fatalf("got[1]: got %#v, want %#v", actual, (cachedGap{a, 14, 18}))
+	}
+	if actual := got[2]; actual != (cachedGap{b, 0, 1}) {
+		t.Fatalf("got[2]: got %#v, want %#v", actual, (cachedGap{b, 0, 1}))
 	}
 }
 

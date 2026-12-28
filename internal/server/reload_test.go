@@ -61,7 +61,10 @@ func TestAdminCredentialsFromYAML(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg, pass, err := Initialize(path, false)
-			if err != nil || cfg.Admin.Username != tc.user || (pass != "") != tc.reset {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Admin.Username != tc.user || (pass != "") != tc.reset {
 				t.Fatal("unexpected login mode", err)
 			}
 			if !tc.reset {
@@ -77,11 +80,17 @@ func TestAdminCredentialsFromYAML(t *testing.T) {
 				t.Fatal(err)
 			}
 			saved, err := os.ReadFile(path)
-			if err != nil || bytes.Contains(saved, []byte(pass)) || bytes.Contains(saved, []byte("must_change")) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(saved, []byte(pass)) || bytes.Contains(saved, []byte("must_change")) {
 				t.Fatal("temporary login state persisted", err)
 			}
 			_, fresh, err := Initialize(path, false)
-			if err != nil || fresh == "" || fresh == pass {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fresh == "" || fresh == pass {
 				t.Fatal("temporary password was not rotated", err)
 			}
 		})
@@ -92,7 +101,10 @@ func TestLiveSettings(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config", "server.yaml")
 	cfg, password, err := config.Initialize(path, false)
-	if err != nil || password == "" || cfg.Admin.TemporaryPassword != password || cfg.Direct.MQTT.Broker != "" {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if password == "" || cfg.Admin.TemporaryPassword != password || cfg.Direct.MQTT.Broker != "" {
 		t.Fatalf("initialize: %v", err)
 	}
 	raw, err := os.ReadFile(path)
@@ -132,7 +144,10 @@ func TestLiveSettings(t *testing.T) {
 	pass := "updated-password"
 	call("session", pass, nil, 204)
 	again, second, err := config.Initialize(path, false)
-	if err != nil || second != "" || again.Admin.Password != pass || again.Admin.TemporaryPassword != "" {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second != "" || again.Admin.Password != pass || again.Admin.TemporaryPassword != "" {
 		t.Fatal("lost password", err)
 	}
 	original := ctl.current
@@ -172,7 +187,10 @@ func TestLiveSettings(t *testing.T) {
 	call("admin/password", pass, map[string]string{"password": "changed-again"}, 204)
 	pass = "changed-again"
 	backup, err := config.LoadServer(path + ".bak")
-	if err != nil || backup.Admin.Password != pass || backup.Direct.SubscriptionQoS() != 1 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backup.Admin.Password != pass || backup.Direct.SubscriptionQoS() != 1 {
 		t.Fatal("backup did not preserve current credentials and previous QoS", err)
 	}
 	call("settings/rollback", pass, map[string]uint64{"revision": ctl.revision}, 404)
@@ -192,7 +210,8 @@ func TestLiveSettings(t *testing.T) {
 	}
 	defer broker.Close()
 	for i, topic := range []string{"1/2/3/U", "1/2/4/U"} {
-		body, _ := json.Marshal(map[string]any{"mqtt_broker": "tcp://" + broker.Addr().String(), "mqtt_username": "user", "mqtt_password": "test", "topics": []string{topic}})
+		body, _ := json.Marshal(map[string]any{"mqtt_broker": "tcp://" + broker.Addr().String(), "mqtt_username": "user", "mqtt_password": "test", "topics": []string{topic},
+			"mqtt_client_id": "collector-01", "mqtt_keep_alive_seconds": 45, "mqtt_reconnect_seconds": 7})
 		req := httptest.NewRequest("PUT", "/api/settings", bytes.NewReader(body))
 		req.SetBasicAuth("admin", pass)
 		w := httptest.NewRecorder()
@@ -201,7 +220,7 @@ func TestLiveSettings(t *testing.T) {
 		checkDelivery(t, broker.(*net.TCPListener), topic, i > 0, false)
 		<-done
 		if w.Code != 200 {
-			t.Fatal(w.Body.String())
+			t.Fatalf("w.Code: got %#v, want %#v", w.Code, 200)
 		}
 		if ctl.current != original {
 			t.Fatal("MQTT changes restarted storage")
@@ -239,12 +258,12 @@ func TestLiveSettings(t *testing.T) {
 			return
 		}
 		connect := packet.(*packets.ConnectPacket)
-		if !connect.CleanSession || connect.Username != "user" || string(connect.Password) != "test" || connect.ClientIdentifier == "sac-direct-SacManager" {
+		if !connect.CleanSession || connect.Username != "user" || string(connect.Password) != "test" || connect.ClientIdentifier == "collector-01" || connect.Keepalive != 25 {
 			t.Error("invalid test session")
 		}
 		result <- packets.NewControlPacket(packets.Connack).Write(conn)
 	}()
-	call("settings/mqtt-test", pass, map[string]string{"broker": endpoint, "username": "user"}, 204)
+	call("settings/mqtt-test", pass, map[string]any{"broker": endpoint, "username": "user", "keep_alive_seconds": 25, "client_id": "collector-01"}, 204)
 	if err = <-result; err != nil || ctl.revision != revision || ctl.current != original {
 		t.Fatal("probe changed configuration", err)
 	}
@@ -276,7 +295,10 @@ func TestLiveSettings(t *testing.T) {
 	call("settings", pass, map[string]string{"listen": addr}, 400)
 	busy.Close()
 	saved, err := config.LoadServer(path)
-	if err != nil || saved.Listen != cfg.Listen || saved.Database != db {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Listen != cfg.Listen || saved.Database != db {
 		t.Fatal("failed rollback", err)
 	}
 	call("settings", pass, map[string]string{"listen": addr}, 200)
@@ -286,7 +308,7 @@ func TestLiveSettings(t *testing.T) {
 	}
 	res.Body.Close()
 	if res.StatusCode != 200 {
-		t.Fatal(res.Status)
+		t.Fatalf("res.StatusCode: got %#v, want %#v", res.StatusCode, 200)
 	}
 	if err = os.WriteFile(path, []byte("invalid: ["), 0600); err != nil {
 		t.Fatal(err)
@@ -354,6 +376,9 @@ func checkDelivery(t *testing.T, l *net.TCPListener, topic string, unsubscribe, 
 		}
 	}
 	connect := read().(*packets.ConnectPacket)
+	if connect.ClientIdentifier != "collector-01" || connect.Keepalive != 45 || connect.CleanSession {
+		t.Fatalf("unexpected client %q keepalive=%d clean=%t", connect.ClientIdentifier, connect.Keepalive, connect.CleanSession)
+	}
 	if connect.Username != "user" || string(connect.Password) != "test" {
 		t.Fatal("wrong MQTT credentials")
 	}
@@ -420,7 +445,10 @@ func TestCheckpointRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	recovered, initial, err := Initialize(path, false)
-	if err != nil || initial == "" || initial == pass || recovered.Admin.TemporaryPassword != initial || recovered.OnlineFor != 71*time.Second {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initial == "" || initial == pass || recovered.Admin.TemporaryPassword != initial || recovered.OnlineFor != 71*time.Second {
 		t.Fatalf("startup recovery failed: %v", err)
 	}
 }

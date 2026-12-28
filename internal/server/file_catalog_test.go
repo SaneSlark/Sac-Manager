@@ -183,7 +183,10 @@ func TestFileCursorFiltersBeijingDateAndPaginatesTies(t *testing.T) {
 		t.Fatal(err)
 	}
 	record, err := catalog.get(fmt.Sprintf("%064x", 3))
-	if err != nil || record.Relative != "3.sac" {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Relative != "3.sac" {
 		t.Fatalf("catalog file lookup relative=%q err=%v", record.Relative, err)
 	}
 	if _, err = db.Exec(`UPDATE files SET relative='moved/3.sac' WHERE id=?`, record.ID); err != nil {
@@ -294,6 +297,41 @@ func TestWALReaderDoesNotHoldWriterConnection(t *testing.T) {
 	}
 }
 
+func TestOverviewIncludesLastThirtyBeijingDays(t *testing.T) {
+	dir := t.TempDir()
+	db, err := state.Open(filepath.Join(dir, "manager.db"), schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := wave.NewArchive(db, "field", dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := initFileSummaries(db); err != nil {
+		t.Fatal(err)
+	}
+	today := (time.Now().Unix() + 28800) / 86400
+	for _, age := range []int64{30, 29, 14, 6, 0, -1} {
+		if _, err := db.Exec("INSERT INTO file_days(day,files,bytes) VALUES(?,1,?)", today-age, 100+age); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Server{cfg: config.Server{Direct: &config.Direct{Project: "field"}}, db: db}
+	got, err := s.readOverview(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.trend) != 4 {
+		t.Fatalf("unexpected days: %v", got.trend)
+	}
+	for i, age := range []int64{29, 14, 6, 0} {
+		want := time.Unix((today-age)*86400, 0).UTC().Format("2006-01-02")
+		if got.trend[i]["day"] != want || got.trend[i]["bytes"] != 100+age {
+			t.Fatalf("day %s: %v", want, got.trend[i])
+		}
+	}
+}
+
 func TestRemovedDirectSACDisappearsFromWebCatalogAndTotals(t *testing.T) {
 	dir := t.TempDir()
 	db, err := state.Open(filepath.Join(dir, "manager.db"), schema)
@@ -370,7 +408,10 @@ func TestRemovedDirectSACDisappearsFromWebCatalogAndTotals(t *testing.T) {
 		}
 	}
 	metrics, err := s.readOverview(ctx)
-	if err != nil || metrics.files != 0 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metrics.files != 0 {
 		t.Fatalf("deleted SAC remained in overview: %#v, error=%v", metrics, err)
 	}
 }

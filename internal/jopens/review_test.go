@@ -33,11 +33,20 @@ func TestAbsoluteClockAndComplementaryCoverage(t *testing.T) {
 	a, b := highPacket(start, 1, 0), highPacket(start, 2, 2)
 	pair := append(append([]byte{}, a...), b...)
 	f, err := decode(pair, testID, start, end)
-	if err != nil || len(f) != 2 || missingPoints(f, start, end) != 4 {
-		t.Fatal(err, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual := len(f); actual != 2 {
+		t.Fatalf("len(f): got %#v, want %#v", actual, 2)
+	}
+	if actual := missingPoints(f, start, end); actual != 4 {
+		t.Fatalf("missingPoints(f, start, end): got %#v, want %#v", actual, 4)
 	}
 	solo, err := decode(b, testID, start, end)
-	if err != nil || !solo[0].Start.Equal(f[1].Start) {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !solo[0].Start.Equal(f[1].Start) {
 		t.Fatal(err, solo)
 	}
 	out := newStreamBuffer(2)
@@ -55,8 +64,17 @@ func TestAbsoluteClockAndComplementaryCoverage(t *testing.T) {
 	}))
 	defer srv.Close()
 	frames, err := fetchCovered(t.Context(), srv.URL+"/", testID, start, end)
-	if err != nil || len(frames) != 3 || missingPoints(frames, start, end) != 0 || calls.Load() != 2 {
-		t.Fatal(frames, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual := len(frames); actual != 3 {
+		t.Fatalf("len(frames): got %#v, want %#v", actual, 3)
+	}
+	if actual := missingPoints(frames, start, end); actual != 0 {
+		t.Fatalf("missingPoints(frames, start, end): got %#v, want %#v", actual, 0)
+	}
+	if actual := calls.Load(); actual != 2 {
+		t.Fatalf("calls.Load(): got %#v, want %#v", actual, 2)
 	}
 }
 func TestRebuild4000(t *testing.T) {
@@ -71,8 +89,20 @@ func TestRebuild4000(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err := Rebuild4000(testID, hour, []string{name}, dest)
-	if err != nil || report.Covered != 8 || report.Duplicates != 4 || report.Missing != 14399992 || report.Conflicts != 0 {
-		t.Fatal(report, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Covered != 8 {
+		t.Fatalf("report.Covered: got %#v, want %#v", report.Covered, 8)
+	}
+	if report.Duplicates != 4 {
+		t.Fatalf("report.Duplicates: got %#v, want %#v", report.Duplicates, 4)
+	}
+	if report.Missing != 14399992 {
+		t.Fatalf("report.Missing: got %#v, want %#v", report.Missing, 14399992)
+	}
+	if report.Conflicts != 0 {
+		t.Fatalf("report.Conflicts: got %#v, want %#v", report.Conflicts, 0)
 	}
 	file, err := os.Open(dest)
 	if err != nil {
@@ -80,7 +110,10 @@ func TestRebuild4000(t *testing.T) {
 	}
 	defer file.Close()
 	h, x, err := sac.ReadGrid(file, 57600632, 14400000)
-	if err != nil || !h.Start.Equal(hour) || x[0] != 10 || !math.IsNaN(float64(x[4])) || x[8] != 10 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !h.Start.Equal(hour) || x[0] != 10 || !math.IsNaN(float64(x[4])) || x[8] != 10 {
 		t.Fatal(err, h)
 	}
 	if _, err = Rebuild4000(testID, hour, []string{name}, dest); !os.IsExist(err) {
@@ -271,8 +304,11 @@ func TestBoundedTiming(t *testing.T) {
 				binary.BigEndian.PutUint16(b[56:], 1001)
 			}
 			frames, err := decode(slices.Concat(a, b, c), testID, start, start.Add(5*time.Millisecond))
-			if err != nil || len(frames) != 3 {
-				t.Fatal(err, frames)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if actual := len(frames); actual != 3 {
+				t.Fatalf("len(frames): got %#v, want %#v", actual, 3)
 			}
 			want := time.Millisecond
 			if tc.adjust {
@@ -309,7 +345,13 @@ func TestBoundedTiming(t *testing.T) {
 		}
 	}
 	// A fresh run waits for its own timing evidence after the timeout.
-	if window.drain(emit) != 0 || len(got) != 3 || got[1].Start.Sub(start) != time.Millisecond {
-		t.Fatal(got)
+	if actual := window.drain(emit); actual != 0 {
+		t.Fatalf("window.drain(emit): got %#v, want %#v", actual, 0)
+	}
+	if actual := len(got); actual != 3 {
+		t.Fatalf("len(got): got %#v, want %#v", actual, 3)
+	}
+	if actual := got[1].Start.Sub(start); actual != time.Millisecond {
+		t.Fatalf("got[1].Start.Sub(start): got %#v, want %#v", actual, time.Millisecond)
 	}
 }

@@ -228,26 +228,29 @@ func query(ctx context.Context, db *sql.DB, statement string, args ...any) ([]ma
 func settingsView(pending config.Server) gin.H {
 	settings := pending.Direct
 	return gin.H{
-		"id":                   pending.ID,
-		"listen":               pending.Listen,
-		"database":             pending.Database,
-		"online":               config.DurationText(pending.OnlineFor),
-		"project":              settings.Project,
-		"qos":                  settings.SubscriptionQoS(),
-		"raw_layouts":          settings.RawLayouts,
-		"max_future":           config.DurationText(settings.MaxFuture),
-		"storage":              pending.Storage,
-		"archive_targets":      pending.ArchiveTargets,
-		"archivetime":          config.DurationText(settings.ArchiveLateWindow),
-		"mqtt_max_past":        config.DurationText(settings.MaxPast),
-		"MemoryCache":          pending.FrameCacheMiB,
-		"io_profile":           pending.IOProfile,
-		"archive_mib_s":        pending.ArchiveMiB,
-		"mqtt_queue_mib":       pending.MQTTQueueMiB,
-		"jopens_queue_packets": pending.JOPENSQueue,
-		"mqtt_broker":          settings.MQTT.Broker,
-		"mqtt_username":        settings.MQTT.Username,
-		"topics":               settings.Topics,
+		"id":                      pending.ID,
+		"listen":                  pending.Listen,
+		"database":                pending.Database,
+		"online":                  config.DurationText(pending.OnlineFor),
+		"project":                 settings.Project,
+		"qos":                     settings.SubscriptionQoS(),
+		"raw_layouts":             settings.RawLayouts,
+		"max_future":              config.DurationText(settings.MaxFuture),
+		"storage":                 pending.Storage,
+		"archive_targets":         pending.ArchiveTargets,
+		"archivetime":             config.DurationText(settings.ArchiveLateWindow),
+		"mqtt_max_past":           config.DurationText(settings.MaxPast),
+		"MemoryCache":             pending.FrameCacheMiB,
+		"io_profile":              pending.IOProfile,
+		"archive_mib_s":           pending.ArchiveMiB,
+		"mqtt_queue_mib":          pending.MQTTQueueMiB,
+		"jopens_queue_packets":    pending.JOPENSQueue,
+		"mqtt_broker":             settings.MQTT.Broker,
+		"mqtt_client_id":          settings.MQTT.ClientID,
+		"mqtt_keep_alive_seconds": settings.MQTT.KeepAliveSeconds,
+		"mqtt_reconnect_seconds":  settings.MQTT.ReconnectSeconds,
+		"mqtt_username":           settings.MQTT.Username,
+		"topics":                  settings.Topics,
 	}
 }
 
@@ -260,6 +263,11 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 		}
 		req.Broker = strings.TrimSpace(req.Broker)
 		req.Username = strings.TrimSpace(req.Username)
+		req = req.WithDefaults()
+		if err := req.ValidateSession(); err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
 		saved := s.control.cfg.Direct.MQTT
 		if req.Password == "" && req.Broker == saved.Broker && req.Username == saved.Username {
 			req.Password = saved.Password
@@ -334,6 +342,9 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 			JOPENSQueue       *int                    `json:"jopens_queue_packets"`
 			FrameCacheMiB     *config.FrameCacheMiB   `json:"MemoryCache"`
 			MQTTBroker        *string                 `json:"mqtt_broker"`
+			MQTTClientID      *string                 `json:"mqtt_client_id"`
+			MQTTKeepAlive     *int                    `json:"mqtt_keep_alive_seconds"`
+			MQTTReconnect     *int                    `json:"mqtt_reconnect_seconds"`
 			MQTTUsername      *string                 `json:"mqtt_username"`
 			MQTTPassword      *string                 `json:"mqtt_password"`
 			Topics            *[]string               `json:"topics"`
@@ -375,6 +386,10 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 			return
 		}
 		if request.QoS != nil {
+			if *request.QoS > 1 {
+				c.JSON(400, gin.H{"error": "QoS 只能为 0 或 1"})
+				return
+			}
 			pending.Direct.QoS = request.QoS
 		}
 		if request.RawLayouts != nil {
@@ -448,6 +463,18 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 				return
 			}
 			pending.FrameCacheMiB = *request.FrameCacheMiB
+		}
+		mqttConfig := &pending.Direct.MQTT
+		assign(&mqttConfig.ClientID, request.MQTTClientID)
+		if request.MQTTKeepAlive != nil {
+			mqttConfig.KeepAliveSeconds = *request.MQTTKeepAlive
+		}
+		if request.MQTTReconnect != nil {
+			mqttConfig.ReconnectSeconds = *request.MQTTReconnect
+		}
+		if err := mqttConfig.ValidateSession(); err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
 		}
 		if request.MQTTBroker != nil {
 			brokerAddress := strings.TrimSpace(*request.MQTTBroker)

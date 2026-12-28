@@ -368,7 +368,10 @@ func TestMultipleArchiveTargetsBufferAndReadFiles(t *testing.T) {
 			}
 			data, err := io.ReadAll(file)
 			file.Close()
-			if err != nil || !bytes.Equal(data, payload) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(data, payload) {
 				t.Fatalf("entry %d bytes=%d error=%v", i, len(data), err)
 			}
 		}

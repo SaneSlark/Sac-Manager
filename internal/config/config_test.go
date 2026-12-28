@@ -15,9 +15,19 @@ func TestDurationText(t *testing.T) {
 		24 * time.Hour: "24h", 720 * time.Hour: "720h", 5 * time.Minute: "5m",
 		1500 * time.Millisecond: "1.5s", time.Nanosecond: "0.000000001s",
 	} {
-		if got := DurationText(d); got != want {
-			t.Errorf("got %q, want %q", got, want)
-		}
+		t.Run(want, func(t *testing.T) {
+			got := DurationText(d)
+			if got != want {
+				t.Fatalf("serialized duration: got %#v, want %#v", got, want)
+			}
+			parsed, err := time.ParseDuration(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parsed != d {
+				t.Fatalf("round trip: got %#v, want %#v", parsed, d)
+			}
+		})
 	}
 }
 
@@ -32,7 +42,10 @@ func TestInitialStorageSettings(t *testing.T) {
 			t.Fatalf("unexpected storage defaults for docker=%t", docker)
 		}
 		raw, err := os.ReadFile(path)
-		if err != nil || !strings.Contains(string(raw), "MemoryCache: 1024") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), "MemoryCache: 1024") {
 			t.Fatalf("unexpected YAML storage keys for docker=%t: %v", docker, err)
 		}
 		for _, field := range []string{"online: 1m", "archivetime: 24h", "max_past: 720h", "max_future: 5m"} {
@@ -43,7 +56,10 @@ func TestInitialStorageSettings(t *testing.T) {
 		cfg.Direct.ArchiveLateWindow = 90 * time.Minute
 		cfg.Direct.MaxFuture = 90 * time.Second
 		saved, err := RenderSettings(cfg)
-		if err != nil || !strings.Contains(string(saved), "archivetime: 90m\n") || !strings.Contains(string(saved), "max_future: 90s\n") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(saved), "archivetime: 90m\n") || !strings.Contains(string(saved), "max_future: 90s\n") {
 			t.Fatalf("single-unit save failed: %v", err)
 		}
 	}
@@ -170,7 +186,7 @@ direct:
 		t.Fatal(err)
 	}
 	cfg.Storage = filepath.Join(dir, "new-storage")
-	cfg.Direct.MQTT = MQTT{Broker: "tcp://broker.example:1885", Username: "new-user", Password: "new-password"}
+	cfg.Direct.MQTT = MQTT{Broker: "tls://broker.example:8883", Username: "new-user", Password: "new-password", ClientID: "collector-01", KeepAliveSeconds: 45, ReconnectSeconds: 7}
 	cfg.Direct.Topics = []string{"+/+/+/U", "AA/+/+/U"}
 	if err := SaveSystemSettings(cfg); err != nil {
 		t.Fatal(err)
@@ -209,7 +225,10 @@ func TestIOProfileSettings(t *testing.T) {
 			t.Fatal(err)
 		}
 		saved, err := LoadServer(path)
-		if err != nil || saved.IOProfile != profile || saved.ArchiveMiB != 20 {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.IOProfile != profile || saved.ArchiveMiB != 20 {
 			t.Fatalf("profile %q rate %d err %v", saved.IOProfile, saved.ArchiveMiB, err)
 		}
 	}

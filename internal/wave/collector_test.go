@@ -78,7 +78,10 @@ func TestCollectorAcknowledgesDurablePacketAndWritesDirectSAC(t *testing.T) {
 	}
 	header, err := sac.ReadPrefix(file, info.Size())
 	file.Close()
-	if err != nil || header.Points != 384 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if header.Points != 384 {
 		t.Fatalf("direct SAC points=%d, error=%v", header.Points, err)
 	}
 	if _, err := os.Stat(filepath.Join(storage, ".wave-stage", ".incoming")); !errors.Is(err, os.ErrNotExist) {
@@ -548,7 +551,10 @@ func TestMinuteReportLogging(t *testing.T) {
 	c.persistReport(r)
 	var empty int
 	err = db.QueryRow("SELECT empty_payload FROM wave_ingest_station_stats WHERE minute=? AND station=?", r.stats.Minute, "AA/F00A/180101AB").Scan(&empty)
-	if err != nil || empty != 1 || strings.Contains(out.String(), "180101AB") || !strings.Contains(out.String(), "180101AC(invalid=1)") {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty != 1 || strings.Contains(out.String(), "180101AB") || !strings.Contains(out.String(), "180101AC(invalid=1)") {
 		t.Fatalf("empty=%d err=%v log=%q", empty, err, out.String())
 	}
 	c.noteDrop(station, "empty")

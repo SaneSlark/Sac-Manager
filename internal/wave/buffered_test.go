@@ -104,12 +104,15 @@ func TestBufferedMultiStationCommit(t *testing.T) {
 	for i := range 404 {
 		name := archiveName(Key{hour.Unix(), fmt.Sprintf("jopens/GU/00:B%04d", i), "EHZ", 1})
 		raw, err := root.ReadFile(name)
-		if err != nil || len(raw) != 632+12 {
-			t.Fatal(name, len(raw), err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if actual := len(raw); actual != 632+12 {
+			t.Fatalf("len(raw): got %#v, want %#v", actual, 632+12)
 		}
 		for j := range 3 {
-			if little.Uint32(raw[632+j*4:]) != math.Float32bits(float32(i+j)) {
-				t.Fatal(name, j)
+			if actual := little.Uint32(raw[632+j*4:]); actual != math.Float32bits(float32(i+j)) {
+				t.Fatalf("little.Uint32(raw[632+j*4:]): got %#v, want %#v", actual, math.Float32bits(float32(i+j)))
 			}
 		}
 	}

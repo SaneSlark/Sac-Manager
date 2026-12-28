@@ -34877,7 +34877,7 @@ function toCSSVendorPrefix(styleVendor, styleProp) {
   styleVendor = idx === -1 ? styleProp : "-" + styleVendor.slice(0, idx) + "-" + styleProp;
   return styleVendor.toLowerCase();
 }
-function getComputedStyle(el, style) {
+function getComputedStyle$1(el, style) {
   var stl = el.currentStyle || document.defaultView && document.defaultView.getComputedStyle(el);
   return stl ? stl[style] : null;
 }
@@ -35058,7 +35058,7 @@ var TooltipHTMLContent = (
     TooltipHTMLContent2.prototype.update = function(tooltipModel) {
       if (!this._container) {
         var container = this._api.getDom();
-        var position = getComputedStyle(container, "position");
+        var position = getComputedStyle$1(container, "position");
         var domStyle = container.style;
         if (domStyle.position !== "absolute" && position !== "absolute") {
           domStyle.position = "relative";
@@ -37018,6 +37018,7 @@ const detailedClock = new Intl.DateTimeFormat("zh-CN", {
 });
 function createWaveChart(box) {
   const chart = init(box);
+  const accent = getComputedStyle(box).getPropertyValue("--accent").trim();
   return {
     resize: () => chart.resize(),
     dispose: () => chart.dispose(),
@@ -37105,8 +37106,8 @@ function createWaveChart(box) {
           clip: true,
           showSymbol: false,
           connectNulls: false,
-          lineStyle: { color: "#506ec6", width: 1.2 },
-          itemStyle: { color: "#506ec6" },
+          lineStyle: { color: accent, width: 1.2 },
+          itemStyle: { color: accent },
           emphasis: { disabled: true }
         });
         const missingPercent = 100 * trace.missing_samples / header.points;

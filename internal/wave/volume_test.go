@@ -36,7 +36,10 @@ func TestArchiveVolumeBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	expected, err := recordedVolume(ctx, db, target)
-	if err != nil || expected == "" {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expected == "" {
 		t.Fatal(err)
 	}
 	if err := os.Remove(target); err != nil {

@@ -38,8 +38,17 @@ func TestCountedHour(t *testing.T) {
 			w.accept(p, f, emit)
 			sent += int64(n)
 		}
-		if len(w.pending) != 0 || w.clock.next != sent || seen != sent || inHour != int64(rate)*3600 {
-			t.Fatal(rate, w.clock.next, sent, seen, inHour)
+		if actual := len(w.pending); actual != 0 {
+			t.Fatalf("len(w.pending): got %#v, want %#v", actual, 0)
+		}
+		if w.clock.next != sent {
+			t.Fatalf("w.clock.next: got %#v, want %#v", w.clock.next, sent)
+		}
+		if seen != sent {
+			t.Fatalf("seen: got %#v, want %#v", seen, sent)
+		}
+		if inHour != int64(rate)*3600 {
+			t.Fatalf("inHour: got %#v, want %#v", inHour, int64(rate)*3600)
 		}
 	}
 }
@@ -61,12 +70,12 @@ func TestCountedArchiveBoundaries(t *testing.T) {
 			w.accept(p, wave.Frame{Rate: 4000, Start: ts, Samples: make([]int32, n)}, emit)
 		}
 		w.drain(emit)
-		if len(got) != len(offsets) {
-			t.Fatal(got)
+		if actual := len(got); actual != len(offsets) {
+			t.Fatalf("len(got): got %#v, want %#v", actual, len(offsets))
 		}
 		for i, offset := range offsets {
-			if got[i] != i*400+offset {
-				t.Fatal(offsets, got)
+			if actual := got[i]; actual != i*400+offset {
+				t.Fatalf("got[i]: got %#v, want %#v", actual, i*400+offset)
 			}
 		}
 	}
@@ -81,7 +90,7 @@ func TestCountBeyondInt32(t *testing.T) {
 		}
 	})
 	if c.next != 1<<32+10 {
-		t.Fatal(c.next)
+		t.Fatalf("c.next: got %#v, want %#v", c.next, 1<<32+10)
 	}
 }
 
@@ -140,14 +149,20 @@ func TestSteimContinuityEvidence(t *testing.T) {
 	for _, d0 := range []int{0, 10, 3, -5} {
 		b[76] = byte(d0)
 		f, p, _, err := timedRecord(b, testID)
-		if err != nil || p.hasPrevious != (d0 != 0 && d0 != 10) || p.hasPrevious && p.previous != int32(10-d0) || f.Samples[0] != 10 {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.hasPrevious != (d0 != 0 && d0 != 10) || p.hasPrevious && p.previous != int32(10-d0) || f.Samples[0] != 10 {
 			t.Fatal(err, p)
 		}
 	}
 	binary.BigEndian.PutUint16(b[56:], 1001)
 	b[51] = 56
 	_, p, _, err := timedRecord(b, testID)
-	if err != nil || p.coarse {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.coarse {
 		t.Fatal("precise start not preserved")
 	}
 }

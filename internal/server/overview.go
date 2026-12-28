@@ -204,12 +204,12 @@ func (s *Server) readOverview(ctx context.Context) (*archiveOverview, error) {
 		return nil, err
 	}
 	trend, err := query(ctx, s.readDB(), `SELECT strftime('%Y-%m-%d',day*86400,'unixepoch') AS day,bytes
-		FROM file_days WHERE day BETWEEN ? AND ? ORDER BY day`, today-6, today)
+		FROM file_days WHERE day BETWEEN ? AND ? ORDER BY day`, today-29, today)
 	if err != nil {
 		return nil, err
 	}
 	snapshot.trend = trend
-	snapshot.updated = time.Now()
+	snapshot.updated = now
 	return snapshot, nil
 }
 

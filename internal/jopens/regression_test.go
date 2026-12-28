@@ -37,7 +37,10 @@ func TestStreamTimeoutFlushesAlignmentWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	w, err := m.store.InspectJOPENS(t.Context(), testID, start, start.Add(time.Second), false, false)
-	if err != nil || w.Expected != 4000 || w.Missing != 3996 || m.Status().Stream.Added != 4 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Expected != 4000 || w.Missing != 3996 || m.Status().Stream.Added != 4 {
 		t.Fatalf("timeout lost the buffered packet: %+v, %v", w, err)
 	}
 }
@@ -62,17 +65,59 @@ func TestMixedRateBackfill(t *testing.T) {
 	defer srv.Close()
 	opts := fillOptions{}
 	_, report, missing, err := m.fill(ctx, srv.URL+"/", testID, start, end, -1, &opts)
-	if err != nil || calls.Load() != 2 || report.Added != 1 || report.Skipped != 0 || report.Conflicts != 0 || report.Duplicates != 0 || missing != 0 || opts.expected != 6 || opts.before != 5 || opts.after != 6 {
-		t.Fatal(err, calls.Load(), report, missing, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual := calls.Load(); actual != 2 {
+		t.Fatalf("calls.Load(): got %#v, want %#v", actual, 2)
+	}
+	if report.Added != 1 {
+		t.Fatalf("report.Added: got %#v, want %#v", report.Added, 1)
+	}
+	if report.Skipped != 0 {
+		t.Fatalf("report.Skipped: got %#v, want %#v", report.Skipped, 0)
+	}
+	if report.Conflicts != 0 {
+		t.Fatalf("report.Conflicts: got %#v, want %#v", report.Conflicts, 0)
+	}
+	if report.Duplicates != 0 {
+		t.Fatalf("report.Duplicates: got %#v, want %#v", report.Duplicates, 0)
+	}
+	if missing != 0 {
+		t.Fatalf("missing: got %#v, want %#v", missing, 0)
+	}
+	if opts.expected != 6 {
+		t.Fatalf("opts.expected: got %#v, want %#v", opts.expected, 6)
+	}
+	if opts.before != 5 {
+		t.Fatalf("opts.before: got %#v, want %#v", opts.before, 5)
+	}
+	if opts.after != 6 {
+		t.Fatalf("opts.after: got %#v, want %#v", opts.after, 6)
 	}
 	_, report, missing, err = m.fill(ctx, srv.URL+"/", testID, start, end, -1)
-	if err != nil || calls.Load() != 2 || report.Skipped != 1 || missing != 0 {
-		t.Fatal(err, report, missing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual := calls.Load(); actual != 2 {
+		t.Fatalf("calls.Load(): got %#v, want %#v", actual, 2)
+	}
+	if report.Skipped != 1 {
+		t.Fatalf("report.Skipped: got %#v, want %#v", report.Skipped, 1)
+	}
+	if missing != 0 {
+		t.Fatalf("missing: got %#v, want %#v", missing, 0)
 	}
 	// The next two seconds are missing at both rates. AWS only has 1 Hz.
 	_, report, missing, err = m.fill(ctx, srv.URL+"/", testID, end, end.Add(2*time.Second), 0)
-	if err != nil || report.Added != 2 || missing != 4 {
-		t.Fatal(err, report, missing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Added != 2 {
+		t.Fatalf("report.Added: got %#v, want %#v", report.Added, 2)
+	}
+	if missing != 4 {
+		t.Fatalf("missing: got %#v, want %#v", missing, 4)
 	}
 }
 
@@ -93,8 +138,17 @@ func TestHistoryRetryCheckpoint(t *testing.T) {
 	}
 	m.workers.Wait()
 	_, p, err := m.loadJob()
-	if err != nil || p.Failed != 2 || p.DoneSeconds != 6 || p.Added != 4 {
-		t.Fatal(err, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Failed != 2 {
+		t.Fatalf("p.Failed: got %#v, want %#v", p.Failed, 2)
+	}
+	if p.DoneSeconds != 6 {
+		t.Fatalf("p.DoneSeconds: got %#v, want %#v", p.DoneSeconds, 6)
+	}
+	if p.Added != 4 {
+		t.Fatalf("p.Added: got %#v, want %#v", p.Added, 4)
 	}
 	if err = m.ResumeHistory(); err != nil {
 		t.Fatal(err)
@@ -140,8 +194,11 @@ func TestRetryAutoFiltersBeforeLimit(t *testing.T) {
 	if err := m.db.QueryRow("SELECT count(*) FROM jopens_gaps WHERE channel=? AND attempts=1", shared).Scan(&blocked); err != nil {
 		t.Fatal(err)
 	}
-	if calls.Load() != 1 || blocked != 16 {
-		t.Fatal(calls.Load(), blocked)
+	if actual := calls.Load(); actual != 1 {
+		t.Fatalf("calls.Load(): got %#v, want %#v", actual, 1)
+	}
+	if blocked != 16 {
+		t.Fatalf("blocked: got %#v, want %#v", blocked, 16)
 	}
 }
 
@@ -151,8 +208,14 @@ func TestMiniSEEDDay366(t *testing.T) {
 		binary.BigEndian.PutUint16(b[22:], 366)
 		f, _, err := record(b, testID)
 		if year == 2024 {
-			if err != nil || f.Start.Year() != year || f.Start.YearDay() != 366 {
-				t.Fatal(f.Start, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if actual := f.Start.Year(); actual != year {
+				t.Fatalf("f.Start.Year(): got %#v, want %#v", actual, year)
+			}
+			if actual := f.Start.YearDay(); actual != 366 {
+				t.Fatalf("f.Start.YearDay(): got %#v, want %#v", actual, 366)
 			}
 		} else if err == nil {
 			t.Fatalf("accepted day 366 of %d as %v", year, f.Start)

@@ -29,7 +29,7 @@ func TestJOPENSNamesAndBackfill(t *testing.T) {
 	key := Key{hour.Unix(), "jopens/" + station.identity(), "EHZ", 1}
 	name := archiveName(key)
 	if name != "2026-12-12/12/20261212.120000_B0061_EHZ_1Hz_3600.sac" {
-		t.Fatal(name)
+		t.Fatalf("name: got %#v, want %#v", name, "2026-12-12/12/20261212.120000_B0061_EHZ_1Hz_3600.sac")
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -45,8 +45,11 @@ func TestJOPENSNamesAndBackfill(t *testing.T) {
 	checkCount := func(want int64) {
 		t.Helper()
 		counts, err := c.JOPENSFileCounts(ctx)
-		if err != nil || counts["GU.B0061.00.EHZ"] != want {
-			t.Fatal(counts, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if actual := counts["GU.B0061.00.EHZ"]; actual != want {
+			t.Fatalf("%s: got %#v, want %#v", "counts[\"GU.B0061.00.EHZ\"]", actual, want)
 		}
 	}
 	write(0, 17)
@@ -74,8 +77,11 @@ func TestJOPENSNamesAndBackfill(t *testing.T) {
 	if err = db.QueryRow("SELECT relative,id FROM files").Scan(&indexed, &id); err != nil {
 		t.Fatal(err)
 	}
-	if indexed != directNameWithMissing(name, 3597) || id != a.directPathID(directBase(key)) {
-		t.Fatal(indexed, id)
+	if indexed != directNameWithMissing(name, 3597) {
+		t.Fatalf("indexed: got %#v, want %#v", indexed, directNameWithMissing(name, 3597))
+	}
+	if id != a.directPathID(directBase(key)) {
+		t.Fatalf("id: got %#v, want %#v", id, a.directPathID(directBase(key)))
 	}
 	f, err := root.Open(indexed)
 	if err != nil {
@@ -83,7 +89,10 @@ func TestJOPENSNamesAndBackfill(t *testing.T) {
 	}
 	defer f.Close()
 	h, values, err := sac.ReadGrid(f, 632+3600*4, 3600)
-	if err != nil || h.Station != "B0061" || values[0] != 17 || values[1] != 21 || values[2] != 33 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Station != "B0061" || values[0] != 17 || values[1] != 21 || values[2] != 33 {
 		t.Fatal("lost samples", h, err)
 	}
 	checkCount(1)
@@ -97,7 +106,10 @@ func TestJOPENSNamesAndBackfill(t *testing.T) {
 	}
 	checkCount(0)
 	missingFile, err := c.JOPENSHour(ctx, hour.Unix(), ids[:1])
-	if err != nil || len(missingFile.Absent) != 1 || missingFile.Expected != 0 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(missingFile.Absent) != 1 || missingFile.Expected != 0 {
 		t.Fatal("removed file still verified", missingFile, err)
 	}
 }
@@ -148,7 +160,10 @@ func TestJOPENSContinuousWriteAndCompleteArchive(t *testing.T) {
 		t.Fatal(r)
 	}
 	after, err := os.ReadFile(original)
-	if err != nil || len(after) != len(before)+4 || !bytes.Equal(before[632:], after[632:len(before)]) {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before)+4 || !bytes.Equal(before[632:], after[632:len(before)]) {
 		t.Fatal("original modified", err)
 	}
 	// Use another hour to exercise verified complete NAS skip without
@@ -164,8 +179,11 @@ func TestJOPENSContinuousWriteAndCompleteArchive(t *testing.T) {
 	}
 	dest := t.TempDir()
 	n, _, err := c.ArchiveTo(ctx, "nas", dest, 0, 1, 1<<30)
-	if err != nil || n != 1 {
-		t.Fatal(n, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("n: got %#v, want %#v", n, 1)
 	}
 	counts, e := c.JOPENSFileCounts(ctx)
 	if e != nil || counts["GU.B3001.00.EHE"] != 1 {

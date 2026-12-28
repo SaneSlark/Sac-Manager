@@ -79,7 +79,10 @@ func TestReclaimWALReleasesWriterWhileReaderKeepsSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path + "-wal")
-	if err != nil || info.Size() != 0 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 0 {
 		t.Fatalf("WAL was not truncated: %v, error=%v", info, err)
 	}
 }

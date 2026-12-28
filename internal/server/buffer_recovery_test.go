@@ -108,8 +108,11 @@ func TestBufferRecoveryThroughAdmin(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := call("PUT", api, pass, req, 200)
-	if result["resumed"] != true || result["removed"] != float64(2) {
-		t.Fatal(result)
+	if actual := result["resumed"]; actual != true {
+		t.Fatalf("%s: got %#v, want %#v", "result[\"resumed\"]", actual, true)
+	}
+	if actual := result["removed"]; actual != float64(2) {
+		t.Fatalf("removed: got %#v, want %#v", actual, float64(2))
 	}
 	call("GET", "/healthz", "", nil, 200)
 	current := ctl.current.server

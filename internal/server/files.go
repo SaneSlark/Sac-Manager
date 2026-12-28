@@ -26,6 +26,7 @@ import (
 
 func (s *Server) fileRoutes(api *gin.RouterGroup) {
 	api.GET("/files", s.listFiles)
+	api.GET("/files/directory", s.listSACDirectory)
 	api.POST("/files/batch-download", s.downloadFiles)
 	api.GET("/files/:id/download", func(c *gin.Context) {
 		f, name, ok := s.openFile(c, c.Param("id"), false)

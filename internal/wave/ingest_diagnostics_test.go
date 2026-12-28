@@ -101,17 +101,27 @@ func TestFrameCoverageDistinguishesReceiveFromDecodeAndWrite(t *testing.T) {
 	key := Key{hour.Unix(), station.identity(), "EHZ", 250}
 	gap := liveGap{key: key, from: index, to: index + 384}
 	if actual := history.coverage(gap); actual != [4]int{384, 0, 0, 0} {
-		t.Fatalf("coverage after rejected admission = %v", actual)
+		t.Fatalf("rejected: got %#v, want %#v", actual, [4]int{384, 0, 0, 0})
 	}
 	d.notePacket(topic, raw24Packet(start), true)
 	history.addWire(<-d.wireFrames)
+	if actual := history.coverage(gap); actual != [4]int{384, 384, 0, 0} {
+		t.Fatalf("admitted retry: got %#v, want %#v", actual, [4]int{384, 384, 0, 0})
+	}
 	frame := Frame{Station: station, Channel: key.Channel, Start: start, Rate: key.Rate, Samples: make([]int32, 384)}
 	d.noteDecoded([]Frame{frame})
 	history.add(<-d.frameSpans)
-	d.noteWrite(key, index+192, index+384)
-	history.add(<-d.frameSpans)
-	if actual := history.coverage(gap); actual != [4]int{384, 384, 384, 192} {
-		t.Fatalf("coverage after duplicate admission and partial write = %v", actual)
+	if actual := history.coverage(gap); actual != [4]int{384, 384, 384, 0} {
+		t.Fatalf("decoded: got %#v, want %#v", actual, [4]int{384, 384, 384, 0})
+	}
+	for _, step := range []struct{ from, to, written int }{
+		{192, 384, 192}, {192, 384, 192}, {96, 288, 288}, {0, 96, 384},
+	} {
+		d.noteWrite(key, index+step.from, index+step.to)
+		history.add(<-d.frameSpans)
+		if actual := history.coverage(gap); actual != [4]int{384, 384, 384, step.written} {
+			t.Fatalf("unique written samples: got %#v, want %#v", actual, [4]int{384, 384, 384, step.written})
+		}
 	}
 }
 
