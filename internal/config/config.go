@@ -52,11 +52,13 @@ func (m MQTT) ValidateSession() error {
 	return nil
 }
 
-func (m MQTT) SessionID(serverID string) string {
+const DefaultMQTTClientID = "SacManager"
+
+func (m MQTT) SessionID() string {
 	if m.ClientID != "" {
 		return m.ClientID
 	}
-	return "sac-direct-" + serverID
+	return DefaultMQTTClientID
 }
 
 // ValidMQTTBroker accepts the same shorthand as Paho AddBroker.

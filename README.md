@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml/badge.svg)](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml)
 
-[下载 v1.2.2](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.2) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
+[下载 v1.2.3](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.3) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
 
 SacManager 通过 MQTT 和 JOPENS SSS 实时采集地动仪波形，按样本时间、台站、分量和采样率生成每小时的 SAC 文件。缺失采样点用 NaN 标记，迟到样本可回填。JOPENS 还支持通过 AWS 补采历史波形。
 
@@ -57,8 +57,8 @@ YAML 中的相对路径以**配置文件所在目录**为基准解析；`archive
 
 | 组件 | 要求 |
 | --- | --- |
-| Go | 1.26 或更新（以 `go.mod` 为准；Docker 构建镜像使用 1.27） |
-| Node.js | 22.12 或更新（仅构建前端；CI 使用 24） |
+| Go | 1.27.5（以 `go.mod` 为准） |
+| Node.js | 22.12 或更新（仅构建前端；CI 使用 26.15.1） |
 | 数据库 | 无外部依赖，使用内置 `modernc.org/sqlite` |
 | MQTT Broker | 支持 MQTT 3.1.1/5.0 与持久会话，例如 EMQX、Mosquitto |
 
@@ -191,7 +191,7 @@ Compose 将 `./configs` 以可写方式挂载到 `/config`（管理台保存设�
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `id` | string | `center` | 实例标识，默认用于生成 MQTT 客户端 ID `sac-direct-<id>` |
+| `id` | string | `center` | 服务实例标识 |
 | `listen` | string | `127.0.0.1:8080` | 管理台与 API 监听地址 |
 | `database` | string | 必填 | SQLite 文件路径，例如 `../data/manager.db` |
 | `storage` | string | 必填 | 本地 SAC 缓冲目录 |
@@ -217,7 +217,7 @@ Compose 将 `./configs` 以可写方式挂载到 `/config`（管理台保存设�
 | `max_past` | duration | `720h`（30 天） | 允许的最大时间落后，最小 1 小时 |
 | `max_future` | duration | `5m` | 允许的最大时间超前，不能为负值 |
 | `mqtt.broker` | string | 空时暂停 | 例如 `tcp://192.168.1.119:1885` |
-| `mqtt.client_id` | string | 空时使用 `sac-direct-<id>` | 同一 Broker 上需唯一，最多 128 字节 |
+| `mqtt.client_id` | string | 空时使用 `SacManager` | 同一 Broker 上需唯一，最多 128 字节 |
 | `mqtt.keep_alive_seconds` | int | `30` | MQTT 心跳间隔，1–65535 秒 |
 | `mqtt.reconnect_seconds` | int | `3` | 首次连接失败及订阅失败后的重试间隔，也是断线重连退避的上限，1–300 秒 |
 | `mqtt.username` | string | 启用 MQTT 时必填 | MQTT 用户名 |
@@ -300,7 +300,7 @@ MQTT MiniSEED 分量码固定按协议解码，0 对应 EHZ，1 对应 EHN，2 �
 
 - 主题格式为 `网络号/台站组/设备号/U`，前三段为十六进制，长度上限分别为 2、4、8 个字符，大小写不敏感。
 - 默认订阅 `+/+/+/U`，只处理上述四段式主题。
-- 默认客户端 ID 为 `sac-direct-<id>`，也可单独指定。持久会话按客户端 ID 区分，沿用同一 ID 重连时，Broker 会重投未确认的 QoS 1 消息。更换 ID 后不会继承旧会话。
+- 默认客户端 ID 为 `SacManager`，也可单独指定。持久会话按客户端 ID 区分，沿用同一 ID 重连时，Broker 会重投未确认的 QoS 1 消息。更换 ID 后不会继承旧会话。
 - `direct.qos` 只影响订阅请求。若发布端使用 QoS 0，Broker 不会重传，可靠性由本服务的落盘行为保证。
 
 ### 解码与校验
@@ -358,14 +358,15 @@ MQTT 与 JOPENS 实时流各自维护接收队列和内存待写区。各批按�
 
 正常停机会排空待写批次。异常退出或掉电时，尚未落盘的 QoS 0 数据可能丢失。低频写入的风险窗口约为 30 秒，队列积压或磁盘阻塞时可能更长。QoS 1 在文件同步及元数据提交后确认。
 
-**填入低频写入配置** 会同时修改以下设置，保存前可以逐项调整。
+**本地采集** 和 **归档设置** 分开保存。点击 **默认参数** 会在本地采集表单中填入以下值，保留本地缓冲路径和归档设置。核对后点击 **保存采集设置** 生效。
 
 | 设置 | 填入后的值 |
 | --- | --- |
-| 磁盘写入模式 | 低频写入 |
-| 波形缓存容量 | 至少 2048 MiB |
-| MQTT 接收队列 | 至少 256 MiB |
-| 归档总限速 | 20 MiB/s，保留已有的更低正数限速 |
+| 磁盘写入模式 | 实时优先 |
+| 波形缓存容量 | 1024 MiB |
+| MQTT 接收队列 | 128 MiB |
+| JOPENS 接收队列 | 4096 包 |
+| MQTT 迟到接收时限 | 720h |
 
 只想改变写入频率时，直接选择下拉框中的档位即可。两路待写区、原始报文、回查索引和接收队列分别占用内存，估算总内存时需分别计入。
 
@@ -415,7 +416,7 @@ direct:
 
 ### 波形预览
 
-在波形预览中输入设备标定系数（每 1 mV 对应的 count 数），纵轴和悬浮读数按 `mV = count / 标定系数` 换算。未填写有效系数时显示 count。系数仅用于本次预览，多文件对比时请选择标定系数相同的设备。归一化和幅值倍数只调整显示范围，原始采样值和 SAC 文件保持不变。
+波形预览和多文件对比直接使用后台返回的采样值，纵轴和悬浮读数的单位为 count。归一化和幅值倍数只调整显示范围，原始采样值和 SAC 文件保持不变。
 
 ### 采集健康
 
@@ -596,6 +597,7 @@ go run ./service/cmd/jopens-rebuild -channel GU.B3001.00.EHE -hour "2026-12-01 0
 | PUT | `/api/settings/mqtt-test` | 传入 `broker`、`username`、`password` 测试连接与认证，成功返回 204 |
 | PUT | `/api/settings` | 保存并在线应用设置，成功返回 `restart_required: false` |
 | GET | `/api/files` | 检索 SAC，见下表 |
+| GET | `/api/files/directory` | 按相对目录 `path` 和归档编号 `target` 浏览，默认本地根目录。带 `details=1` 时返回文件名、大小、修改时间和可用于下载或波形预览的 ID |
 | GET | `/api/files/:id/download` | 下载 SAC |
 | POST | `/api/files/batch-download` | 按文件 ID 列表打包下载 ZIP，原文件合计最多 512 MiB |
 | GET | `/api/files/:id/waveform` | 波形 JSON，可选 `interval_ms`、`sampling=decimate\|extrema` |
@@ -608,7 +610,12 @@ go run ./service/cmd/jopens-rebuild -channel GU.B3001.00.EHE -hour "2026-12-01 0
 | `q` | 空 | 按文件名或台站搜索 |
 | `project` | 空 | 按项目过滤 |
 | `limit` | `50` | 1–1000 |
-| `cursor` | 空 | 上一页响应中的 `next_cursor` |
+| `sort` | `start` | 排序字段，可选 `name`、`project`、`station`、`channel`、`sample_rate_hz`、`start`、`points`、`recorded_points`、`missing`、`size` |
+| `order` | `desc` | 升序 `asc` 或降序 `desc` |
+| `offset` | `0` | 跳过筛选后的前 N 条记录，非零时不可与 `cursor` 同用 |
+| `cursor` | 空 | 上一页响应中的 `next_cursor`，仅适用于默认时间降序 |
+
+文件检索与目录索引都可以点击表头切换升降序。勾选的文件集中置顶，此时点击表头只排序勾选项，清空选择后恢复原排序。检索先对全部匹配结果排序，再分页。勾选时使用 `POST /api/files/query`，沿用以上查询参数并用 `offset` 分页，请求体示例为 `{"ids":["文件ID"],"order":{"key":"name","descending":false}}`。
 
 示例：
 
@@ -653,18 +660,18 @@ sudo systemctl enable --now SacManager
 
 在 GitHub Actions 中运行 `SacManager` 工作流并填写 `vX.Y.Z`。测试和构建通过后，工作流会创建 GitHub Release 及对应标签。附件包含 Windows amd64、Linux amd64、Linux arm64 二进制、Linux amd64 Docker 镜像和 SHA-256 校验文件。同一个 Docker 镜像会发布到 GitHub Packages，最新正式发行版也会更新镜像的 `latest` 标签。
 
-从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.2.2`。
+从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.2.3`。
 
 ```sh
-docker pull ghcr.io/saneslark/sac-manager:v1.2.2
-SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.2.2 docker compose up -d --no-build
+docker pull ghcr.io/saneslark/sac-manager:v1.2.3
+SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.2.3 docker compose up -d --no-build
 ```
 
 也可以下载 Release 附件，导入镜像后启动。
 
 ```sh
 docker load -i SacManager-docker-linux-amd64.tar.gz
-SAC_IMAGE=sacmanager:v1.2.2 docker compose up -d --no-build
+SAC_IMAGE=sacmanager:v1.2.3 docker compose up -d --no-build
 ```
 
 ```sh
@@ -695,6 +702,7 @@ make release
 - 每个位置独立转存，空间不足或不可访问时文件保留在本地并等待重试。
 - 服务启动或归档位置配置切换后立即检查。每轮结束后间隔一小时再检查；有积压时，同一轮内分批转存并在写入前核对可用空间。
 - 复制后校验 SHA-256，写入位置索引，再清理本地副本；文件 ID 保持不变，下载与波形预览不受影响。
+- 清理本地副本后，自动移除已空的小时目录和日期目录。保留本地磁盘根目录及所有非空目录，收到迟到数据时会按需重建目录。
 - 新转存的文件沿用它在本地缓冲目录下的相对路径。常规 SAC 文件的路径为 `YYYY-MM-DD/HH/原文件名.sac`，日期和小时使用北京时间。目标已有同名文件时，内容一致可复用，内容不一致会保留本地副本并报告冲突。已有归档仍使用原索引路径。
 - 首次配置前请创建归档目录，确认 NAS 已挂载且服务账号可读写。首次绑定会将当前存储身份写入本地 SQLite 的 `sac_archive_volumes` 表。新目录无需标识文件。
 - Windows 使用卷 GUID 和序列号，网络共享使用解析后的 UNC 路径。Linux 使用挂载点、挂载根目录及文件系统 UUID，在容器内无法读取 UUID 时使用文件系统 ID。NFS 和 SMB 使用挂载源及共享路径。Docker 应将归档存储单独挂载到容器内固定路径，并保留本地数据库。
@@ -704,7 +712,8 @@ make release
 
 ### 索引与日志
 
-- 打开 **SAC 文件 → 目录索引**，选择本地缓冲目录或已配置的归档位置，逐层查看子目录和 SAC 文件名。计数和筛选只针对当前目录，不受文件列表日期范围限制。点击 **刷新** 重新读取磁盘。尚未入库或仍在写入的文件也可能显示，预览和下载仍通过文件列表操作。
+- 打开 **SAC 文件 → 目录索引**，选择本地磁盘或已配置的归档位置。点击目录名进入，点击路径返回上级，点击文件名查看波形。点击列标题切换升序和降序。未勾选时按整列排序，子目录排在前面。勾选的文件自动集中到当前目录列表顶部，此时点击列标题只对勾选的文件排序，其余条目保持原有相对顺序。清空选择后恢复整列排序。
+- 可直接下载单个文件，也可勾选多个文件对比波形或打包下载。点击 **刷新** 重新读取磁盘。目录中尚未入库的 SAC 文件也可以操作，正在写入或不完整的文件可能暂时无法预览。
 
 - Web 文件列表、下载和波形预览读取数据库旁的 `<database>.bolt` 轻量索引（例如 `manager.db.bolt`），索引由 SQLite 变更异步更新。
 - SQLite WAL 低于 16 MiB 时按写入模式每 8、10 或 30 秒尝试被动检查点，达到 16 MiB 时恢复 8 秒间隔，达到 32 MiB 时尝试截断；达到 128 MiB 且回收受阻时输出告警。
@@ -761,7 +770,7 @@ go test ./...
 
 管理台回归测试需要 Chrome 和空闲的 8080 端口。完成前端构建后执行 `npm --prefix web run test:settings`。测试使用临时服务和数据库，覆盖首次改密、采集健康卡片布局、磁盘写入模式、设置保存和缓冲存储恢复。
 
-CI 工作流为 [`.github/workflows/SacManager.yml`](.github/workflows/SacManager.yml)，使用 Go 1.27.5 和 Node 24，依次执行 `npm ci`、前端构建、`go build`、`go vet`、`go test`。
+CI 工作流为 [`.github/workflows/SacManager.yml`](.github/workflows/SacManager.yml)，使用 Go 1.27.5 和 Node 26.15.1，依次执行 `npm ci`、前端构建、`go build`、`go vet`、`go test`。
 
 前端构建约定：
 

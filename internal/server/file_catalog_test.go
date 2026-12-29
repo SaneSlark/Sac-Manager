@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -206,6 +207,40 @@ func TestFileCursorFiltersBeijingDateAndPaginatesTies(t *testing.T) {
 		handler.ServeHTTP(response, request)
 		return response
 	}
+	t.Run("sort before paging and pin selected files", func(t *testing.T) {
+		query := "from=2026-11-11&to=2026-11-12&limit=2"
+		check := func(response *httptest.ResponseRecorder, want string) {
+			t.Helper()
+			var page struct {
+				Items []catalogFile
+				Total int
+			}
+			if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &page) != nil || page.Total != 5 {
+				t.Fatal(response.Body.String())
+			}
+			var names []string
+			for _, item := range page.Items {
+				names = append(names, item.Name)
+			}
+			if strings.Join(names, ",") != want {
+				t.Fatalf("got %v, want %s", names, want)
+			}
+		}
+		check(get(query+"&sort=name&order=asc&offset=1"), "2.sac,3.sac")
+		check(get(query+"&sort=start&order=asc&offset=4"), "5.sac")
+		if get(query+"&sort=invalid").Code != 400 {
+			t.Fatal("invalid sort accepted")
+		}
+		for offset, want := range map[int]string{0: "1.sac,3.sac", 2: "5.sac,4.sac", 4: "2.sac"} {
+			body := fmt.Sprintf(`{"ids":["%064x","%064x"],"order":{"key":"name"}}`, 3, 1)
+			req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/files/query?%s&offset=%d", query, offset), strings.NewReader(body))
+			req.SetBasicAuth("test", "test")
+			req.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, req)
+			check(response, want)
+		}
+	})
 	for _, tc := range []struct {
 		name, query string
 		want        []int
@@ -248,6 +283,21 @@ func TestFileCursorFiltersBeijingDateAndPaginatesTies(t *testing.T) {
 				t.Fatal("cursor unexpectedly includes files outside the selected window")
 			}
 		})
+	}
+	for _, query := range []string{"", "&q=111"} {
+		response := get("from=2026-11-11&to=2026-11-12&hour=00&project=field&offset=2&limit=1" + query)
+		var page struct {
+			Items []catalogFile
+			Total int
+			Next  string `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || page.Total != 4 ||
+			len(page.Items) != 1 || page.Items[0].Name != "2.sac" || page.Next == "" {
+			t.Fatalf("unexpected offset page: %s", response.Body.String())
+		}
+	}
+	if response := get("offset=-1"); response.Code != http.StatusBadRequest {
+		t.Fatalf("invalid offset status %d", response.Code)
 	}
 	if response := get("from=2026-11-11&to=2026-11-12&hour=24"); response.Code != http.StatusBadRequest {
 		t.Fatalf("invalid hour status %d: %s", response.Code, response.Body.String())

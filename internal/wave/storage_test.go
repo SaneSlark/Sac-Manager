@@ -273,6 +273,9 @@ func TestMovedSACRehydratesForLateSamples(t *testing.T) {
 	if _, err := root.Stat(name); !os.IsNotExist(err) {
 		t.Fatalf("local archive remained: %v", err)
 	}
+	if _, err := root.Stat(filepath.Dir(filepath.Dir(name))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty local date directory remained: %v", err)
+	}
 	if _, err := archive.reconcileDirectFiles(ctx, root, now); err != nil {
 		t.Fatal(err)
 	}
@@ -304,6 +307,42 @@ func TestMovedSACRehydratesForLateSamples(t *testing.T) {
 	var archived int
 	if err := db.QueryRow("SELECT COUNT(*) FROM sac_archive_moves").Scan(&archived); err != nil || archived != 0 {
 		t.Fatalf("old archive pointer not cleared: count=%d err=%v", archived, err)
+	}
+}
+
+func TestPruneLocalDirsPreservesOtherData(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	a := &Archive{}
+	file := archiveTransfer{hour: 0, relative: "1970-01-01/08/moved.sac"}
+	for _, dir := range []string{"1970-01-01/08", "1970-01-01/09", "other"} {
+		if err := root.MkdirAll(dir, 0750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const remaining = "1970-01-01/08/.pending"
+	if err := root.WriteFile(remaining, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.pruneLocalDirs(root, file)
+	if b, err := root.ReadFile(remaining); err != nil || string(b) != "keep" {
+		t.Fatalf("remaining file changed: %q %v", b, err)
+	}
+	if err := root.Remove(remaining); err != nil {
+		t.Fatal(err)
+	}
+	a.pruneLocalDirs(root, file)
+	if _, err := root.Stat("1970-01-01/08"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty hour directory remained: %v", err)
+	}
+	a.pruneLocalDirs(root, archiveTransfer{hour: 0, relative: "1970-01-01/09/wrong.sac"})
+	for _, dir := range []string{"1970-01-01/09", "other"} {
+		if _, err := root.Stat(dir); err != nil {
+			t.Fatalf("unrelated directory %s: %v", dir, err)
+		}
 	}
 }
 

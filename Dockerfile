@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim AS frontend
+FROM node:26.15.1-trixie-slim AS frontend
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -6,7 +6,7 @@ COPY web/index.html web/vite.config.js ./
 COPY web/src ./src
 RUN npm run build
 
-FROM golang:1.27.5-bookworm AS go-base
+FROM golang:1.27.5-trixie AS go-base
 WORKDIR /app
 ENV CGO_ENABLED=0
 COPY go.mod go.sum ./
@@ -19,7 +19,7 @@ COPY web/assets.go ./web/assets.go
 COPY --from=frontend /app/web/dist ./web/dist
 RUN go build -trimpath -o /bin/SacManager ./service/cmd/SacManager
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 USER 1000:1000
 

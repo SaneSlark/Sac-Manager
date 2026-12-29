@@ -247,6 +247,7 @@ func settingsView(pending config.Server) gin.H {
 		"jopens_queue_packets":    pending.JOPENSQueue,
 		"mqtt_broker":             settings.MQTT.Broker,
 		"mqtt_client_id":          settings.MQTT.ClientID,
+		"mqtt_default_client_id":  config.DefaultMQTTClientID,
 		"mqtt_keep_alive_seconds": settings.MQTT.KeepAliveSeconds,
 		"mqtt_reconnect_seconds":  settings.MQTT.ReconnectSeconds,
 		"mqtt_username":           settings.MQTT.Username,

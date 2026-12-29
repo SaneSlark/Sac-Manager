@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"sacmanager/internal/sac"
 )
 
 // Keep the complete last hour that can still receive samples, plus time
@@ -258,7 +260,7 @@ func (a *Archive) archiveTrace(ctx context.Context, local, target *os.Root, targ
 	// file or restore the committed remote copy, never an intermediate state.
 	if committed {
 		defer lock.Unlock()
-		return true, a.removeArchiveSource(ctx, local, file.id, file.relative, file.size, info.ModTime().UnixNano())
+		return true, a.removeArchiveSource(ctx, local, file, info.ModTime().UnixNano())
 	}
 	lock.Unlock()
 	if created != nil {
@@ -428,25 +430,49 @@ func (a *Archive) retryObsoleteArchiveCleanup(ctx context.Context, target *os.Ro
 	return cleanupErr
 }
 
-func (a *Archive) removeArchiveSource(ctx context.Context, local *os.Root, id, relative string, size, modified int64) error {
+func (a *Archive) removeArchiveSource(ctx context.Context, local *os.Root, file archiveTransfer, modified int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	info, err := local.Lstat(relative)
+	info, err := local.Lstat(file.relative)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
 		return err
-	case info.Mode().IsRegular() && info.Size() == size && info.ModTime().UnixNano() == modified:
-		if err = local.Remove(relative); err != nil && !errors.Is(err, os.ErrNotExist) {
+	case info.Mode().IsRegular() && info.Size() == file.size && info.ModTime().UnixNano() == modified:
+		if err = local.Remove(file.relative); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	default:
 		// The local file changed after the move was recorded. Retain it.
 		return nil
 	}
-	_, err = a.db.ExecContext(ctx, `UPDATE sac_archive_moves SET local_removed=1 WHERE file_id=?`, id)
+	a.pruneLocalDirs(local, file)
+	_, err = a.db.ExecContext(ctx, `UPDATE sac_archive_moves SET local_removed=1 WHERE file_id=?`, file.id)
 	return err
+}
+
+// Caller holds the hour's publication lock. Cleanup is best effort and
+// non-recursive: other stations, temporary files or sibling hours may remain.
+func (a *Archive) pruneLocalDirs(local *os.Root, file archiveTransfer) {
+	hour := time.Unix(file.hour, 0).In(sac.China).Format(hourDirLayout)
+	if path.Dir(file.relative) != hour {
+		return
+	}
+	day := path.Dir(hour)
+	if info, err := local.Lstat(day); err != nil || !info.IsDir() {
+		return
+	}
+	if info, err := local.Lstat(hour); err == nil {
+		if !info.IsDir() || local.Remove(hour) != nil {
+			return
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	a.localDirsMu.Lock()
+	defer a.localDirsMu.Unlock()
+	_ = local.Remove(day)
 }
 
 func (a *Archive) retryArchiveCleanup(ctx context.Context, local, target *os.Root, id, root string) error {
@@ -488,7 +514,7 @@ func (a *Archive) retryArchiveCleanup(ctx context.Context, local, target *os.Roo
 		err := a.reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sac_archive_moves
 			WHERE rowid=? AND file_id=? AND target_root=? AND target_relative=? AND digest=? AND local_removed=0)`, file.rowID, file.id, root, file.remote, file.digest).Scan(&unchanged)
 		if err == nil && unchanged {
-			err = a.removeArchiveSource(ctx, local, file.id, file.relative, file.size, file.modified)
+			err = a.removeArchiveSource(ctx, local, file.archiveTransfer, file.modified)
 		}
 		lock.Unlock()
 		if err != nil {
