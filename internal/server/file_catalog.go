@@ -279,7 +279,7 @@ func (c *fileCatalog) get(id string) (catalogFile, error) {
 	return file, err
 }
 
-func (c *fileCatalog) list(ctx context.Context, from, to time.Time, hour int, project, keyword string, after time.Time, afterID string, limit int, countTotal bool) ([]catalogFile, int, error) {
+func (c *fileCatalog) list(ctx context.Context, from, to time.Time, hour int, project, keyword string, after time.Time, afterID string, offset, limit int, countTotal bool, order *fileOrdering) ([]catalogFile, int, error) {
 	var items []catalogFile
 	total := 0
 	type timeRange struct{ start, end time.Time }
@@ -300,6 +300,22 @@ func (c *fileCatalog) list(ctx context.Context, from, to time.Time, hour int, pr
 			prefix = project + "\x00"
 		}
 		files := tx.Bucket(fileCatalogBucket)
+		var ranked rankedFiles
+		if order != nil {
+			ranked.fileOrdering = *order
+		}
+		readFile := func(id []byte) (catalogFile, error) {
+			raw := files.Get(id)
+			if raw == nil {
+				return catalogFile{}, fmt.Errorf("SAC catalog index references missing file %q", id)
+			}
+			var stored storedCatalogFile
+			if err := json.Unmarshal(raw, &stored); err != nil {
+				return catalogFile{}, err
+			}
+			stored.File.Relative = stored.Relative
+			return stored.File, nil
+		}
 		cursor := index.Cursor()
 		afterKey := ""
 		if !after.IsZero() {
@@ -329,36 +345,56 @@ func (c *fileCatalog) list(ctx context.Context, from, to time.Time, hour int, pr
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				includeInPage := len(items) < limit && (afterKey == "" || string(key) < afterKey)
+				includeInPage := total >= offset && len(items) < limit && (afterKey == "" || string(key) < afterKey)
 				// The index already scopes the date, hour, and project.
-				if !includeInPage && keyword == "" {
+				if order == nil && !includeInPage && keyword == "" {
 					total++
 					continue
 				}
 				if len(value) == 0 {
 					return errors.New("SAC catalog contains an empty file ID")
 				}
-				raw := files.Get(value)
-				if raw == nil {
-					return fmt.Errorf("SAC catalog index references missing file %q", value)
+				if order != nil && keyword == "" {
+					field := order.base
+					pinned := order.pinned[string(value)]
+					if pinned {
+						field = order.selected
+					}
+					if field.Key == "start" {
+						total++
+						// The index already visits unselected files newest first.
+						if pinned || !field.Descending || ranked.Len() < offset+limit {
+							ranked.add(order.rank(key, value, nil), offset+limit)
+						}
+						continue
+					}
 				}
-				var stored storedCatalogFile
-				if err := json.Unmarshal(raw, &stored); err != nil {
+				file, err := readFile(value)
+				if err != nil {
 					return err
 				}
-				file := stored.File
 				if keyword == "" || strings.Contains(strings.ToLower(file.Name), keyword) || strings.Contains(strings.ToLower(file.Station), keyword) {
 					total++
+					if order != nil {
+						ranked.add(order.rank(key, value, &file), offset+limit)
+						continue
+					}
 					if !includeInPage {
 						continue
 					}
-					file.Relative = stored.Relative
 					items = append(items, file)
 					if !countTotal && len(items) >= limit {
 						return nil
 					}
 				}
 			}
+		}
+		for _, row := range ranked.page(offset) {
+			file, err := readFile(row.id)
+			if err != nil {
+				return err
+			}
+			items = append(items, file)
 		}
 		return nil
 	})

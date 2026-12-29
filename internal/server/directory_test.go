@@ -73,6 +73,62 @@ func TestSACDirectory(t *testing.T) {
 	request(".", "unknown", 400)
 	request("missing", "", 404)
 	request("历史 文件/A.sac", "", 404)
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"历史 文件/B.SAC", http.StatusOK},
+		{"历史 文件/C.sac.tmp", http.StatusBadRequest},
+		{"../outside.sac", http.StatusBadRequest},
+		{"历史 文件/missing.sac", http.StatusNotFound},
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/files/"+directoryID("", tc.name)+"/download", nil))
+		if w.Code != tc.want {
+			t.Fatalf("%s: status %d, want %d", tc.name, w.Code, tc.want)
+		}
+	}
+}
+
+func TestDirectoryTraceUsesMatchingIndex(t *testing.T) {
+	db, err := state.Open(filepath.Join(t.TempDir(), "index.db"), schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if _, err = wave.NewArchive(db, "field", root.Name()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO files(id,project,source,relative,station,channel,start,delta,points,size)
+		VALUES('id','field','mqtt-direct','day/test.sac','STA','EHZ','2026-01-01T00:00:00Z',1,3600,15032);
+		INSERT INTO wave_hours(project,hour,node,channel,rate,relative,total,missing)
+		VALUES('field',0,'STA','EHZ',1,'day/test.sac',3600,7)`); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{db: db}
+	check := func(target string, size int64, want bool) {
+		t.Helper()
+		items := []directoryFile{{Name: "test.sac", Size: size}}
+		s.directoryTraces(t.Context(), root, "day", target, items)
+		trace := items[0].directoryTrace
+		if (trace != nil) != want || (want && (trace.Station != "STA" || trace.Points != 3600 || trace.Missing != 7)) {
+			t.Fatalf("target %q, size %d: %+v", target, size, trace)
+		}
+	}
+	check("", 15032, true)
+	check("", 15031, false)
+	check("disk", 15032, false)
+	if _, err = db.Exec(`INSERT INTO sac_archive_moves VALUES('id','field','base','day/test.sac',0,'disk',?,'day/test.sac',15032,0,'hash',1)`, root.Name()); err != nil {
+		t.Fatal(err)
+	}
+	check("", 15032, false)
+	check("disk", 15032, true)
+	check("other", 15032, false)
 }
 
 func TestSACDirectoryRequiresVerifiedArchive(t *testing.T) {
@@ -95,6 +151,17 @@ func TestSACDirectoryRequiresVerifiedArchive(t *testing.T) {
 	s.fileRoutes(r.Group("/api"))
 	check := func(status int) {
 		t.Helper()
+		for _, action := range []string{"download", "waveform"} {
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/files/"+directoryID("disk", "archive.sac")+"/"+action, nil))
+			want := status
+			if action == "waveform" && status == http.StatusOK {
+				want = http.StatusUnprocessableEntity // Empty file on a verified volume.
+			}
+			if w.Code != want {
+				t.Fatalf("%s: status %d, want %d", action, w.Code, want)
+			}
+		}
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/files/directory?target=disk", nil))
 		if w.Code != status {

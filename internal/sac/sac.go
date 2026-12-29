@@ -1,6 +1,7 @@
 package sac
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -77,6 +78,31 @@ func ReadPrefix(file io.Reader, size int64) (Header, error) {
 		return h, fmt.Errorf("invalid or unsupported SAC time series")
 	}
 	return h, nil
+}
+
+// CountMissing reads the samples following ReadPrefix. As in Resample,
+// non-finite samples are gaps, including the NaNs in partial grids.
+func (h Header) CountMissing(ctx context.Context, r io.Reader, buf []byte) (int, error) {
+	if len(buf) < 4 {
+		return 0, io.ErrShortBuffer
+	}
+	missing := 0
+	for remaining := h.Points; remaining > 0; {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		n := min(remaining, len(buf)/4)
+		if _, err := io.ReadFull(r, buf[:4*n]); err != nil {
+			return 0, err
+		}
+		for i := 0; i < n; i++ {
+			if h.order.Uint32(buf[4*i:])&0x7f800000 == 0x7f800000 {
+				missing++
+			}
+		}
+		remaining -= n
+	}
+	return missing, nil
 }
 
 type Bin struct {

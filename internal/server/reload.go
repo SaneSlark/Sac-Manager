@@ -378,8 +378,7 @@ func (ctl *controller) apply(next config.Server) error {
 			return err
 		}
 	}
-	mqttChanged := prev.Direct.MQTT.SessionID(prev.ID) != next.Direct.MQTT.SessionID(next.ID) ||
-		prev.Direct.MQTT != next.Direct.MQTT || !reflect.DeepEqual(prev.Direct.Topics, next.Direct.Topics) ||
+	mqttChanged := prev.Direct.MQTT != next.Direct.MQTT || !reflect.DeepEqual(prev.Direct.Topics, next.Direct.Topics) ||
 		prev.Direct.SubscriptionQoS() != next.Direct.SubscriptionQoS()
 	waitMQTT := func() error {
 		if !mqttChanged || next.Direct.MQTT.Broker == "" {

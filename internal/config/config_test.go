@@ -31,6 +31,15 @@ func TestDurationText(t *testing.T) {
 	}
 }
 
+func TestMQTTSessionID(t *testing.T) {
+	if got := (MQTT{}).SessionID(); got != "SacManager" {
+		t.Fatalf("default MQTT client ID = %q", got)
+	}
+	if got := (MQTT{ClientID: "collector-01"}).SessionID(); got != "collector-01" {
+		t.Fatalf("custom MQTT client ID = %q", got)
+	}
+}
+
 func TestInitialStorageSettings(t *testing.T) {
 	for _, docker := range []bool{false, true} {
 		path := filepath.Join(t.TempDir(), "configs", "server.yaml")

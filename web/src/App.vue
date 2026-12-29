@@ -1,14 +1,16 @@
 <script setup>
+import PageNavigation, {
+  MetricTrend, StationFilters, StationStatus, useStationList, usePagedRows, defaultPageSize, realtimeRefreshSeconds, statusClock, statusSignal,
+  barHeight, clock, formatCount, minuteTimeline, stationTime, IngestLegend,
+} from './Base.vue'
 import Jopens from './Jopens.vue'
 import { computed, defineAsyncComponent, defineComponent, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { Clock, Odometer, ArrowRight, Box, Check, CircleCheck, Connection, DataLine, Delete, Document, Download, EditPen, FolderOpened, Grid, Link, Monitor, Plus, RefreshRight, Search, Setting, SwitchButton } from '@element-plus/icons-vue'
 import ElButton from 'element-plus/es/components/button/index'
 import ElInput from 'element-plus/es/components/input/index'
-import ElSelect, { ElOption } from 'element-plus/es/components/select/index'
 import 'element-plus/es/components/button/style/css'
 import 'element-plus/es/components/dialog/style/css'
 import 'element-plus/es/components/input/style/css'
-import 'element-plus/es/components/select/style/css'
 const ElDialog = defineAsyncComponent(() => import('element-plus/es/components/dialog/index'))
 
 const BeijingTime = defineComponent({
@@ -27,139 +29,6 @@ const BeijingTime = defineComponent({
   },
 })
 
-const MetricTrend = defineComponent({
-  name: 'MetricTrend',
-  props: {
-    rows: { type: Array, required: true },
-    metric: { type: Object, required: true },
-  },
-  setup(props) {
-    const cursor = ref(null)
-    watch(() => props.metric.id, () => { cursor.value = null })
-    const clock = new Intl.DateTimeFormat('zh-CN', {
-      timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-    })
-    function stamp(i) {
-      const text = clock.format(props.rows[i].minute * 1000)
-      return props.metric.live ? text : text.slice(0, 5)
-    }
-    const values = computed(() => props.metric.lines.map(([key]) => props.rows.map(r => r.sample?.[key])))
-    const peak = computed(() => Math.max(-1, ...values.value.flat().filter(Number.isFinite)))
-    const ceiling = computed(() => {
-      const max = peak.value
-      if (max <= 2) return 2
-      const unit = 2 * 10 ** Math.max(0, Math.floor(Math.log10(max)) - 1)
-      return Math.ceil(max / unit) * unit
-    })
-    const x = i => 1000 * i / Math.max(1, props.rows.length - 1)
-    const y = value => 100 - 100 * value / ceiling.value
-    // Each contiguous run has a separate path. Missing reports must not look like zeros.
-    const curves = computed(() => values.value.map(points => {
-      const runs = []
-      points.forEach((value, i) => {
-        if (!Number.isFinite(value)) return
-        if (!Number.isFinite(points[i-1])) runs.push([])
-        runs.at(-1).push([x(i), y(value)])
-      })
-      return runs.map(run => ({
-        line: run.join(' '), fill: run[0][0] + ',100 ' + run.join(' ') + ' ' + run.at(-1)[0] + ',100',
-        end: run.at(-1),
-      }))
-    }))
-    function inspect(event) {
-      const box = event.currentTarget.getBoundingClientRect()
-      cursor.value = Math.round(Math.max(0, Math.min(1, (event.clientX - box.left) / box.width)) * (props.rows.length - 1))
-    }
-    function step(n) {
-      cursor.value = Math.max(0, Math.min(props.rows.length - 1, (cursor.value ?? props.rows.length - 1) + n))
-    }
-    const current = computed(() => Math.min(cursor.value ?? props.rows.length - 1, props.rows.length - 1))
-    const reading = computed(() => props.metric.lines.map(([, label], i) => {
-      const v = values.value[i][current.value]
-      return label + ' ' + (Number.isFinite(v) ? props.metric.format(v) : '—')
-    }).join(' · '))
-
-    function navigate(event) {
-      switch (event.key) {
-        case 'ArrowLeft': step(-1); break
-        case 'ArrowRight': step(1); break
-        case 'Home': cursor.value = 0; break
-        case 'End': cursor.value = props.rows.length - 1; break
-        default: return
-      }
-      event.preventDefault()
-    }
-    function clearCursor() { cursor.value = null }
-    function drawBars() {
-      const width = 700 / props.rows.length
-      return values.value[0].map((v, i) => {
-        if (!Number.isFinite(v)) return null
-        const height = Math.max(4, 100 - y(v))
-        return h('rect', { x:x(i) - width/2, y:100-height, width, height, rx:2,
-          fill:props.metric.lines[0][2], opacity:v ? .85 : .25 })
-      })
-    }
-    function drawSeries(runs, i) {
-      return h('g', { style: { color: props.metric.lines[i][2] } }, runs.flatMap(run => [
-        h('polygon', { points: run.fill, fill: 'currentColor', opacity: .09 }),
-        h('polyline', {
-          points: run.line, stroke: 'currentColor', 'stroke-width': 1.6, fill: 'none',
-          'stroke-linejoin': 'round', 'stroke-dasharray': i ? '6 3' : undefined,
-        }),
-      ]))
-    }
-    function drawEndpoints(runs, i) {
-      return runs.map(({ end }) => h('i', {
-        class: 'dot', style: { left: end[0] / 10 + '%', top: end[1] + '%', background: props.metric.lines[i][2] },
-      }))
-    }
-    function plot() {
-      const label = stamp(current.value) + '　' + reading.value
-      return h('div', {
-        class: 'plot', role: 'slider', tabindex: 0, 'aria-label': props.metric.title + '，左右键查看数据',
-        'aria-valuemin': 0, 'aria-valuemax': props.rows.length - 1, 'aria-valuenow': current.value, 'aria-valuetext': label,
-        onPointermove: inspect, onPointerdown: inspect, onPointerleave: clearCursor,
-        onFocus: () => { cursor.value = current.value }, onBlur: clearCursor, onKeydown: navigate,
-      }, [
-        h('svg', { viewBox: '0 0 1000 100', preserveAspectRatio: 'none', 'aria-hidden': true }, [
-          h('path', { d: 'M0 100H1000', stroke: '#dbe3ef', 'stroke-dasharray': '4 4' }),
-          ...(props.metric.bars ? drawBars() : curves.value.map(drawSeries)),
-        ]),
-        ...(props.metric.bars ? [] : curves.value.flatMap(drawEndpoints)),
-        cursor.value != null && h('div', { class: 'guide', style: { left: x(current.value) / 10 + '%' } }),
-        cursor.value != null && h('output', { class: { right: current.value > props.rows.length / 2 } }, label),
-      ])
-    }
-    return () => h('figure', { class: 'metric-trend', 'aria-label': props.metric.title + '历史' }, [
-      peak.value < 0
-        ? h('div', { class: 'trend-empty' }, props.metric.empty || '等待统计数据…')
-        : h('div', { class: 'trend-body' }, [plot()]),
-    ])
-  },
-})
-
-const StationFilters = defineComponent({
-  name: 'StationFilters',
-  props: { label: String, search: String, filter: String },
-  emits: ['update:search', 'update:filter'],
-  setup(props, { emit }) {
-    const choices = [['all', '全部'], ['online', '在线'], ['offline', '离线']]
-    return () => h('div', { class: 'filters station-filters' }, [
-      h(ElInput, {
-        modelValue: props.search,
-        'onUpdate:modelValue': value => emit('update:search', value),
-        prefixIcon: Search, placeholder: '搜索台网、台站或分量',
-        'aria-label': props.label, clearable: true,
-      }),
-      h('div', { class: 'choices', role: 'group', 'aria-label': '在线状态筛选' },
-        choices.map(([key, label]) => h('button', {
-          key, type: 'button', 'aria-pressed': props.filter === key,
-          onClick: () => emit('update:filter', key),
-        }, label))),
-    ])
-  },
-})
-
 // Navigation and constants
 const nav = [
   ['overview', '运行总览', Grid], ['projects', '项目管理', FolderOpened], ['stations', '台站状态', Connection],
@@ -173,8 +42,7 @@ const columns = {
 const archivePhases = { checking: '检测中', processing: '检查并转存', idle: '等待下次检查', retry: '待重试', stalled: '长时间未响应' }
 const chinaDate = (daysAgo = 0, now = Date.now()) => new Date(now + 8 * 3600000 - daysAgo * 86400000).toISOString().slice(0, 10)
 const refreshSeconds = 20
-const statusTimeoutMs = 8000
-
+const state = reactive({})
 
 // Overview and stations
 const live = ref(null)
@@ -196,11 +64,10 @@ const diskRates = computed(() => diskSamples.value.at(-1)?.sample)
 const ingestHealthUnavailable = ref(false)
 const mqtt = shallowRef(null)
 const mqttUnavailable = ref(false)
-const realtimeRefreshSeconds = 3
 const cards = computed(() => {
   const data = state.overview || {}
-  return [['接入台站', cacheCount(data.stations), '台', Monitor],
-    ['今日归档', data.today_bytes == null ? null : size(data.today_bytes), '', Box], ['SAC 文件', cacheCount(data.files), '个', Document]]
+  return [['接入台站', formatCount(data.stations), '台', Monitor],
+    ['今日归档', data.today_bytes == null ? null : size(data.today_bytes), '', Box], ['SAC 文件', formatCount(data.files), '个', Document]]
 })
 const seenFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' })
 const archiveDays = ref(7)
@@ -218,13 +85,8 @@ const archiveTrend = computed(() => {
   const scale = Math.max(4, Math.ceil(peak / 4) * 4)
   return { days, total, peak, scale }
 })
-const stationFilter = ref('all')
-const stationSearch = ref('')
 const stationSource = ref('mqtt')
 const jopensStations = ref(null)
-const stationPage = ref(1)
-const pageSizes = [100, 200, 500, 1000]
-const stationPageSize = ref(200)
 const stationLive = computed(() => live.value?.preview === false ? live.value : null)
 const stationKey = ({ station, network, station_group }) => JSON.stringify([station, network, station_group])
 const liveRows = computed(() => {
@@ -252,23 +114,20 @@ const stationRows = computed(() => {
     const archived = byStation.get(key)
     byStation.set(key, { ...archived, ...row, seen: Math.max(row.seen, archived?.seen ?? 0), status: 'online' })
   }
-  const search = stationSearch.value.trim().toUpperCase()
   return [...byStation.entries()]
-    .filter(([, row]) => stationFilter.value === 'all' || row.status === stationFilter.value)
-    .filter(([, row]) => !search || [row.network, row.station, row.station_group, row.channels].join('.').toUpperCase().includes(search))
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([, row]) => ({
       ...row,
       project_names: projectsForStation(row.station),
     }))
 })
-const stationPageCount = computed(() => Math.max(1, Math.ceil(stationRows.value.length / stationPageSize.value)))
-const shownStationRows = computed(() => {
-  const start = (stationPage.value - 1) * stationPageSize.value
-  return stationRows.value.slice(start, start + stationPageSize.value)
-})
+const {
+  search: stationSearch, filter: stationFilter, page: stationPage, pageSize: stationPageSize,
+  filtered: filteredStations, pages: stationPageCount, shown: shownStationRows,
+} = useStationList(stationRows, row => [row.network, row.station, row.station_group, row.channels].join('.'))
 const rows = computed(() => {
   if (page.value === 'stations') return shownStationRows.value
+  if (directoryVisible.value) return directoryRows.value
   return state.files?.items || []
 })
 const ingestHistory = computed(() => ingestHealth.value?.history ?? [])
@@ -288,7 +147,6 @@ const trendTicks = computed(() => {
   if (rows.length <= 5) return rows.map(row => row.minute)
   return Array.from({ length: 5 }, (_, i) => rows[Math.round(i * (rows.length - 1) / 4)].minute)
 })
-const ingestBar = row => `${Math.max(['warning', 'danger'].includes(row.color) ? 12 : 4, 100 * (Number(row.submitted) || 0) / Math.max(1, ingestPeak.value))}%`
 const ingestLabels = { good: '正常', warning: '异常或偏高', danger: '丢弃报文', idle: '无提交', missing: '统计缺失' }
 const ingestTypicalVolume = computed(() => {
   const counts = ingestHistory.value.map(row => Number(row.submitted)).filter(count => count > 0).sort((a, b) => a - b)
@@ -312,23 +170,17 @@ function ingestStatus(row) {
   const color = submitted > 0 ? 'good' : 'idle'
   return { color, label: ingestLabels[color] }
 }
-function minuteTimeline(history) {
-  const end = ingestHealth.value?.window_end_minute
-  if (!history.length || end == null) return []
-  const byMinute = new Map(history.map(row => [row.minute, row]))
-  const count = ingestHealth.value?.window_minutes ?? 60
-  return Array.from({ length: count }, (_, i) => {
-    const minute = end - (count - 1 - i) * 60
-    return { minute, sample: byMinute.get(minute) }
-  })
+function healthTimeline(history) {
+  const health = ingestHealth.value
+  return minuteTimeline(history, health?.window_end_minute, health?.window_minutes ?? 60)
 }
-const ingestTimeline = computed(() => minuteTimeline(ingestHistory.value))
+const ingestTimeline = computed(() => healthTimeline(ingestHistory.value))
 const ingestBars = computed(() => ingestTimeline.value.map(({ minute, sample }) => (
   sample ? { ...sample, ...ingestStatus(sample) } : { minute, color: 'missing', label: ingestLabels.missing }
 )))
 const cacheCurrent = computed(() => ingestHealth.value?.frame_cache?.current)
 const cacheHistory = computed(() => ingestHealth.value?.frame_cache?.history ?? [])
-const cacheTimeline = computed(() => minuteTimeline(cacheHistory.value))
+const cacheTimeline = computed(() => healthTimeline(cacheHistory.value))
 const retentionMetric = {
   id: 'retention', title: '缓存留存时长', format: cacheDuration,
   lines: [['span_seconds', '实际留存', '#0d9c89']], empty: '等待留存记录…',
@@ -355,10 +207,6 @@ function size(n) {
   const index = n > 0 ? Math.min(4, Math.floor(Math.log(n) / Math.log(1024))) : 0
   return `${(n / 1024 ** index).toFixed(index ? 1 : 0)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][index]}`
 }
-const minuteFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' })
-const minuteLabel = value => minuteFormat.format(new Date(Number(value) * 1000))
-const cacheUpdateFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit' })
-const cacheCount = value => value == null ? '—' : value.toLocaleString('zh-CN')
 function cacheDuration(value) {
   if (value == null) return '—'
   const minutes = Math.floor(value / 60)
@@ -373,7 +221,7 @@ const rate = n => Number.isFinite(n) ? size(n) + '/s' : '—'
 const ingestCharts = computed(() => {
   const m = ingestLatest.value
   const io = diskIO.value
-  const count = cacheCount
+  const count = formatCount
   const usage = (used, limit) => Number.isFinite(used) && limit > 0 ? 100 * used / limit : null
   const ratio = (used, limit) => used + ' / ' + limit
   return [
@@ -436,25 +284,10 @@ function show(value, key) {
   if (['bytes','size'].includes(key)) return size(value)
   if (key === 'seen' && !value) return '—'
   if (!value && value !== 0) return '—'
-  if (['seen','latest','start'].includes(key)) {
+  if (['seen','latest','start','modified'].includes(key)) {
     return seenFormat.format(new Date(typeof value === 'number' ? value * 1000 : value))
   }
   return value
-}
-
-const stationClock = new Intl.DateTimeFormat('sv-SE', {
-  timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium',
-})
-
-function stationTime(value, ns) {
-  // Keep fractional digits out of Date to preserve microseconds.
-  if (typeof ns === 'string' && /^\d{10,}$/.test(ns)) {
-    return stationClock.format(Number(ns.slice(0, -9)) * 1000) + '.' + ns.slice(-9, -3)
-  }
-  if (!value) return '—'
-  const time = new Date(typeof value === 'number' ? value * 1000 : value)
-  const fraction = String(value).match(/\.(\d{1,6})/)?.[1] || ''
-  return stationClock.format(time) + '.' + fraction.padEnd(6, '0')
 }
 
 function showCell(row, key) {
@@ -500,18 +333,14 @@ const projectStationError = ref('')
 const savingProjectStation = ref(false)
 const stationForm = reactive({ mode: '', station: '', name: '', error: '' })
 const stationEditor = ref(null)
-const projectStationPage = ref(1)
-const projectStationPageSize = 25
 const filteredProjectStations = computed(() => {
   const search = projectStationSearch.value.trim().toUpperCase()
   return (projectStations.value ?? []).filter(({ station, name }) =>
     station.toUpperCase().includes(search) || name.toUpperCase().includes(search))
 })
-const projectStationPageCount = computed(() => Math.max(1, Math.ceil(filteredProjectStations.value.length / projectStationPageSize)))
-const shownProjectStations = computed(() => {
-  const start = (projectStationPage.value - 1) * projectStationPageSize
-  return filteredProjectStations.value.slice(start, start + projectStationPageSize)
-})
+const {
+  page: projectStationPage, pages: projectStationPageCount, shown: shownProjectStations,
+} = usePagedRows(filteredProjectStations, 25, [projectStationSearch])
 
 // Files and waveform state
 const filter = ref('')
@@ -520,8 +349,8 @@ const fileTo = ref(chinaDate())
 const fileHour = ref('')
 const fileHours = Array.from({ length: 24 }, (_, hour) => String(hour).padStart(2, '0'))
 const fileQuery = ref({ q: '', from: fileFrom.value, to: fileTo.value, hour: fileHour.value })
-const fileCursors = ref([''])
-const filePageSize = ref(200)
+const filePage = ref(1)
+const filePageSize = ref(defaultPageSize)
 const filePageCount = computed(() => state.files?.total == null ? null : Math.ceil(state.files.total / filePageSize.value))
 let fileTotalUpdatedAt = 0
 const waveRows = shallowRef([])
@@ -534,13 +363,17 @@ const selectedBytes = computed(() => waveChoices.value.reduce((n, row) => n + ro
 const batches = computed(() => {
   const groups = []
   let bytes = 0
+  let requestBytes = 0
   for (const row of waveChoices.value) {
-    if (!groups.length || bytes + row.size > 512 * 1024 ** 2 || groups.at(-1).length >= 1000) {
+    const idBytes = row.id.length + 3
+    if (!groups.length || bytes + row.size > 512 * 1024 ** 2 || requestBytes + idBytes > 128 * 1024 - 10 || groups.at(-1).length >= 1000) {
       groups.push([])
       bytes = 0
+      requestBytes = 0
     }
     groups.at(-1).push(row)
     bytes += row.size
+    requestBytes += idBytes
   }
   return groups
 })
@@ -551,11 +384,6 @@ const waveFailures = shallowRef([])
 const waveBox = ref(null)
 const waveNormalization = ref('station')
 const waveGain = ref(1)
-const waveCalibration = ref('')
-const countsPerMV = computed(() => {
-  const value = Number(waveCalibration.value)
-  return Number.isFinite(value) && value > 0 ? value : null
-})
 const waveInterval = ref(40)
 const waveSampling = ref('decimate')
 const waveError = ref('')
@@ -621,7 +449,7 @@ function mqttTransport(address) {
   return /^(ssl|tls|mqtts|mqtt\+ssl|tcps):/i.test(address) ? 'TCP + TLS' : 'TCP'
 }
 const mqttTopics = computed(() => settingsForm.topics.split(/\r?\n/).map(t => t.trim()).filter(Boolean))
-const defaultClientID = computed(() => 'sac-direct-' + (state.settings?.id || 'center'))
+const defaultClientID = computed(() => state.settings?.mqtt_default_client_id ?? 'SacManager')
 const collectionStatus = computed(() => {
   if (mqttUnavailable.value || !mqtt.value) return '状态未知'
   if (!mqtt.value.enabled) return '已暂停'
@@ -629,11 +457,11 @@ const collectionStatus = computed(() => {
   return mqtt.value.connected ? '等待订阅' : '等待连接'
 })
 const probe = reactive({ busy: false, error: '', message: '' })
-const anyDirty = computed(() => ['storage', 'service', 'mqtt'].some(key => settingsStatus[key].dirty))
 const settingsStatus = reactive({
   service: { dirty: false, saving: false, message: '', error: '' },
   jopens: { dirty: false },
   storage: { dirty: false, saving: false, message: '', error: '' },
+  archive: { dirty: false, saving: false, message: '', error: '' },
   mqtt: { dirty: false, saving: false, message: '', error: '' },
 })
 
@@ -674,7 +502,6 @@ const refreshError = ref('')
 const loginError = ref('')
 const loginPending = ref(false)
 const busy = ref(false)
-const state = reactive({})
 const dialog = ref('')
 const dialogMounted = ref(false)
 let waveChart, waveChartBox, chartModule, waveRequest, timer, fileTimer, liveRequest, pageRequest, mqttRequest, projectStationsRequest
@@ -706,7 +533,7 @@ async function api(path, options = {}) {
 async function loadIngestHealth(parentSignal = session.signal) {
   if (healthLoading || parentSignal.aborted) return
   healthLoading = true
-  const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(statusTimeoutMs)])
+  const signal = statusSignal(parentSignal)
   try {
     const data = await (await api('ingest/health', { signal })).json()
     if (!parentSignal.aborted) {
@@ -723,7 +550,7 @@ async function loadIngestHealth(parentSignal = session.signal) {
     healthLoading = false
   }
 }
-async function load(refreshLive = true, background = false, cursors = fileCursors.value) {
+async function load(refreshLive = true, background = false, requestedPage = filePage.value) {
   if (!authorization.value || recovery.value) return
   const target = page.value
   if (refreshLive && (target === 'overview' || target === 'stations')) loadLive()
@@ -739,7 +566,7 @@ async function load(refreshLive = true, background = false, cursors = fileCursor
   try {
     if (target === 'overview') {
       const read = path => api(path, {
-        signal: AbortSignal.any([request.signal, AbortSignal.timeout(statusTimeoutMs)]),
+        signal: statusSignal(request.signal),
       }).then(response => response.json())
       const overview = read('overview').then(data => {
         if (!request.signal.aborted) state.overview = data
@@ -780,16 +607,21 @@ async function load(refreshLive = true, background = false, cursors = fileCursor
       if (!settingsStatus.storage.dirty) {
         Object.assign(settingsForm, {
           storage: settings.storage,
-          archive_targets: (settings.archive_targets ?? []).map(target => ({ ...target })),
-          archivetime: settings.archivetime,
           mqtt_max_past: settings.mqtt_max_past,
           MemoryCache: settings.MemoryCache,
           io_profile: settings.io_profile || 'standard',
-          archive_mib_s: settings.archive_mib_s ?? 0,
           mqtt_queue_mib: settings.mqtt_queue_mib,
           jopens_queue_packets: settings.jopens_queue_packets,
         })
         settingsStatus.storage.baseline = JSON.stringify(settingsValues('storage'))
+      }
+      if (!settingsStatus.archive.dirty) {
+        Object.assign(settingsForm, {
+          archive_targets: (settings.archive_targets ?? []).map(target => ({ ...target })),
+          archivetime: settings.archivetime,
+          archive_mib_s: settings.archive_mib_s ?? 0,
+        })
+        settingsStatus.archive.baseline = JSON.stringify(settingsValues('archive'))
       }
       if (!settingsStatus.mqtt.dirty) {
         const parsed = parseEndpoint(settings.mqtt_broker)
@@ -810,15 +642,22 @@ async function load(refreshLive = true, background = false, cursors = fileCursor
     } else {
       const refreshFileTotal = target === 'files' && (state.files?.total == null || Date.now() - fileTotalUpdatedAt >= 60_000)
       const query = target === 'files' ? `?${new URLSearchParams({
-        ...fileQuery.value, limit: filePageSize.value, cursor: cursors.at(-1),
+        ...fileQuery.value, limit: filePageSize.value, offset: (requestedPage - 1) * filePageSize.value,
+        sort: fileOrder.value.key, order: fileOrder.value.descending ? 'desc' : 'asc',
         include_total: refreshFileTotal ? '1' : '0',
       })}` : ''
-      const result = await (await api(target + query, options)).json()
+      const pinned = target === 'files' && waveChoices.value.length > 0
+      if (pinned) {
+        options.method = 'POST'
+        options.headers = { 'Content-Type': 'application/json' }
+        options.body = JSON.stringify({ ids: [...waveChoiceIDs.value], order: activeOrder.value })
+      }
+      const result = await (await api((pinned ? 'files/query' : target) + query, options)).json()
       if (request.signal.aborted) return
       if (target === 'files') {
         if (result.total == null) result.total = state.files?.total
         else fileTotalUpdatedAt = Date.now()
-        fileCursors.value = cursors
+        filePage.value = requestedPage
       }
       state[target] = result
     }
@@ -845,7 +684,7 @@ async function loadLive(background = false) {
   liveLoading.value = !background
   const preview = page.value === 'overview'
   try {
-    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(statusTimeoutMs)])
+    const signal = statusSignal(request.signal)
     const data = await (await api(preview ? 'stations/live?preview=1' : 'stations/live', { signal })).json()
     if (!request.signal.aborted) { live.value = { ...data, preview }; liveError.value = '' }
   } catch (err) {
@@ -884,6 +723,7 @@ async function loadMQTT() {
 
 function refreshPage() {
   loadMQTT()
+  if (directoryVisible.value) return browseDirectory(directoryParts.value)
   load()
   if (activeProjectId.value && !savingProjectStation.value) loadProjectStations()
 }
@@ -1008,7 +848,7 @@ function logout() {
   savingProjectStation.value = false
   waveChoices.value = []
   waveRows.value = []
-  fileCursors.value = ['']
+  filePage.value = 1
   for (const key of Object.keys(state)) delete state[key]
   authorization.value = ''
   recovery.value = null
@@ -1041,7 +881,7 @@ async function save() {
     if (requestSession.signal.aborted) return
     if (originalId && id !== originalId && fileQuery.value.project === originalId) {
       fileQuery.value = { ...fileQuery.value, project: id }
-      fileCursors.value = ['']
+      filePage.value = 1
       state.files = null
     }
     projectNotice.value = originalId ? '项目已更新' : '项目已创建'
@@ -1140,45 +980,103 @@ const directoryCount = ref(0)
 const directoryQuery = ref('')
 const directoryLoading = ref(false)
 const directoryError = ref('')
-const directoryPage = ref(1)
-const directoryLimit = 100
-const directoryList = ref(null)
+const fileOrder = ref({ key: 'start', descending: true })
+const directoryOrder = ref({ key: 'name', descending: false })
+const selectedOrder = ref(null)
+const activeOrder = computed(() => selectedOrder.value ?? (directoryVisible.value ? directoryOrder.value : fileOrder.value))
+const directoryColumns = columns.files.filter(([key]) => key !== 'project')
+const listColumns = computed(() => directoryVisible.value ? directoryColumns : columns[page.value])
+const nameOrder = new Intl.Collator('zh-CN', { numeric: true })
 const directoryMatches = computed(() => {
   const term = directoryQuery.value.trim().toLowerCase()
-  return term ? directoryEntries.value.filter(item => item.name.toLowerCase().includes(term)) : directoryEntries.value
+  const matches = term ? directoryEntries.value.filter(item => item.name.toLowerCase().includes(term)) : directoryEntries.value
+  if (!waveChoices.value.length) return matches
+  const selected = [], others = []
+  for (const item of matches) {
+    if (waveChoiceIDs.value.has(item.id)) selected.push(item)
+    else others.push(item)
+  }
+  if (selectedOrder.value) selected.sort(compareDirectory(selectedOrder.value))
+  return selected.concat(others)
 })
-const directoryRows = computed(() => directoryMatches.value.slice((directoryPage.value - 1) * directoryLimit, directoryPage.value * directoryLimit))
+const { page: directoryPage, pages: directoryPages, shown: directoryRows, pageSize: directoryLimit } =
+  usePagedRows(directoryMatches, 100, [directoryQuery])
 let directoryRequest
 
-function showDirectoryPage(number) {
-  directoryPage.value = number
-  if (directoryList.value) directoryList.value.scrollTop = 0
+
+function compareDirectory({ key, descending }) {
+  const direction = descending ? -1 : 1
+  return (a, b) => {
+    if (a.folder !== b.folder) return a.folder ? -1 : 1
+    const byName = nameOrder.compare(a.name, b.name)
+    if (key === 'name') return direction * byName
+    if (a.folder) return byName
+    const left = a[key], right = b[key]
+    if (left == null || right == null) return (left == null) - (right == null) || byName
+    const difference = typeof left === 'string' ? nameOrder.compare(left, right) : left - right
+    return direction * difference || byName
+  }
+}
+
+function sortFiles(key) {
+  const current = activeOrder.value
+  const descending = current.key === key ? !current.descending : !['name', 'project', 'station', 'channel'].includes(key)
+  const order = { key, descending }
+  if (waveChoices.value.length) {
+    selectedOrder.value = order
+  } else if (directoryVisible.value) {
+    directoryOrder.value = order
+    directoryEntries.value = [...directoryEntries.value].sort(compareDirectory(order))
+  } else {
+    fileOrder.value = order
+  }
+  if (directoryVisible.value) directoryPage.value = 1
+  else load(false, false, 1)
+}
+
+function switchFileView(directory) {
+  if (directory === directoryVisible.value) return
+  waveChoices.value = []
+  directoryVisible.value = directory
+  if (directory) browseDirectory([], '')
+  else load(false)
 }
 
 async function browseDirectory(path, location = directoryTarget.value) {
   directoryRequest?.abort()
   directoryRequest = new AbortController()
   const { signal } = directoryRequest
-  directoryVisible.value = true
   directoryLoading.value = true
   directoryError.value = ''
-  if (location !== directoryTarget.value || path !== directoryParts.value) directoryQuery.value = ''
+  const refresh = path === directoryParts.value && location === directoryTarget.value
   directoryTarget.value = location
   directoryParts.value = path
-  showDirectoryPage(1)
-  directoryEntries.value = []
+  if (!refresh) {
+    directoryQuery.value = ''
+    directoryPage.value = 1
+    directoryEntries.value = []
+  }
   try {
-    const params = new URLSearchParams({ path: path.join('/') || '.', target: location })
+    const params = new URLSearchParams({ path: path.join('/') || '.', target: location, details: '1' })
     const result = await (await api('files/directory?' + params, { signal })).json()
     if (signal.aborted) return
     directoryTargets.value = result.targets
     directoryCount.value = result.files.length
-    directoryEntries.value = [
+    const entries = [
       ...result.folders.map(name => ({ name, folder: true })),
-      ...result.files.map(name => ({ name, folder: false })),
-    ]
+      ...result.files.map(file => ({
+        ...file, folder: false,
+        start: file.start ? Date.parse(file.start) / 1000 : null,
+        sample_rate_hz: file.delta > 0 ? 1 / file.delta : null,
+        recorded_points: file.missing == null ? null : file.points - file.missing,
+      })),
+    ].sort(compareDirectory(directoryOrder.value))
+    directoryEntries.value = entries
   } catch (err) {
-    if (!signal.aborted) directoryError.value = err.message
+    if (!signal.aborted) {
+      directoryEntries.value = []
+      directoryError.value = err.message
+    }
   } finally {
     if (!signal.aborted) directoryLoading.value = false
   }
@@ -1189,6 +1087,7 @@ watch(directoryVisible, visible => {
   if (!visible) {
     directoryRequest?.abort()
     directoryEntries.value = []
+    waveChoices.value = []
   }
 })
 watch([page, authorization, recovery], () => {
@@ -1206,27 +1105,26 @@ function searchFiles() {
   waveChoices.value = []
   fileQuery.value = { ...fileQuery.value, q: filter.value, from: fileFrom.value, to: fileTo.value, hour: fileHour.value }
   fileTracksToday = fileFrom.value === chinaDate(6) && fileTo.value === chinaDate()
-  fileCursors.value = ['']
+  filePage.value = 1
   state.files = null
   load()
 }
 
-function nextFiles() {
-  const cursor = state.files?.next_cursor
-  if (cursor && !busy.value) load(false, false, [...fileCursors.value, cursor])
-}
-
-function previousFiles() {
-  if (fileCursors.value.length > 1 && !busy.value) load(false, false, fileCursors.value.slice(0, -1))
+function changeFilePage(number) {
+  if (!busy.value && number !== filePage.value) load(false, false, number)
 }
 
 function setPageSize(count) {
+  if (directoryVisible.value) {
+    directoryLimit.value = count
+    return
+  }
   if (page.value !== 'files') {
     stationPageSize.value = count
     return
   }
   filePageSize.value = count
-  fileCursors.value = ['']
+  filePage.value = 1
   state.files = null
   load()
 }
@@ -1236,7 +1134,7 @@ function showProjectFiles(project) {
   state.files = null
   waveChoices.value = []
   if (page.value === 'files') {
-    fileCursors.value = ['']
+    filePage.value = 1
     load()
   } else {
     navigate('files')
@@ -1316,25 +1214,30 @@ async function testMQTT() {
     if (!active.signal.aborted) probe.error = e.message
   } finally { probe.busy = false }
 }
-function useMaximumIO() {
-  settingsForm.io_profile = 'maximum'
-  settingsForm.MemoryCache = Math.max(2048, Number(settingsForm.MemoryCache) || 0)
-  settingsForm.mqtt_queue_mib = Math.max(256, Number(settingsForm.mqtt_queue_mib) || 0)
-  settingsForm.archive_mib_s = Math.min(20, Number(settingsForm.archive_mib_s) || 20)
+function fillCollectionDefaults() {
+  Object.assign(settingsForm, {
+    io_profile: 'standard', MemoryCache: 1024, mqtt_queue_mib: 128,
+    jopens_queue_packets: 4096, mqtt_max_past: '720h',
+  })
   markSettingsDirty('storage')
 }
 
 function settingsValues(section) {
-  return section === 'service' ? { ...serviceForm } : section === 'storage' ? {
-    storage: settingsForm.storage,
+  if (section === 'service') return { ...serviceForm }
+  if (section === 'archive') return {
     archive_targets: settingsForm.archive_targets.map(target => ({ ...target, min_free_gib: Number(target.min_free_gib) || 0 })),
-    archivetime: settingsForm.archivetime, mqtt_max_past: settingsForm.mqtt_max_past,
+    archivetime: settingsForm.archivetime,
+    archive_mib_s: Number(settingsForm.archive_mib_s),
+  }
+  if (section === 'storage') return {
+    storage: settingsForm.storage,
+    mqtt_max_past: settingsForm.mqtt_max_past,
     MemoryCache: Number(settingsForm.MemoryCache),
     io_profile: settingsForm.io_profile,
-    archive_mib_s: Number(settingsForm.archive_mib_s),
     mqtt_queue_mib: Number(settingsForm.mqtt_queue_mib),
     jopens_queue_packets: Number(settingsForm.jopens_queue_packets),
-  } : {
+  }
+  return {
     mqtt_broker: mqttAddress.value,
     mqtt_client_id: settingsForm.mqtt_client_id.trim(),
     mqtt_keep_alive_seconds: Number(settingsForm.mqtt_keep_alive_seconds),
@@ -1349,8 +1252,11 @@ function canSaveSettings(section) {
   if (!state.settings || !settingsStatus[section].dirty) return false
   if (section === 'service') return Object.values(serviceForm).every(value => String(value ?? '').trim())
   if (section === 'storage') {
-    return ['storage', 'archivetime', 'mqtt_max_past', 'MemoryCache', 'archive_mib_s', 'mqtt_queue_mib', 'jopens_queue_packets']
-      .every(key => String(settingsForm[key] ?? '').trim()) &&
+    return !settingsStatus.archive.saving && ['storage', 'mqtt_max_past', 'MemoryCache', 'mqtt_queue_mib', 'jopens_queue_packets']
+      .every(key => String(settingsForm[key] ?? '').trim())
+  }
+  if (section === 'archive') {
+    return !settingsStatus.storage.saving && settingsForm.archivetime.trim() && String(settingsForm.archive_mib_s ?? '').trim() &&
       settingsForm.archive_targets.every(target => target.id.trim() && target.path.trim())
   }
   return !!mqttTopics.value.length && !!settingsForm.mqtt_keep_alive_seconds && !!settingsForm.mqtt_reconnect_seconds &&
@@ -1413,7 +1319,7 @@ async function saveSettings(section) {
       await loadMQTT()
     }
     const cacheMessage = result.frame_cache_pending ? '波形缓存容量正在更新。' : result.frame_cache_applied ? '波形缓存容量已生效。' : ''
-    const archiveMessage = section === 'storage' ? (result.archive_targets_pending ? '归档位置已提交在线切换。' : result.archive_targets_applied ? '归档位置已生效。' : '') : ''
+    const archiveMessage = section === 'archive' ? (result.archive_targets_pending ? '归档位置已提交在线切换。' : result.archive_targets_applied ? '归档位置已生效。' : '') : ''
     const address = section === 'service' && values.listen !== state.settings.listen ? ' 请通过新监听地址访问管理台。' : ''
     Object.assign(status, { dirty: false, message: '已保存。' + cacheMessage + archiveMessage + address })
     if (address) return
@@ -1429,11 +1335,11 @@ function addArchiveTarget() {
   let number = 1
   while (used.has(`nas-${number}`)) number++
   settingsForm.archive_targets.push({ id: `nas-${number}`, path: '', min_free_gib: 0 })
-  markSettingsDirty('storage')
+  markSettingsDirty('archive')
 }
 function removeArchiveTarget(index) {
   settingsForm.archive_targets.splice(index, 1)
-  markSettingsDirty('storage')
+  markSettingsDirty('archive')
 }
 function openHourReview(review) {
   hourReview.value = review
@@ -1449,10 +1355,15 @@ function toggleWaveChoice(row) {
   } else {
     waveChoices.value = [...waveChoices.value, row]
   }
+  if (!directoryVisible.value) load(false, false, 1)
+}
+
+function clearFileSelection() {
+  waveChoices.value = []
+  if (!directoryVisible.value) load(false, false, 1)
 }
 
 function preview(rows) {
-  waveCalibration.value = ''
   waveRows.value = rows
   wavePage.value = 1
   dialog.value = 'wave'
@@ -1510,7 +1421,7 @@ async function drawWave() {
       waveChartBox = box
     }
     waveChart.resize()
-    waveChart.draw(waveTraces.value, waveNormalization.value, waveGain.value, waveRows.value, countsPerMV.value)
+    waveChart.draw(waveTraces.value, waveNormalization.value, waveGain.value, waveRows.value)
   } catch {
     chartModule = null
     if (waveBox.value === box && dialog.value === 'wave') waveError.value = '波形图加载失败，请重试。'
@@ -1532,14 +1443,10 @@ watch(dialog, value => {
 watch([dialog, waveRows, wavePage, waveInterval, waveSampling], () => {
   if (dialog.value === 'wave') loadWave()
 })
-watch([waveTraces, waveNormalization, waveGain, countsPerMV], drawWave, { flush: 'post' })
+watch([waveTraces, waveNormalization, waveGain], drawWave, { flush: 'post' })
 const resize = () => { if (waveChart) drawWave() }
 
 // Watchers
-watch([stationSearch, stationFilter, stationPageSize], () => { stationPage.value = 1 })
-watch(stationPageCount, count => { stationPage.value = Math.min(stationPage.value, count) })
-watch(projectStationSearch, () => { projectStationPage.value = 1 })
-watch(projectStationPageCount, count => { projectStationPage.value = Math.min(projectStationPage.value, count) })
 watch(activeProjectId, id => {
   projectStationsRequest?.abort()
   projectStations.value = null
@@ -1576,7 +1483,7 @@ watch(page, name => {
   cancelLoading()
   history.replaceState(null, '', `#${name}`)
   if (name === 'files') {
-    fileCursors.value = ['']
+    filePage.value = 1
     state.files = null
   }
   if (name === 'stations') {
@@ -1585,7 +1492,8 @@ watch(page, name => {
   }
   load()
 })
-watch(waveChoices, () => {
+watch(waveChoices, choices => {
+  if (!choices.length) selectedOrder.value = null
   cancelBatch()
   batchIndex.value = 0
   batchError.value = ''
@@ -1600,8 +1508,8 @@ onMounted(() => {
     if (page.value !== 'files' && !busy.value && !pageRequest) load(false, true)
   }, refreshSeconds * 1000)
   fileTimer = setInterval(() => {
-    if (!authorization.value || page.value !== 'files' || busy.value || pageRequest) return
-    if (fileTracksToday && fileCursors.value.length === 1 && fileQuery.value.to !== chinaDate()) {
+    if (!authorization.value || page.value !== 'files' || directoryVisible.value || busy.value || pageRequest) return
+    if (fileTracksToday && filePage.value === 1 && fileQuery.value.to !== chinaDate()) {
       const { from, to } = fileQuery.value
       if (fileFrom.value === from) fileFrom.value = chinaDate(6)
       if (fileTo.value === to) fileTo.value = chinaDate()
@@ -1688,7 +1596,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             <article class="online-card">
               <button class="online-metric" @click="navigate('stations')">
                 <span class="metric-label"><CircleCheck class="metric-icon" aria-hidden="true" />在线台站<ArrowRight class="station-arrow" aria-hidden="true" /></span>
-                <span class="metric-value">{{ cacheCount(live?.online) }} <small>台</small></span>
+                <span class="metric-value">{{ formatCount(live?.online) }} <small>台</small></span>
               </button>
             </article>
             <article>
@@ -1702,7 +1610,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               <div class="metric-value">{{ value ?? '—' }} <small>{{ unit }}</small></div>
             </article>
           </div>
-          <p v-if="ingestHealthUnavailable && healthUpdated" class="failure" role="status">采集统计暂不可用，以下显示 {{ cacheUpdateFormat.format(healthUpdated) }} 的数据。</p>
+          <p v-if="ingestHealthUnavailable && healthUpdated" class="failure" role="status">采集统计暂不可用，以下显示 {{ statusClock.format(healthUpdated) }} 的数据。</p>
           <article class="ingest-panel ingest-dashboard" aria-labelledby="ingest-health-title">
             <section class="panel volume-panel" :class="{ 'ingest-alert': ingestAlert }">
               <div class="panel-heading status-heading">
@@ -1713,7 +1621,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               </div>
               <template v-if="visibleMinutes.length">
                 <div class="trend-heading">
-                  <strong>每分钟提交量 <small v-if="ingestPeak">峰值 {{ cacheCount(ingestPeak) }}</small></strong>
+                  <strong>每分钟提交量 <small v-if="ingestPeak">峰值 {{ formatCount(ingestPeak) }}</small></strong>
                   <div class="trend-period" role="group" aria-label="提交量时间范围">
                     <button v-for="n in [15, 30, 60]" :key="n" :aria-pressed="trendMinutes === n" @click="trendMinutes = n">{{ n }} 分钟</button>
                   </div>
@@ -1724,23 +1632,21 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                   <div class="ingest-chart" role="img" aria-label="每分钟提交量，颜色对应采集状态">
                     <span v-for="row in visibleMinutes" :key="row.minute"
                       :class="row.color"
-                      :style="{ height: row.color === 'missing' ? '8%' : ingestBar(row) }"
-                      :title="`${minuteLabel(row.minute)} · ${row.label}${row.color === 'missing' ? '' : ` · 提交 ${row.submitted} · 写入 ${row.written} · 丢弃 ${row.dropped} · 空报文 ${row.empty_payload ?? 0} · 入队 ${row.push_max_ms ?? 0} ms`}`"></span>
+                      :style="{ height: row.color === 'missing' ? '8%' : barHeight(row.submitted, ingestPeak, row.color) }"
+                      :title="`${clock(row.minute)} · ${row.label}${row.color === 'missing' ? '' : ` · 提交 ${row.submitted} · 写入 ${row.written} · 丢弃 ${row.dropped} · 空报文 ${row.empty_payload ?? 0} · 入队 ${row.push_max_ms ?? 0} ms`}`"></span>
                   </div>
                 </div>
                 <div class="trend-times" aria-hidden="true">
-                  <span v-for="minute in trendTicks" :key="minute">{{ minuteLabel(minute) }}</span>
+                  <span v-for="minute in trendTicks" :key="minute">{{ clock(minute) }}</span>
                 </div>
-                <ul class="ingest-legend" aria-label="采集状态图例">
-                  <li v-for="(label, color) in ingestLabels" :key="color"><i :class="color" aria-hidden="true"></i>{{ label }}</li>
-                </ul>
+                <IngestLegend :labels="ingestLabels" />
               </template>
               <p v-else class="panel-empty" role="status">{{ ingestHealthUnavailable ? '暂时无法读取采集统计' : '等待采集统计写入…' }}</p>
             </section>
             <section class="panel cache-health" aria-labelledby="cache-health-title">
               <div class="cache-health-heading">
                 <h3 id="cache-health-title"><Box aria-hidden="true" />波形缓存</h3>
-                <span v-if="cacheCurrent" class="config-path">{{ cacheUpdateFormat.format(cacheCurrent.updated_at * 1000) }} 更新</span>
+                <span v-if="cacheCurrent" class="config-path">{{ statusClock.format(cacheCurrent.updated_at * 1000) }} 更新</span>
               </div>
               <template v-if="cacheCurrent">
                 <div class="cache-columns">
@@ -1768,13 +1674,13 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <dl class="cache-metrics">
                   <div>
                     <dt>缓存报文</dt>
-                    <dd>{{ cacheCount(cacheCurrent.packets) }} <small>条</small></dd>
-                    <small v-if="cacheMinute">近 1 分钟清理 {{ cacheCount(cacheMinute.evicted) }} 条</small>
+                    <dd>{{ formatCount(cacheCurrent.packets) }} <small>条</small></dd>
+                    <small v-if="cacheMinute">近 1 分钟清理 {{ formatCount(cacheMinute.evicted) }} 条</small>
                   </div>
                   <div>
                     <dt>数据回补</dt>
-                    <dd>{{ cacheCount(cacheMinute?.replayed_windows) }} <small>个区间</small></dd>
-                    <small v-if="cacheMinute">巡检 {{ cacheCount(cacheMinute.checked_windows) }} 个区间</small>
+                    <dd>{{ formatCount(cacheMinute?.replayed_windows) }} <small>个区间</small></dd>
+                    <small v-if="cacheMinute">巡检 {{ formatCount(cacheMinute.checked_windows) }} 个区间</small>
                   </div>
                 </dl>
               </template>
@@ -1813,24 +1719,24 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               </div>
               <div class="table-scroll"><table>
                 <thead><tr><th scope="col">台站</th><th scope="col">时间越界</th><th scope="col">格式错误</th><th scope="col">空报文</th><th scope="col">详情</th></tr></thead>
-                <tbody><tr v-for="row in ingestStations" :key="row.station">
-                  <td>{{ row.station }}</td><td>{{ row.stale }}</td><td>{{ row.invalid }}</td><td>{{ row.empty_payload ?? 0 }}</td>
+                <tbody><tr v-for="row in ingestStations" :key="row.station"
+                  :class="{ 'payload-error': row.invalid > 0 || row.empty_payload > 0 }">
+                  <td>{{ row.station }}</td>
+                  <td v-for="key in ['stale', 'invalid', 'empty_payload']" :key="key" :class="{ 'loss-count': row[key] > 0 }">
+                    {{ row[key] ?? 0 }}
+                  </td>
                   <td class="detail-cell" :title="row.detail">{{ row.detail || '—' }}</td>
                 </tr></tbody>
               </table></div>
             </section>
           </article>
-          <Jopens view="status" :api="api" @review="openHourReview">
-            <template #trend="{ metric, rows }">
-              <MetricTrend :metric="metric" :rows="rows" />
-            </template>
-          </Jopens>
+          <Jopens view="status" :api="api" @review="openHourReview" />
           <article class="panel table-panel">
             <div class="panel-heading station-heading status-heading">
               <h2>在线台站 <span class="badge good" v-if="live">{{ live.online }} 台</span> <span v-if="live" class="config-path">每 {{ realtimeRefreshSeconds }} 秒刷新 · 近 {{ live.window_seconds }} 秒波形</span></h2>
             </div>
             <p v-if="stationDetailsFailed" role="alert" class="failure">
-              台站资料刷新失败。{{ stationDetailsUpdated ? '归档信息可能已过期，上次更新于北京时间 ' + cacheUpdateFormat.format(stationDetailsUpdated) : '归档信息暂不可用' }}。
+              台站资料刷新失败。{{ stationDetailsUpdated ? '归档信息可能已过期，上次更新于北京时间 ' + statusClock.format(stationDetailsUpdated) : '归档信息暂不可用' }}。
             </p>
             <div class="table-scroll live-table">
               <table>
@@ -1886,14 +1792,14 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               :aria-pressed="settingsSection === key" @click="settingsSection = key">
               <component :is="Icon" aria-hidden="true" />
               {{ label }}
-              <span v-if="settingsStatus[key]?.dirty" class="settings-unsaved" title="有未保存的更改" aria-label="有未保存的更改"></span>
+              <span v-if="settingsStatus[key]?.dirty || (key === 'storage' && settingsStatus.archive.dirty)" class="settings-unsaved" title="有未保存的更改" aria-label="有未保存的更改"></span>
             </button>
           </nav>
 
           <div v-if="settingsSection === 'runtime'" class="settings-content">
             <div class="settings-metrics" aria-label="运行摘要">
               <article class="panel settings-metric">
-                <h2>本地缓冲</h2>
+                <h2>本地磁盘</h2>
                 <p class="settings-metric-value">{{ size(state.storage?.available) }} <small>可用</small></p>
                 <p class="config-path">{{ state.storage?.path || '—' }}</p>
                 <p v-if="state.storage?.capacity" class="config-path">总容量 {{ size(state.storage.capacity) }}</p>
@@ -1903,9 +1809,9 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               </article>
               <article class="panel settings-metric">
                 <h2>SAC 文件</h2>
-                <p class="settings-metric-value">{{ cacheCount(state.storage?.files) }} <small>个</small></p>
+                <p class="settings-metric-value">{{ formatCount(state.storage?.files) }} <small>个</small></p>
                 <p class="config-path">已索引 {{ size(state.storage?.indexed_bytes) }}</p>
-                <p class="config-path">到期待封存 {{ cacheCount(state.storage?.pending_archives) }} 路小时波形</p>
+                <p class="config-path">到期待封存 {{ formatCount(state.storage?.pending_archives) }} 路小时波形</p>
                 <p v-if="state.storage?.oldest_pending_hour" class="config-path">最早 {{ show(state.storage.oldest_pending_hour, 'seen') }}</p>
               </article>
               <article class="panel settings-metric">
@@ -1951,12 +1857,12 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                     </div>
                     <div>
                       <dt>待转存</dt>
-                      <dd>{{ target.counts_ready ? cacheCount(target.pending_files) + ' 个' : '—' }}</dd>
+                      <dd>{{ target.counts_ready ? formatCount(target.pending_files) + ' 个' : '—' }}</dd>
                       <dd v-if="target.counts_ready" class="config-path">{{ size(target.pending_bytes) }}</dd>
                     </div>
                     <div>
                       <dt>已转存</dt>
-                      <dd>{{ target.counts_ready ? cacheCount(target.archived_files) + ' 个' : '—' }}</dd>
+                      <dd>{{ target.counts_ready ? formatCount(target.archived_files) + ' 个' : '—' }}</dd>
                       <dd v-if="target.counts_ready" class="config-path">{{ size(target.archived_bytes) }}</dd>
                     </div>
                   </dl>
@@ -1978,11 +1884,11 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             </section>
           </div>
 
-          <form v-else-if="settingsSection === 'storage'" class="panel settings-config interactive-form" @submit.prevent="saveSettings('storage')">
-            <section aria-labelledby="settings-buffer-title">
+          <div v-else-if="settingsSection === 'storage'" class="settings-content">
+            <form class="panel settings-config interactive-form" aria-labelledby="settings-buffer-title" @submit.prevent="saveSettings('storage')">
               <div class="panel-heading settings-section-heading">
                 <h2 id="settings-buffer-title">本地采集</h2>
-                <ElButton native-type="button" :disabled="!state.settings || settingsStatus.storage.saving" @click="useMaximumIO">填入低频写入配置</ElButton>
+                <ElButton native-type="button" :disabled="!state.settings || settingsStatus.storage.saving" @click="fillCollectionDefaults">默认参数</ElButton>
               </div>
               <fieldset class="settings-edit-fields settings-buffer-fields" :disabled="settingsStatus.storage.saving">
                 <label>本地缓冲路径
@@ -1996,10 +1902,6 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                     <option value="maximum">低频写入 · 30 秒 / 256 MiB</option>
                   </select>
                   <span class="settings-note">每路独立计量。延长合并时间会增加断电时未落盘的数据量。</span>
-                </label>
-                <label>归档总限速（MiB/s）
-                  <ElInput v-model="settingsForm.archive_mib_s" aria-label="归档总限速（MiB/s）" type="number" min="0" max="1024" step="1" required @input="markSettingsDirty('storage')" />
-                  <span class="settings-note">0 表示不限速。启用限速后，实时写入繁忙时自动降速。</span>
                 </label>
                 <label>波形缓存容量（MiB）
                   <ElInput v-model="settingsForm.MemoryCache" aria-label="波形缓存容量（MiB）" type="number" min="1" step="1" required @input="markSettingsDirty('storage')" />
@@ -2017,38 +1919,47 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                   <ElInput v-model="settingsForm.mqtt_max_past" aria-label="MQTT 迟到接收时限" placeholder="例如 720h" @input="markSettingsDirty('storage')" />
                   <span class="settings-note">超过时限的 MQTT 数据将被忽略，保存后生效。</span>
                 </label>
-                <label>归档等待期
-                  <ElInput v-model="settingsForm.archivetime" aria-label="归档等待期" placeholder="例如 24h" @input="markSettingsDirty('storage')" />
-                  <span class="settings-note">归档前额外保留 2 小时缓冲，保存后生效。</span>
-                </label>
               </fieldset>
-            </section>
-            <section aria-labelledby="settings-archive-title">
+              <div class="settings-actions">
+                <p v-if="settingsStatus.storage.error" class="failure" role="alert">{{ settingsStatus.storage.error }}</p>
+                <p v-else-if="settingsStatus.storage.message" class="success-note" role="status">{{ settingsStatus.storage.message }}</p>
+                <ElButton class="save-button" type="primary" native-type="submit" :loading="settingsStatus.storage.saving" :disabled="!canSaveSettings('storage')">保存采集设置</ElButton>
+              </div>
+            </form>
+            <form class="panel settings-config interactive-form" aria-labelledby="settings-archive-title" @submit.prevent="saveSettings('archive')">
               <div class="panel-heading settings-section-heading">
-                <div>
-                  <h2 id="settings-archive-title">归档位置</h2>
-                  <p class="settings-note">保存后在线切换归档位置，已转存的文件仍从原位置读取。</p>
-                </div>
-                <ElButton native-type="button" :icon="Plus" :disabled="!state.settings || settingsStatus.storage.saving || settingsForm.archive_targets.length >= 32"
+                <h2 id="settings-archive-title">归档设置</h2>
+                <ElButton native-type="button" :icon="Plus" :disabled="!state.settings || settingsStatus.archive.saving || settingsForm.archive_targets.length >= 32"
                   @click="addArchiveTarget">添加归档位置</ElButton>
               </div>
-              <fieldset class="settings-edit-fields settings-target-form" :disabled="settingsStatus.storage.saving">
+              <fieldset class="settings-edit-fields settings-buffer-fields" :disabled="settingsStatus.archive.saving">
+                <label>归档等待期
+                  <ElInput v-model="settingsForm.archivetime" aria-label="归档等待期" placeholder="例如 24h" @input="markSettingsDirty('archive')" />
+                  <span class="settings-note">归档前额外保留 2 小时缓冲，保存后生效。</span>
+                </label>
+                <label>归档总限速（MiB/s）
+                  <ElInput v-model="settingsForm.archive_mib_s" aria-label="归档总限速（MiB/s）" type="number" min="0" max="1024" step="1" required @input="markSettingsDirty('archive')" />
+                  <span class="settings-note">0 表示不限速。启用限速后，实时写入繁忙时自动降速。</span>
+                </label>
+              </fieldset>
+              <fieldset class="settings-edit-fields settings-target-form" :disabled="settingsStatus.archive.saving">
+                <p class="settings-note">保存后在线切换归档位置，已转存的文件仍从原位置读取。</p>
                 <p v-if="!settingsForm.archive_targets.length" class="settings-note">暂无已配置的归档位置。</p>
                 <div v-for="(target, index) in settingsForm.archive_targets" :key="index" class="archive-target-fields">
-                  <label>位置编号<ElInput v-model="target.id" :aria-label="'位置 ' + (index + 1) + ' 编号'" @input="markSettingsDirty('storage')" /></label>
-                  <label>路径<ElInput v-model="target.path" :aria-label="'位置 ' + (index + 1) + ' 路径'" placeholder="服务器上的绝对路径" @input="markSettingsDirty('storage')" /></label>
-                  <label>最低剩余 GiB<ElInput v-model.number="target.min_free_gib" :aria-label="'位置 ' + (index + 1) + ' 最低剩余空间'" type="number" min="0" step="1" @input="markSettingsDirty('storage')" /></label>
+                  <label>位置编号<ElInput v-model="target.id" :aria-label="'位置 ' + (index + 1) + ' 编号'" @input="markSettingsDirty('archive')" /></label>
+                  <label>路径<ElInput v-model="target.path" :aria-label="'位置 ' + (index + 1) + ' 路径'" placeholder="服务器上的绝对路径" @input="markSettingsDirty('archive')" /></label>
+                  <label>最低剩余 GiB<ElInput v-model.number="target.min_free_gib" :aria-label="'位置 ' + (index + 1) + ' 最低剩余空间'" type="number" min="0" step="1" @input="markSettingsDirty('archive')" /></label>
                   <ElButton native-type="button" @click="removeArchiveTarget(index)">移除</ElButton>
                 </div>
                 <p v-if="settingsForm.archive_targets.length" class="settings-note">编号以英文字母或数字开头，可含短横线和下划线，最多 64 位，大小写视为相同。</p>
               </fieldset>
-            </section>
-            <div class="settings-actions">
-              <p v-if="settingsStatus.storage.error" class="failure" role="alert">{{ settingsStatus.storage.error }}</p>
-              <p v-else-if="settingsStatus.storage.message" class="success-note" role="status">{{ settingsStatus.storage.message }}</p>
-              <ElButton class="save-button" type="primary" native-type="submit" :loading="settingsStatus.storage.saving" :disabled="!canSaveSettings('storage')">保存存储设置</ElButton>
-            </div>
-          </form>
+              <div class="settings-actions">
+                <p v-if="settingsStatus.archive.error" class="failure" role="alert">{{ settingsStatus.archive.error }}</p>
+                <p v-else-if="settingsStatus.archive.message" class="success-note" role="status">{{ settingsStatus.archive.message }}</p>
+                <ElButton class="save-button" type="primary" native-type="submit" :loading="settingsStatus.archive.saving" :disabled="!canSaveSettings('archive')">保存归档设置</ElButton>
+              </div>
+            </form>
+          </div>
 
           <div v-else-if="settingsSection === 'service'" class="settings-content">
             <form class="panel settings-config interactive-form" @submit.prevent="changeAccount">
@@ -2192,8 +2103,8 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                   </div>
                 </div>
                 <dl class="project-summary-metrics">
-                  <div><dt><Connection aria-hidden="true" />台站</dt><dd>{{ projectStations?.length.toLocaleString('zh-CN') ?? '—' }}</dd></div>
-                  <div><dt><Document aria-hidden="true" />SAC 文件</dt><dd>{{ activeProject.files.toLocaleString('zh-CN') }}</dd></div>
+                  <div><dt><Connection aria-hidden="true" />台站</dt><dd>{{ formatCount(projectStations?.length) }}</dd></div>
+                  <div><dt><Document aria-hidden="true" />SAC 文件</dt><dd>{{ formatCount(activeProject.files) }}</dd></div>
                   <div><dt><Box aria-hidden="true" />归档数据量</dt><dd>{{ size(activeProject.bytes) }}</dd></div>
                 </dl>
               </section>
@@ -2261,9 +2172,13 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
           <button type="button" :aria-pressed="stationSource === 'mqtt'" @click="stationSource = 'mqtt'"><Connection />MQTT 台站</button>
           <button type="button" :aria-pressed="stationSource === 'jopens'" @click="stationSource = 'jopens'"><DataLine />JOPENS 台站</button>
         </nav>
+        <nav v-if="page === 'files'" class="settings-navigation" aria-label="SAC 文件视图">
+          <button type="button" :aria-pressed="!directoryVisible" @click="switchFileView(false)"><Search />文件检索</button>
+          <button type="button" :aria-pressed="directoryVisible" @click="switchFileView(true)"><FolderOpened />目录索引</button>
+        </nav>
         <Jopens ref="jopensStations" view="stations" v-if="page === 'stations' && stationSource === 'jopens'"
-          :api="api" :projects-for-station="projectsForStation" :station-filters="StationFilters" :realtime-refresh-seconds="realtimeRefreshSeconds" />
-        <article v-else class="panel table-panel" :class="{ 'mqtt-stations': page === 'stations' }">
+          :api="api" :projects-for-station="projectsForStation" />
+        <article v-else class="panel table-panel" :class="{ 'mqtt-stations': page === 'stations', 'file-panel': page === 'files', 'directory-panel': directoryVisible }" :aria-label="directoryVisible ? 'SAC 文件目录索引' : undefined">
           <template v-if="page === 'stations'">
             <div class="panel-heading station-heading">
               <h2>MQTT 台站列表 <span v-if="stationLive" class="badge good">在线 {{ stationLive.online }} 台</span></h2>
@@ -2272,19 +2187,29 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             <StationFilters v-model:search="stationSearch" v-model:filter="stationFilter" label="搜索 MQTT 台站" />
             <p v-if="liveError" class="failure" role="status">台站在线状态暂不可用</p>
           </template>
-          <form v-if="page==='files'" class="panel-heading search archive-search" @submit.prevent="searchFiles">
-            <label>起始日期 <input v-model="fileFrom" type="date" required /></label>
-            <label>结束日期 <input v-model="fileTo" type="date" required /></label>
-            <label>小时（北京时间）
-              <select v-model="fileHour">
-                <option value="">全部小时</option>
-                <option v-for="hour in fileHours" :key="hour" :value="hour">{{ hour }}:00–{{ hour }}:59</option>
+          <form v-if="page==='files'" class="panel-heading search archive-search" @submit.prevent="directoryVisible ? browseDirectory(directoryParts) : searchFiles()">
+            <template v-if="directoryVisible">
+              <select aria-label="存储位置" :value="directoryTarget" @change="browseDirectory([], $event.target.value)">
+                <option value="">本地磁盘</option>
+                <option v-for="id in directoryTargets" :key="id" :value="id">归档 · {{ id }}</option>
               </select>
-            </label>
-            <ElInput v-model="filter" :prefix-icon="Search" aria-label="搜索文件" placeholder="按文件名或台站搜索" clearable />
-            <ElButton type="primary" native-type="submit" :disabled="busy">搜索</ElButton>
+              <ElInput v-model="directoryQuery" :prefix-icon="Search" placeholder="筛选当前目录的文件或子目录" clearable
+                aria-label="筛选当前目录" />
+              <ElButton native-type="button" :icon="RefreshRight" :loading="directoryLoading" @click="browseDirectory(directoryParts)">刷新</ElButton>
+            </template>
+            <template v-else>
+              <label>起始日期 <input v-model="fileFrom" type="date" required /></label>
+              <label>结束日期 <input v-model="fileTo" type="date" required /></label>
+              <label>小时（北京时间）
+                <select v-model="fileHour">
+                  <option value="">全部小时</option>
+                  <option v-for="hour in fileHours" :key="hour" :value="hour">{{ hour }}:00–{{ hour }}:59</option>
+                </select>
+              </label>
+              <ElInput v-model="filter" :prefix-icon="Search" aria-label="搜索文件" placeholder="按文件名或台站搜索" clearable />
+              <ElButton type="primary" native-type="submit" :disabled="busy">搜索</ElButton>
+            </template>
             <div class="file-batch-actions">
-              <ElButton type="primary" native-type="button" :icon="FolderOpened" @click="browseDirectory([], '')">目录索引</ElButton>
               <ElButton native-type="button" :type="canCompareWaves ? 'primary' : undefined" :disabled="!canCompareWaves" @click="preview(waveChoices)">对比波形<span v-if="waveChoices.length">（{{ waveChoices.length }}）</span></ElButton>
               <ElButton native-type="button" :type="waveChoices.length ? 'primary' : undefined" :icon="Download" :disabled="!waveChoices.length" :loading="downloadingFiles" @click="downloadSelected">
                 {{ downloadingFiles ? '正在下载' : batches.length && batchIndex === batches.length ? '重新下载' : batches.length > 1 ? '下载第 ' + (batchIndex + 1) + ' 批' : '批量下载' }}
@@ -2292,11 +2217,27 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               <ElButton v-if="downloadingFiles" native-type="button" @click="cancelBatch">取消下载</ElButton>
             </div>
           </form>
-          <p v-if="page === 'files' && waveChoices.length" class="settings-note" role="status">
+          <div v-if="directoryVisible" class="directory-info">
+            <nav class="directory-path" aria-label="目录路径">
+              <button @click="browseDirectory([])">根目录</button>
+              <template v-for="(part, i) in directoryParts" :key="i">
+                / <button @click="browseDirectory(directoryParts.slice(0, i + 1))">{{ part }}</button>
+              </template>
+            </nav>
+            <p v-if="directoryLoading" role="status">正在读取目录…</p>
+            <p v-else-if="directoryError" class="failure" role="alert">{{ directoryError }}</p>
+            <div v-else class="directory-summary" role="status">
+              <span>当前目录有 {{ directoryEntries.length - directoryCount }} 个子目录，{{ directoryCount }} 个 SAC 文件
+                <template v-if="directoryQuery.trim()"> · 匹配 {{ directoryMatches.length }} 项</template>
+              </span>
+            </div>
+          </div>
+          <p v-if="page === 'files' && waveChoices.length" class="file-selection" role="status">
             已选 {{ waveChoices.length }} 个文件，约 {{ size(selectedBytes) }} · 已发起 {{ batchIndex }}/{{ batches.length }} 批下载（每包最多 512 MiB，单文件直接下载）
+            <button type="button" class="link" :disabled="downloadingFiles" @click="clearFileSelection">清空选择</button>
           </p>
           <p v-if="page === 'files' && batchError" class="failure" role="alert">{{ batchError }}</p>
-          <div v-if="page === 'files' && fileQuery.project" class="project-file-filter">
+          <div v-if="page === 'files' && !directoryVisible && fileQuery.project" class="project-file-filter">
             <span class="badge">项目 {{ fileQuery.project }}</span>
             <button class="link" @click="showProjectFiles('')">查看全部项目</button>
           </div>
@@ -2306,18 +2247,34 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             <table>
               <thead>
                 <tr>
-                  <th v-for="[key, label] in columns[page]" :key="key" scope="col">{{ label }}</th>
+                  <th v-for="[key, label] in listColumns" :key="key" scope="col"
+                    :aria-sort="page === 'files' ? (key === activeOrder.key ? (activeOrder.descending ? 'descending' : 'ascending') : 'none') : undefined">
+                    <button v-if="page === 'files'" class="file-sort" type="button" @click="sortFiles(key)">
+                      {{ label }} <span aria-hidden="true">{{ key !== activeOrder.key ? '↕' : activeOrder.descending ? '↓' : '↑' }}</span>
+                    </button>
+                    <template v-else>{{ label }}</template>
+                  </th>
                   <th v-if="page === 'files'" class="file-actions-cell" scope="col">操作</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="(row, i) in rows" :key="page === 'stations' ? stationKey(row) : row.id ?? i">
-                  <td v-for="[key] in columns[page]" :key="key">
-                    <span v-if="key === 'status' && row.status" class="badge" :class="{ good: row.status === 'online' }">{{ row.status === 'online' ? '在线' : '离线' }}</span>
+                <tr v-for="(row, i) in rows" :key="page === 'stations' ? stationKey(row) : row.id ?? row.name ?? i"
+                  :class="{ 'file-selected': page === 'files' && waveChoiceIDs.has(row.id) }">
+                  <td v-for="[key] in listColumns" :key="key">
+                    <template v-if="directoryVisible && key === 'name'">
+                      <button v-if="row.folder" class="directory-entry link" type="button" @click="browseDirectory([...directoryParts, row.name])"><FolderOpened />{{ row.name }}/</button>
+                      <button v-else class="directory-entry link" type="button" :title="row.name" @click="preview([row])"><Document />{{ row.name }}</button>
+                      <small v-if="!row.folder" class="directory-meta">
+                        {{ showCell(row, 'station') }} · {{ showCell(row, 'channel') }} · {{ showCell(row, 'sample_rate_hz') }} · {{ size(row.size) }}<br>
+                        开始 {{ showCell(row, 'start') }}<br>
+                        总点数 {{ showCell(row, 'points') }} · 有效 {{ showCell(row, 'recorded_points') }} · 缺失 {{ showCell(row, 'missing') }}
+                      </small>
+                    </template>
+                    <StationStatus v-else-if="key === 'status'" :status="row.status" />
                     <template v-else>{{ showCell(row, key) }}</template>
                   </td>
                   <td v-if="page === 'files'" class="file-actions-cell">
-                    <div class="file-actions">
+                    <div v-if="!row.folder" class="file-actions">
                       <label class="file-action file-choice" data-tooltip="选择文件">
                         <input type="checkbox" :aria-label="`选择 ${row.name}`"
                           :checked="waveChoiceIDs.has(row.id)" @change="toggleWaveChoice(row)" />
@@ -2335,30 +2292,18 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               </tbody>
             </table>
           </div>
-          <div v-if="!rows.length" class="empty" role="status">
+          <div v-if="directoryVisible && !rows.length && !directoryError && !directoryLoading" class="empty" role="status">
+            <FolderOpened aria-hidden="true" />{{ directoryQuery.trim() ? '没有匹配项' : '此目录下没有子目录或 SAC 文件' }}
+          </div>
+          <div v-if="!directoryVisible && !rows.length" class="empty" role="status">
             <FolderOpened v-if="!busy" aria-hidden="true" />{{ busy ? '加载中…' : '暂无记录' }}
           </div>
-          <footer v-if="page === 'files' || page === 'stations'" class="pagination">
-            <div class="page-size">
-              <span>每页显示</span>
-              <ElSelect :model-value="page === 'files' ? filePageSize : stationPageSize" class="page-size-select" size="small"
-                :aria-label="page === 'files' ? '每页显示文件数' : '每页显示台站数'"
-                placement="top-start" :fallback-placements="['top-end']" @update:model-value="setPageSize">
-                <ElOption v-for="count in pageSizes" :key="count" :value="count" :label="`${count} ${page === 'files' ? '个' : '台'}`" />
-              </ElSelect>
-            </div>
-            <template v-if="page === 'files'">
-              <span v-if="filePageCount === 0">共 0 页</span>
-              <span v-else>第 {{ fileCursors.length }} / {{ filePageCount ?? '—' }} 页</span>
-              <ElButton :disabled="busy || fileCursors.length === 1" @click="previousFiles">上一页</ElButton>
-              <ElButton :disabled="busy || !state.files?.next_cursor" @click="nextFiles">下一页</ElButton>
-            </template>
-            <template v-else>
-              <span>第 {{ stationPage }} / {{ stationPageCount }} 页</span>
-              <ElButton :disabled="stationPage === 1" @click="stationPage--">上一页</ElButton>
-              <ElButton :disabled="stationPage === stationPageCount" @click="stationPage++">下一页</ElButton>
-            </template>
-          </footer>
+          <PageNavigation v-if="directoryVisible" :total="directoryMatches.length" unit="项" :size="directoryLimit"
+            :page="directoryPage" :pages="directoryPages" @change="directoryPage = $event" @resize="setPageSize" />
+          <PageNavigation v-else-if="page === 'files'" :total="state.files?.total" unit="个文件" :size="filePageSize"
+            :page="filePage" :pages="filePageCount" :disabled="busy" @change="changeFilePage" @resize="setPageSize" />
+          <PageNavigation v-else-if="page === 'stations'" :total="filteredStations.length" unit="个台站" :size="stationPageSize"
+            :page="stationPage" :pages="stationPageCount" @change="stationPage = $event" @resize="setPageSize" />
         </article>
         </template>
         <KeepAlive>
@@ -2366,55 +2311,12 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
         </KeepAlive>
       </section>
     </main>
-    <ElDialog v-if="directoryVisible" v-model="directoryVisible" title="SAC 文件目录索引" width="min(94vw, 760px)"
-      class="console-dialog" append-to-body align-center>
-      <div class="directory-tools">
-        <select aria-label="存储位置" :value="directoryTarget" @change="browseDirectory([], $event.target.value)">
-          <option value="">本地缓冲目录</option>
-          <option v-for="id in directoryTargets" :key="id" :value="id">归档 · {{ id }}</option>
-        </select>
-        <ElInput v-model="directoryQuery" :prefix-icon="Search" placeholder="筛选当前目录的文件或子目录" clearable
-          aria-label="筛选当前目录" @input="showDirectoryPage(1)" />
-        <ElButton :icon="RefreshRight" :loading="directoryLoading" @click="browseDirectory(directoryParts)">刷新</ElButton>
-      </div>
-      <nav class="directory-path" aria-label="目录路径">
-        <button @click="browseDirectory([])">根目录</button>
-        <template v-for="(part, i) in directoryParts" :key="i">
-          / <button @click="browseDirectory(directoryParts.slice(0, i + 1))">{{ part }}</button>
-        </template>
-      </nav>
-      <p v-if="directoryLoading" role="status">正在读取目录…</p>
-      <p v-else-if="directoryError" class="failure" role="alert">{{ directoryError }}</p>
-      <template v-else>
-        <div class="directory-summary" role="status">
-          当前目录有 {{ directoryEntries.length - directoryCount }} 个子目录，{{ directoryCount }} 个 SAC 文件（不含子目录内文件）
-          <span v-if="directoryQuery.trim()"> · 匹配 {{ directoryMatches.length }} 项</span>
-        </div>
-        <div ref="directoryList" class="directory-list">
-          <p v-if="!directoryRows.length">{{ directoryQuery.trim() ? '没有匹配项' : '此目录下没有子目录或 SAC 文件' }}</p>
-          <template v-for="item in directoryRows" :key="item.name">
-            <button v-if="item.folder" @click="browseDirectory([...directoryParts, item.name])"><FolderOpened />{{ item.name }}/</button>
-            <div v-else><Document />{{ item.name }}</div>
-          </template>
-        </div>
-        <div v-if="directoryMatches.length > directoryLimit" class="directory-tools">
-          <ElButton :disabled="directoryPage === 1" @click="showDirectoryPage(directoryPage - 1)">上一页</ElButton>
-          {{ directoryPage }} / {{ Math.ceil(directoryMatches.length / directoryLimit) }}
-          <ElButton :disabled="directoryPage * directoryLimit >= directoryMatches.length" @click="showDirectoryPage(directoryPage + 1)">下一页</ElButton>
-        </div>
-      </template>
-    </ElDialog>
     <ElDialog v-if="dialogMounted" class="console-dialog" :class="{ 'wave-dialog': dialog === 'wave' }"
       :model-value="!!dialog" :title="dialogTitle"
       :width="dialog==='wave'?'min(96vw, 1500px)':'min(480px, 94vw)'" :align-center="dialog === 'wave'" append-to-body
       :show-close="!savingProject" :close-on-click-modal="!savingProject" :close-on-press-escape="!savingProject"
       @update:model-value="value => { if (!value && !savingProject) dialog = '' }" @opened="drawWave">
       <template v-if="dialog==='wave'">
-        <div class="wave-controls">
-          <label>标定系数 <input v-model="waveCalibration" type="number" min="0" step="any" placeholder="每毫伏计数"> count/mV</label>
-          <span aria-live="polite">{{ countsPerMV ? '纵轴单位 mV' : '纵轴单位 count，请输入正数换算为 mV' }}</span>
-          <span v-if="waveRows.length > 1" class="wave-interval">本次对比的所有波形共用该系数</span>
-        </div>
         <div class="wave-controls">
           <div class="wave-control-group" role="group" aria-label="归一化">
             <button type="button" :aria-pressed="waveNormalization==='station'" @click="waveNormalization='station'">单台归一化</button>
@@ -2443,7 +2345,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
           </ul>
         </div>
         <div v-show="waveLoading || waveTraces.length || waveError" class="wave-panel" :aria-busy="waveLoading">
-          <div ref="waveBox" class="wave-chart" role="img" aria-label="SAC 波形图，北京时间横轴" :style="{ visibility: !waveTraces.length || waveError ? 'hidden' : 'visible' }"></div>
+          <div ref="waveBox" class="wave-chart" role="img" aria-label="SAC 波形图，北京时间横轴" :style="{ minHeight: (waveTraces.length * 64 + 21) + 'px', visibility: !waveTraces.length || waveError ? 'hidden' : 'visible' }"></div>
           <p v-if="waveLoading && !waveTraces.length" class="wave-status" role="status">正在读取 SAC 波形…</p>
           <div v-else-if="waveError" class="wave-status" role="alert"><p>{{ waveError }}</p><button class="link" @click="loadWave()">重试</button></div>
         </div>
@@ -2468,35 +2370,41 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
 </template>
 
 <style>
-.metric-trend { margin:0; font-size:12px; color:var(--muted); min-width:0; }
-.metric-trend .trend-body, .metric-trend .trend-empty { height:25px; margin:4px 3px 3px; display:flex; }
-.metric-trend .trend-empty { justify-content:center; align-items:center; font-size:11px; }
-.metric-trend .plot { flex:1; position:relative; cursor:crosshair; min-width:0; }
-.metric-trend svg { width:100%; height:100%; overflow:visible; }
-.metric-trend svg * { vector-effect:non-scaling-stroke; }
-.metric-trend .dot { position:absolute; width:5px; height:5px; border-radius:50%; transform:translate(-50%,-50%); }
-.metric-trend .guide { position:absolute; inset:0 auto 0; border-left:1px dashed #8092b4; }
-.metric-trend output { position:absolute; bottom:100%; font-size:11px; left:0; z-index:1; padding:6px 9px; border-radius:6px; background:#243a58; color:white; pointer-events:none; }
-.metric-trend output.right { left:auto; right:0; }
-
-.station-filters,.station-filters .choices {display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:13px;color:var(--muted)}
-.station-filters {padding:0 20px 15px}
-.station-filters .el-input {width:240px}
-.station-filters .choices {gap:3px;background:#f2f6fb;padding:3px;border-radius:7px}
-.station-filters .choices button {padding:5px 12px;border:0;border-radius:5px;color:inherit;background:transparent}
-.station-filters .choices button[aria-pressed=true] {color:var(--accent);background:white;box-shadow:0 1px 4px #1839611c;font-weight:600}
-@container(max-width:850px){
-  .station-filters {padding-inline:12px}
-  .station-filters .choices button {padding-inline:8px}
+.file-panel { --file-inset: 20px; }
+.file-panel :is(.archive-search, .directory-info, .file-selection, .project-file-filter) { padding-inline: var(--file-inset); }
+.directory-info, .file-selection { padding-bottom: 14px; font-size: 13px; color: var(--muted); }
+.file-selection { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; line-height: 20px; }
+.directory-meta { display: none; }
+.directory-path, .directory-entry { display: flex; align-items: center; gap: 8px; }
+.directory-path { flex-wrap: wrap; margin-bottom: 10px; }
+.directory-path button, .file-sort { border: 0; background: transparent; padding: 0; color: var(--accent); font: inherit; }
+.directory-entry, .directory-path button { overflow-wrap: anywhere; white-space: normal; text-align: left; }
+.directory-entry svg { width: 17px; height: 17px; flex: none; }
+.directory-entry { color: var(--text); }
+.directory-entry svg, .directory-entry:hover { color: var(--accent); }
+.file-sort { color: inherit; }
+.file-sort span { color: var(--muted); }
+.file-sort:hover, th:not([aria-sort=none]) .file-sort span { color: var(--accent); }
+.directory-entry:hover, .directory-path button:hover { text-decoration: underline; }
+.directory-panel .file-table :is(th, td) { padding-inline: 8px; }
+.directory-panel .file-table td:first-child { min-width: 152px; }
+.directory-panel .file-table .file-actions-cell { position: sticky; right: 0; background: white; }
+.file-table tbody tr.file-selected td { background: var(--accent-soft); }
+.directory-panel .file-table th.file-actions-cell { background: var(--surface-tint); }
+@media (max-width: 760px) {
+  .file-panel { --file-inset: 12px; }
+  .directory-panel .archive-search { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .directory-panel .archive-search .el-input { grid-column: 1 / -1; grid-row: 2; }
+  .directory-panel .file-batch-actions { grid-column: 1 / -1; }
+  .directory-panel .file-table :is(table, tbody) { display: block; }
+  .directory-panel .file-table tr { display: flex; align-items: stretch; }
+  .directory-panel .file-table thead { display: block; overflow-x: auto; background: var(--surface-tint); }
+  .directory-panel .file-table thead tr { width: max-content; }
+  .directory-panel .file-table th.file-actions-cell,
+  .directory-panel .file-table td:not(:first-child):not(.file-actions-cell) { display: none; }
+  .directory-panel .file-table td:first-child { flex: 1; min-width: 0; white-space: normal; padding-right: 0; }
+  .directory-panel .file-table td.file-actions-cell { width: auto; display: flex; align-items: center; }
+  .directory-panel .directory-entry { max-width: 100%; }
+  .directory-meta { display: block; margin-top: 5px; color: var(--muted); font-size: 12px; line-height: 1.65; }
 }
-.directory-tools, .directory-path { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.directory-tools select { max-width: 100%; border: 1px solid var(--border); padding: 6px; border-radius: 5px; }
-.directory-tools .el-input { flex: 1 1 220px; }
-.directory-path { margin: 14px 0; }
-:is(.directory-path, .directory-list) > button { border: 0; padding: 0; background: transparent; color: var(--el-color-primary); cursor: pointer; font: inherit; overflow-wrap: anywhere; }
-:is(.directory-path, .directory-list) > button:hover { text-decoration: underline; }
-.directory-summary { color: var(--muted); font-size: 13px; }
-.directory-list { margin: 10px 0; max-height: 48vh; overflow: auto; }
-.directory-list > :is(button, div) { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 9px 4px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
-.directory-list svg { width: 17px; flex: none; }
 </style>

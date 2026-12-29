@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"os"
@@ -26,6 +27,7 @@ import (
 
 func (s *Server) fileRoutes(api *gin.RouterGroup) {
 	api.GET("/files", s.listFiles)
+	api.POST("/files/query", s.listFiles)
 	api.GET("/files/directory", s.listSACDirectory)
 	api.POST("/files/batch-download", s.downloadFiles)
 	api.GET("/files/:id/download", func(c *gin.Context) {
@@ -108,6 +110,9 @@ func openSACAt(rootPath, relative string) (*os.File, error) {
 }
 
 func (s *Server) openFile(c *gin.Context, id string, waveform bool) (*openArchiveFile, string, bool) {
+	if strings.HasPrefix(id, directoryPrefix) {
+		return s.openDirectoryFile(c, id, waveform)
+	}
 	if !protocol.ValidID(id) {
 		c.Status(404)
 		return nil, "", false
@@ -232,6 +237,11 @@ func (s *Server) listFiles(c *gin.Context) {
 	}
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
 	limit = min(max(1, limit), 1000)
+	offset, err := strconv.Atoi(c.DefaultQuery("offset", "0"))
+	if err != nil || offset < 0 || offset > math.MaxInt-limit-1 || (offset > 0 && afterID != "") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "分页偏移量无效，不能与游标同时使用"})
+		return
+	}
 	if s.catalog == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SAC 文件索引暂不可用"})
 		return
@@ -242,7 +252,40 @@ func (s *Server) listFiles(c *gin.Context) {
 		failed(c, err)
 		return
 	}
-	items, total, err := s.catalog.list(c.Request.Context(), from, end, hour, storageProject, keyword, after, afterID, limit+1, countTotal)
+	direction := c.DefaultQuery("order", "desc")
+	base := fileOrder{Key: c.DefaultQuery("sort", "start"), Descending: direction == "desc"}
+	if !base.valid() || (direction != "asc" && direction != "desc") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "排序参数无效"})
+		return
+	}
+	var ordering *fileOrdering
+	if c.Request.Method == http.MethodPost {
+		var selection struct {
+			IDs   []string  `json:"ids"`
+			Order fileOrder `json:"order"`
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<20)
+		if c.ShouldBindJSON(&selection) != nil || !selection.Order.valid() {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "勾选排序参数无效"})
+			return
+		}
+		pinned := make(map[string]bool, len(selection.IDs))
+		for _, id := range selection.IDs {
+			if !protocol.ValidID(id) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "文件 ID 无效"})
+				return
+			}
+			pinned[id] = true
+		}
+		ordering = &fileOrdering{base: base, selected: selection.Order, pinned: pinned, projects: publicNumbers}
+	} else if base.Key != "start" || !base.Descending {
+		ordering = &fileOrdering{base: base, projects: publicNumbers}
+	}
+	if ordering != nil && afterID != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "自定义排序请使用 offset 分页"})
+		return
+	}
+	items, total, err := s.catalog.list(c.Request.Context(), from, end, hour, storageProject, keyword, after, afterID, offset, limit+1, countTotal, ordering)
 	if err != nil {
 		failed(c, err)
 		return
@@ -250,8 +293,10 @@ func (s *Server) listFiles(c *gin.Context) {
 	next := ""
 	if len(items) > limit {
 		items = items[:limit]
-		last := items[limit-1]
-		next = base64.RawURLEncoding.EncodeToString([]byte(last.Start + "|" + last.ID))
+		if ordering == nil {
+			last := items[limit-1]
+			next = base64.RawURLEncoding.EncodeToString([]byte(last.Start + "|" + last.ID))
+		}
 	}
 	locations, err := s.fileStorageLocations(c.Request.Context(), items)
 	if err != nil {
@@ -377,22 +422,28 @@ func (s *Server) downloadFiles(c *gin.Context) {
 		return
 	}
 	defer s.downloadMu.Unlock()
-	if s.catalog == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SAC 文件索引暂不可用"})
-		return
-	}
 	seen := make(map[string]bool, len(request.IDs))
 	ids := make([]string, 0, len(request.IDs))
 	var estimated int64
 	for _, id := range request.IDs {
-		if !protocol.ValidID(id) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "文件编号无效"})
-			return
-		}
 		if seen[id] {
 			continue
 		}
 		seen[id] = true
+		if strings.HasPrefix(id, directoryPrefix) {
+			// Directory files may not be catalogued. addDownloadFile checks
+			// the actual size before writing each entry to the temporary ZIP.
+			ids = append(ids, id)
+			continue
+		}
+		if !protocol.ValidID(id) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "文件编号无效"})
+			return
+		}
+		if s.catalog == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "SAC 文件索引暂不可用"})
+			return
+		}
 		item, err := s.catalog.get(id)
 		if errors.Is(err, sql.ErrNoRows) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "所选 SAC 文件已不存在，请刷新列表后重试"})

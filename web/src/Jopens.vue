@@ -1,21 +1,17 @@
 <script setup>
+import PageNavigation, {
+  MetricTrend, StationFilters, StationStatus, useStationList, realtimeRefreshSeconds, statusClock, statusSignal,
+  barHeight, clock, formatCount, minuteTimeline, stationTime, IngestLegend,
+} from './Base.vue'
 import { computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ElButton from 'element-plus/es/components/button/index'
 import ElInput from 'element-plus/es/components/input/index'
 import { Clock, DataLine, CircleCheck, Tools, Download, Search, Connection, RefreshRight } from '@element-plus/icons-vue'
 
-function stationTime(value) {
-  if (!value) return '—'
-  const [time, fraction = ''] = value.split('.')
-  return time + '.' + fraction.slice(0, 6).padEnd(6, '0')
-}
-
 const props = defineProps({
   api: { type: Function, required: true },
   view: { type: String, default: 'status' },
   projectsForStation: Function,
-  stationFilters: Object,
-  realtimeRefreshSeconds: Number,
   review: Object,
 })
 const emit = defineEmits(['dirty','review','reviewed'])
@@ -25,9 +21,6 @@ const search = ref('')
 const controller = new AbortController()
 const read = async (path, signal = controller.signal) => (await props.api('jopens' + path, { signal })).json()
 const lastStatusUpdate = ref('')
-const statusClock = new Intl.DateTimeFormat('zh-CN', {
-  timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23',
-})
 let timer
 
 function errorText(err, fallback) {
@@ -45,7 +38,7 @@ async function refresh() {
   try {
     if (props.view === 'stations') await loadStations()
     else {
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)])
+      const signal = statusSignal(controller.signal)
       const snapshot = await read('/status', signal)
       signal.throwIfAborted()
       if (!snapshot?.auto || !snapshot.manual || !snapshot.integrity || !Array.isArray(snapshot.history)
@@ -59,7 +52,7 @@ async function refresh() {
   } catch (e) {
     error.value = errorText(e, data.value ? '状态更新失败。' : '状态更新失败，正在重试。')
   }
-  if (!controller.signal.aborted) timer = setTimeout(refresh, 3000)
+  if (!controller.signal.aborted) timer = setTimeout(refresh, realtimeRefreshSeconds * 1000)
 }
 onMounted(() => {
   if (props.view !== 'settings') refresh()
@@ -70,7 +63,7 @@ onActivated(() => {
   load()
   timer = setInterval(() => {
     if (history.value.running || isHistory.value) load()
-  }, 3000)
+  }, realtimeRefreshSeconds * 1000)
 })
 onDeactivated(() => clearInterval(timer))
 onBeforeUnmount(() => {
@@ -119,33 +112,25 @@ const liveRows = computed(() => {
 })
 const rounds = computed(() => data.value?.rounds ?? [])
 const lastRound = computed(() => rounds.value.at(-1))
-const clock = (seconds, precise = false) => new Date((seconds + 28800) * 1000).toISOString().slice(11, precise ? 19 : 16)
 const duration = seconds => seconds && seconds % 60 === 0 ? seconds / 60 + ' 分钟' : seconds + ' 秒'
-function number(value) { return value == null ? '—' : value.toLocaleString('zh-CN') }
 const countLabels = [['samples','接收'],['added','新增'],['duplicates','重复']]
-const legend = [['good','有收数'], ['warning','重连或重试'], ['danger','解码或写入失败'], ['idle','无收数'], ['missing','无统计']]
+const legend = { good:'有收数', warning:'重连或重试', danger:'解码或写入失败', idle:'无收数', missing:'无统计' }
 function countTip(row) {
-  return countLabels.map(([key,label]) => label + ' ' + number(row[key])).join(' · ')
+  return countLabels.map(([key,label]) => label + ' ' + formatCount(row[key])).join(' · ')
 }
 const queueCharts = [
   { id:'depth', title:'积压峰值', unit:'包', lines:[['queue_peak','积压峰值','var(--accent)']] },
   { id:'wait', title:'入队 / 等锁', unit:'ms', lines:[['wait_max_ms','入队','var(--accent)'],['lock_wait_max_ms','等锁','#d98924']] },
   { id:'write', title:'最长写入', unit:'ms', lines:[['write_max_ms','写入','#119887']] },
   { id:'adjust', title:'时间校正', unit:'包', lines:[['adjusted','校正','#6281da']] },
-].map(chart => ({ ...chart, format: value => number(value) + ' ' + chart.unit, empty:'暂无统计' }))
-const liveTimeline = computed(() => {
-  const byMinute = new Map(liveRows.value.map(r => [r.minute, r]))
-  return Array.from({length:60}, (_,i) => {
-    const minute = currentMinute.value - (59-i)*60
-    return { minute, sample:byMinute.get(minute) }
-  })
-})
+].map(chart => ({ ...chart, format: value => formatCount(value) + ' ' + chart.unit, empty:'暂无统计' }))
+const liveTimeline = computed(() => minuteTimeline(liveRows.value, currentMinute.value))
 const liveTrend = computed(() => {
   const peak = Math.max(0,...liveRows.value.map(r => r.samples || 0))
   const bars = liveTimeline.value.map(({minute, sample:row}) => {
     const tone = !row ? 'missing' : row.failed || row.decode_errors ? 'danger' : row.reconnects || row.write_retries ? 'warning' : row.samples ? 'good' : 'idle'
-    const height = row ? Math.max(tone === 'danger' || tone === 'warning' ? 12 : 4, 100*(row.samples || 0)/Math.max(peak,1))+'%' : '100%'
-    const tip = clock(minute) + ' · ' + (row ? countTip(row)+' · 重连 '+number(row.reconnects)+' · 写入失败 '+number(row.failed)+' · 写入重试 '+number(row.write_retries ?? 0)+' · 解码失败 '+number(row.decode_errors ?? 0)+(row.last_decode_error ? ' · '+row.last_decode_error : '') : '无统计')
+    const height = row ? barHeight(row.samples, peak, tone) : '100%'
+    const tip = clock(minute) + ' · ' + (row ? countTip(row)+' · 重连 '+formatCount(row.reconnects)+' · 写入失败 '+formatCount(row.failed)+' · 写入重试 '+formatCount(row.write_retries ?? 0)+' · 解码失败 '+formatCount(row.decode_errors ?? 0)+(row.last_decode_error ? ' · '+row.last_decode_error : '') : '无统计')
     return {minute,tone,height,tip}
   })
   return {bars:liveRows.value.length ? bars : [],peak}
@@ -156,9 +141,9 @@ const roundTrend = computed(() => {
   const width = Math.min(5, data.value.interval / 3600 * 69)
   const bars = rounds.value.map(row => ({
     left: Math.max(0,Math.min(100-width,(row.end-end+3600)/36-width/2))+'%',
-    width: width+'%', height: Math.max(4,100*row.samples/Math.max(1,peak))+'%',
+    width: width+'%', height: barHeight(row.samples, peak),
     tone: row.failed ? 'danger' : row.samples ? 'good' : 'idle',
-    tip: clock(row.start,true)+' – '+clock(row.end,true)+' · '+countTip(row)+' · 失败或缺测 '+number(row.failed)
+    tip: clock(row.start,true)+' – '+clock(row.end,true)+' · '+countTip(row)+' · 失败或缺测 '+formatCount(row.failed)
   }))
   return {bars,peak,end}
 })
@@ -168,29 +153,28 @@ const feeds = computed(() => {
     {
       key:'live', title:'实时采集', icon:DataLine, protocol:'SSS', state:phase.value,
       tone:s.error ? 'offline' : !s.enabled ? 'neutral' : !s.online || s.online < s.selected ? 'warning' : 'good',
-      metrics:[['在线 / 已选',s.online+' / '+s.selected],['速率（点/秒）',number(s.connected ? s.speed : 0)],['订阅方式',s.connected ? (s.wide ? '全站订阅' : s.compact ? '正则订阅' : '按台站订阅') : '未连接']],
+      metrics:[['在线 / 已选',s.online+' / '+s.selected],['速率（点/秒）',formatCount(s.connected ? s.speed : 0)],['订阅方式',s.connected ? (s.wide ? '全站订阅' : s.compact ? '正则订阅' : '按台站订阅') : '未连接']],
       period:'本分钟', range:clock(currentMinute.value,true)+' – '+clock(s.round_window_end,true),
       counts:live.value, trend:liveTrend.value, legend, empty:s.enabled ? '等待实时数据' : '实时采集已关闭',
       axis:clock(currentMinute.value-3540)+' – '+clock(currentMinute.value),
       info:[['最新波形',stationTime(s.last_received)],['最新数据',stationTime(s.last_sample)],
-        ['重连 / 写入失败',number(live.value?.reconnects)+' / '+number(live.value?.failed)+' 次'],
-        ['解码失败 / 写入重试',number(live.value?.decode_errors ?? 0)+' / '+number(live.value?.write_retries ?? 0)+' 次']]
+        ['重连 / 写入失败',formatCount(live.value?.reconnects)+' / '+formatCount(live.value?.failed)+' 次'],
+        ['解码失败 / 写入重试',formatCount(live.value?.decode_errors ?? 0)+' / '+formatCount(live.value?.write_retries ?? 0)+' 次']]
     },
     {
       key:'scheduled', title:'定时采集', icon:Clock, protocol:'AWS', state:scheduled.value,
       tone:a.error ? 'offline' : a.running ? 'good' : 'neutral',
-      metrics:[['已选通道',number(s.scheduled_count)],['采集周期',duration(s.interval)],['采集延迟',duration(s.delay)]],
+      metrics:[['已选通道',formatCount(s.scheduled_count)],['采集周期',duration(s.interval)],['采集延迟',duration(s.delay)]],
       period:'上一轮', range:r ? clock(r.start,true)+' – '+clock(r.end,true) : a.running ? '等待首轮完成' : '暂无记录',
-      counts:r, trend:roundTrend.value, empty:a.running ? '等待首轮采集完成' : '定时采集已关闭', legend:[['good','有收数'],['danger','失败或缺测'],['idle','无收数']],
+      counts:r, trend:roundTrend.value, empty:a.running ? '等待首轮采集完成' : '定时采集已关闭', legend:{ good:'有收数', danger:'失败或缺测', idle:'无收数' },
       axis:clock(s.round_window_end-3600)+' – '+clock(s.round_window_end),
       info:[['最新波形',stationTime(a.last_write)],a.current ? ['正在采集',a.current] : ['下次执行',a.running && a.next || '—'],
-        ['跳过 / 失败或缺测',r ? number(r.skipped)+' / '+number(r.failed)+' 次' : '—'],
-        ['与实时采集重叠',number(s.shared)+' 个通道'+(a.running && s.shared ? '，仅补缺测点' : '')]]
+        ['跳过 / 失败或缺测',r ? formatCount(r.skipped)+' / '+formatCount(r.failed)+' 次' : '—'],
+        ['与实时采集重叠',formatCount(s.shared)+' 个通道'+(a.running && s.shared ? '，仅补缺测点' : '')]]
     }
   ]
 })
 // Station and channel list
-const pageSize = 200
 const fileCounts = ref(null)
 let countsLoading = false
 async function refreshCounts() {
@@ -207,8 +191,6 @@ async function refreshCounts() {
 defineExpose({ refreshCounts })
 const menu = ref([])
 const stats = ref({})
-const filter = ref('all')
-const page = ref(1)
 const loading = ref(false)
 const menuError = ref('')
 async function reloadMenu() {
@@ -245,22 +227,12 @@ const rows = computed(() => [...new Set([...menu.value, ...Object.keys(stats.val
     rate: live?.rate || scheduled?.rate,
     mode: mode || (backfill ? '' : live || scheduled ? '已关闭' : '未选择'),
     supplement: backfill === 'manual' ? '手动补采中' : backfill === 'automatic' ? '自动补采中' : '',
-    online: enabled && online, offline: enabled && !online,
+    status: enabled ? (online ? 'online' : 'offline') : null,
   }
 }))
 const stationCountAll = computed(() => new Set(rows.value.map(row => row.station)).size)
-const onlineStationCount = computed(() => new Set(rows.value.filter(row => row.online).map(row => row.station)).size)
-const filtered = computed(() => {
-  const term = search.value.trim().toUpperCase()
-  const matching = term ? rows.value.filter(row => row.id.includes(term)) : rows.value
-  return filter.value === 'all' ? matching : matching.filter(row => row[filter.value])
-})
-const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize)))
-const shown = computed(() => filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize))
-if (props.view === 'stations') {
-  watch([search, filter], () => { page.value = 1 })
-  watch(pages, n => { page.value = Math.min(page.value, n) })
-}
+const onlineStationCount = computed(() => new Set(rows.value.filter(row => row.status === 'online').map(row => row.station)).size)
+const { search: stationSearch, filter, page, pageSize, filtered, pages, shown } = useStationList(rows, row => row.id)
 
 // Server, acquisition, repair and manual backfill settings
 const modes = [['live','实时采集',DataLine], ['scheduled','定时采集',Clock], ['history','手动补采',Download]]
@@ -458,7 +430,7 @@ async function action(kind) {
 <template>
   <section v-if="view === 'status'" class="panel ingest-panel jo-status">
     <div class="panel-heading status-heading">
-      <h2>JOPENS 运行状态 <span class="config-path">每 3 秒更新 · 近 60 分钟</span></h2>
+      <h2>JOPENS 运行状态 <span class="config-path">每 {{ realtimeRefreshSeconds }} 秒更新 · 近 60 分钟</span></h2>
     </div>
     <p v-if="error && data" class="status-stale" role="status">
       {{ error }} 显示上次更新的数据（北京时间 {{ lastStatusUpdate }}），正在重试。
@@ -476,21 +448,19 @@ async function action(kind) {
           </div>
           <div v-for="[key,label] in countLabels" :key="key" :title="feed.range">
             <dt>{{ feed.period }}{{ label }}（点）</dt>
-            <dd>{{ number(feed.counts?.[key]) }}</dd>
+            <dd>{{ formatCount(feed.counts?.[key]) }}</dd>
           </div>
         </dl>
         <div class="chart-heading">
           <strong>{{ feed.key==='live' ? '每分钟' : '每轮' }}接收点数</strong>
-          <small v-if="feed.trend.bars.length">峰值 {{ number(feed.trend.peak) }} 点</small>
+          <small v-if="feed.trend.bars.length">峰值 {{ formatCount(feed.trend.peak) }} 点</small>
         </div>
         <div class="ingest-chart" :class="{empty:!feed.trend.bars.length}" role="img" :aria-label="feed.title+'近 60 分钟接收点数'">
           <span v-for="(bar,i) in feed.trend.bars" :key="i" :class="bar.tone" :style="{height:bar.height,left:bar.left,width:bar.width}" :title="bar.tip"></span>
           <small v-if="!feed.trend.bars.length">{{ feed.empty }}</small>
         </div>
         <div v-if="feed.trend.bars.length" class="chart-foot">
-          <ul class="ingest-legend">
-            <li v-for="[color,label] in feed.legend" :key="color"><i :class="color"></i>{{ label }}</li>
-          </ul>
+          <IngestLegend :labels="feed.legend" />
           <small>{{ feed.axis }}</small>
         </div>
         <dl class="feed-info">
@@ -501,7 +471,7 @@ async function action(kind) {
       <section class="cache-health queue">
         <div class="cache-health-heading">
           <h3><Connection />实时接收队列</h3>
-          <small>积压 {{ number(data.queue_depth) }} / {{ number(data.queue_capacity) }} 包</small>
+          <small>积压 {{ formatCount(data.queue_depth) }} / {{ formatCount(data.queue_capacity) }} 包</small>
           <small>内存待写 {{ ((data.pending_bytes || 0) / 1048576).toFixed(2) }} / {{ data.buffer_limit / 1048576 }} MiB</small>
         </div>
         <div class="queue-charts">
@@ -509,10 +479,10 @@ async function action(kind) {
             <h4>{{ chart.title }}（{{ chart.unit }}）</h4>
             <strong>
               <span v-for="[key,label,color] in chart.lines" :key="key">
-                <i :style="{background:color}" :title="label"></i>{{ number(live?.[key]) }}
+                <i :style="{background:color}" :title="label"></i>{{ formatCount(live?.[key]) }}
               </span>
             </strong>
-            <slot v-if="liveRows.length" name="trend" :metric="chart" :rows="liveTimeline" />
+            <MetricTrend v-if="liveRows.length" :metric="chart" :rows="liveTimeline" />
           </section>
         </div>
         <p v-if="!liveRows.length"><small>近 60 分钟暂无队列统计</small></p>
@@ -523,10 +493,10 @@ async function action(kind) {
           <span class="badge" :class="{offline:integrity.unresolved,warn:integrity.current || integrity.retrying}">{{ !integrity.running ? '等待实时采集' : !integrity.enabled ? '已暂停' : integrity.current ? '处理中' : integrity.unresolved ? '存在未修复时段' : '监测中' }}</span>
         </div>
         <dl class="cache-metrics">
-          <div v-for="[key,label] in repairLabels" :key="key"><dt>{{ label }}</dt><dd :class="{unresolved:key==='unresolved' && integrity[key]}">{{ integrity.running ? number(integrity[key]) : '—' }}</dd></div>
+          <div v-for="[key,label] in repairLabels" :key="key"><dt>{{ label }}</dt><dd :class="{unresolved:key==='unresolved' && integrity[key]}">{{ integrity.running ? formatCount(integrity[key]) : '—' }}</dd></div>
         </dl>
         <div class="hour-line">
-          <span>本次监测补回 <b>{{ integrity.running ? number(integrity.added) : '—' }}</b> 点</span>
+          <span>本次监测补回 <b>{{ integrity.running ? formatCount(integrity.added) : '—' }}</b> 点</span>
           <small title="实时写入优先，迟到数据写入后只补剩余缺点。">按通道和 5 分钟时段统计</small>
         </div>
         <p v-if="integrity.current">正在处理 {{ integrity.current }}</p>
@@ -541,17 +511,17 @@ async function action(kind) {
         </div>
         <dl class="cache-metrics hour-grid">
             <div v-for="[key,label,n] in hourSummary" :key="key">
-              <dt><i :class="key" />{{ label }}</dt><dd>{{ number(n) }} <small v-if="n != null">个通道</small></dd>
+              <dt><i :class="key" />{{ label }}</dt><dd>{{ formatCount(n) }} <small v-if="n != null">个通道</small></dd>
             </div>
         </dl>
         <p v-if="data.hour_error" class="failure">无法读取整小时核验记录</p>
         <template v-else-if="hour?.selected">
           <div class="hour-bar" aria-hidden="true">
-            <span v-for="[key,label,n] in hourSummary" :key="key" :class="key" :style="{flex:n}" :title="label+' '+number(n)"></span>
+            <span v-for="[key,label,n] in hourSummary" :key="key" :class="key" :style="{flex:n}" :title="label+' '+formatCount(n)"></span>
           </div>
           <div class="hour-line">
             <span>已核验 {{ hour.complete + hour.partial.length }} / {{ hour.selected }} 个通道</span>
-            <span v-if="hour.expected">缺 {{ number(hour.missing) }} 点</span>
+            <span v-if="hour.expected">缺 {{ formatCount(hour.missing) }} 点</span>
             <button v-if="hour.partial.length" @click="emit('review',hour)">选取缺测通道补采</button>
           </div>
         </template>
@@ -566,9 +536,9 @@ async function action(kind) {
         </div>
         <dl class="cache-metrics">
           <div><dt>首轮进度</dt><dd>{{ percent(data.manual.done_seconds,data.manual.total_seconds) }}</dd></div>
-          <div><dt>接收样点</dt><dd>{{ data.manual.total_seconds ? number(data.manual.samples) : '—' }}</dd></div>
-          <div><dt>新增样点</dt><dd>{{ data.manual.total_seconds ? number(data.manual.added) : '—' }}</dd></div>
-          <div><dt title="失败或缺测次数">失败或缺测</dt><dd :class="{loss:data.manual.failed}">{{ data.manual.total_seconds ? number(data.manual.failed) : '—' }}</dd></div>
+          <div><dt>接收样点</dt><dd>{{ data.manual.total_seconds ? formatCount(data.manual.samples) : '—' }}</dd></div>
+          <div><dt>新增样点</dt><dd>{{ data.manual.total_seconds ? formatCount(data.manual.added) : '—' }}</dd></div>
+          <div><dt title="失败或缺测次数">失败或缺测</dt><dd :class="{loss:data.manual.failed}">{{ data.manual.total_seconds ? formatCount(data.manual.failed) : '—' }}</dd></div>
         </dl>
         <progress v-if="data.manual.total_seconds" :value="data.manual.done_seconds" :max="data.manual.total_seconds" aria-label="手动补采首轮进度" />
         <p v-if="!data.manual.total_seconds"><small>可从完整性核验中选取缺测通道，或在设置中指定时段。</small></p>
@@ -583,7 +553,7 @@ async function action(kind) {
       <span>{{ stationCountAll }} 台 · {{ rows.length }} 个通道</span>
       <small>实时状态每 {{ realtimeRefreshSeconds }} 秒刷新</small>
     </div>
-    <component :is="stationFilters" v-model:search="search" v-model:filter="filter" label="搜索 JOPENS 台站" />
+    <StationFilters v-model:search="stationSearch" v-model:filter="filter" label="搜索 JOPENS 台站" />
     <p v-if="error || menuError" class="failure" role="alert">{{ error || menuError }}</p>
     <div v-if="!error" class="table-scroll">
       <table aria-label="JOPENS 实时通道">
@@ -599,12 +569,12 @@ async function action(kind) {
           <tr v-for="r in shown" :key="r.id" class="station-row">
             <td>{{ r.station }}</td>
             <td data-label="项目" class="station-project">{{ projectsForStation(r.stationCode) || '—' }}</td>
-            <td class="connection"><span v-if="r.online || r.offline" class="badge" :class="r.online ? 'good' : 'offline'">{{ r.online ? '在线' : '离线' }}</span><span v-else>—</span></td>
+            <td class="connection"><StationStatus :status="r.status" /></td>
             <td data-label="位置码">{{ r.location || '—' }}</td>
             <td data-label="分量">{{ r.channel }}</td>
             <td data-label="采样率">{{ r.rate ? r.rate + ' Hz' : '—' }}</td>
             <td data-label="采集模式">{{ r.mode }}<span v-if="r.supplement" class="supplement">{{ r.supplement }}</span></td>
-            <td class="file-count" data-label="SAC 文件数">{{ fileCounts ? number(fileCounts[r.id] ?? 0) : '—' }}</td>
+            <td class="file-count" data-label="SAC 文件数">{{ fileCounts ? formatCount(fileCounts[r.id] ?? 0) : '—' }}</td>
             <td class="timestamp" data-label="最新波形时间">{{ stationTime(r.live?.written) }}</td>
             <td class="timestamp" data-label="最新数据时间">{{ stationTime(r.live?.latest) }}</td>
           </tr>
@@ -612,11 +582,8 @@ async function action(kind) {
         </tbody>
       </table>
     </div>
-    <footer v-if="pages > 1 && !error" class="pagination">
-      <span>共 {{ filtered.length }} 个通道 · 第 {{ page }} / {{ pages }} 页</span>
-      <ElButton :disabled="page === 1" @click="page--">上一页</ElButton>
-      <ElButton :disabled="page >= pages" @click="page++">下一页</ElButton>
-    </footer>
+    <PageNavigation v-if="!error && filtered.length" :total="filtered.length" unit="个通道" :size="pageSize"
+      :page="page" :pages="pages" @change="page = $event" @resize="pageSize = $event" />
   </article>
   <div v-else class="interactive-form jo">
     <p v-if="!config" :class="error ? 'failure' : 'panel-empty'">{{ error || '正在读取设置…' }}</p>
@@ -812,7 +779,7 @@ async function action(kind) {
 .jo-status .ingest-chart.empty {background:#f6f9fd;border:none;border-radius:6px}
 .jo-status .ingest-chart span {max-width:none;min-width:0}
 .jo-status .ingest-chart span.missing {background:#eef3fa;height:100%}
-.jo-status .ingest-legend .missing {background:#e2eaf4}
+.jo-status .ingest-legend :deep(.missing) {background:#e2eaf4}
 .jo-status .feed .good {--ingest-color:var(--bar)}
 .jo-status .ingest-chart span:hover {filter:brightness(.85)}
 .jo-status .scheduled .ingest-chart span {position:absolute;bottom:0}

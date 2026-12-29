@@ -115,6 +115,18 @@ func TestDirectWriterFillsLateSamplesIntoOneSAC(t *testing.T) {
 }
 
 func TestLiveIngestDecodesStationAndWritesCurrentSAC(t *testing.T) {
+	hour := time.Now().UTC().Truncate(time.Hour)
+	t.Run("within hour", func(t *testing.T) {
+		checkLivePacketSAC(t, hour.Add(time.Minute), 60*250+384)
+	})
+	t.Run("across hour", func(t *testing.T) {
+		// At 250 Hz, only the first 250 of 384 samples fit in the last second.
+		checkLivePacketSAC(t, hour.Add(time.Hour-time.Second), 3600*250, 384-250)
+	})
+}
+
+func checkLivePacketSAC(t *testing.T, now time.Time, pointsByHour ...int) {
+	t.Helper()
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -130,8 +142,7 @@ func TestLiveIngestDecodesStationAndWritesCurrentSAC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().UTC()
-	hour := now.UTC().Truncate(time.Hour).Unix()
+	hour := now.Truncate(time.Hour)
 	collector := &Collector{
 		archive: archive,
 		maxPast: time.Hour, maxFuture: time.Minute,
@@ -147,30 +158,31 @@ func TestLiveIngestDecodesStationAndWritesCurrentSAC(t *testing.T) {
 		t.Fatalf("decoded frames=%d error=%v", len(frames), err)
 	}
 	buffer.add(station, now, frames)
-	if len(buffer.Groups) != 1 {
-		t.Fatalf("decoded trace groups=%d, want 1", len(buffer.Groups))
+	if len(buffer.Groups) != len(pointsByHour) {
+		t.Fatalf("decoded trace groups=%d, want %d", len(buffer.Groups), len(pointsByHour))
 	}
 	if err := archive.applyDirect(context.Background(), root, buffer); err != nil {
 		t.Fatal(err)
 	}
-	key := Key{hour, "191B000A", "EHZ", 250}
-	file, err := root.Open(archiveName(key))
-	if err != nil {
-		t.Fatal(err)
-	}
-	info, err := file.Stat()
-	if err != nil {
+	for i, wantPoints := range pointsByHour {
+		key := Key{hour.Add(time.Duration(i) * time.Hour).Unix(), "191B000A", "EHZ", 250}
+		file, err := root.Open(archiveName(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := file.Stat()
+		if err != nil {
+			file.Close()
+			t.Fatal(err)
+		}
+		header, err := sac.ReadPrefix(file, info.Size())
 		file.Close()
-		t.Fatal(err)
-	}
-	header, err := sac.ReadPrefix(file, info.Size())
-	file.Close()
-	wantPoints := int(now.Truncate(time.Second).Sub(time.Unix(hour, 0).UTC())*250/time.Second) + 384
-	if err != nil {
-		t.Fatal(err)
-	}
-	if header.Points != wantPoints {
-		t.Fatalf("live SAC points=%d want=%d err=%v", header.Points, wantPoints, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header.Points != wantPoints {
+			t.Fatalf("live SAC hour=%d points=%d want=%d", key.Hour, header.Points, wantPoints)
+		}
 	}
 }
 

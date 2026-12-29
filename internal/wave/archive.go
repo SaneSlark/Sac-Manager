@@ -27,6 +27,7 @@ type Archive struct {
 	liveHour         int64
 	liveOwners       map[int64]map[Key]bool
 	liveOwnersMu     sync.Mutex
+	localDirsMu      sync.RWMutex // Protect day removal against concurrent hour creation.
 	hoursMu          sync.Mutex
 	hours            map[int64]*hourGate
 	finalizeCursor   directHourCursor
@@ -111,10 +112,12 @@ func NewArchive(db *sql.DB, project, storage string) (*Archive, error) {
 	return &Archive{db: db, reader: db, project: project, storage: storage}, nil
 }
 
+const hourDirLayout = "2006-01-02/15"
+
 func archiveName(key Key) string {
 	local := time.Unix(key.Hour, 0).In(sac.China)
 	name := fmt.Sprintf("%s_%s_%s_%dHz_%d.sac", local.Format("20060102.150405"), stationNode(key.Node), key.Channel, key.Rate, key.Rate*3600)
-	return path.Join(local.Format("2006-01-02/15"), name)
+	return path.Join(local.Format(hourDirLayout), name)
 }
 
 // Keep the original source-specific database key and download ID independent

@@ -272,7 +272,11 @@ func (a *Archive) writeDirectSegment(ctx context.Context, root *os.Root, data *s
 			first = last
 			continue
 		}
-		if err := root.MkdirAll(path.Dir(names[first]), 0750); err != nil {
+		dir := path.Dir(names[first])
+		a.localDirsMu.RLock()
+		err = root.MkdirAll(dir, 0750)
+		a.localDirsMu.RUnlock()
+		if err != nil {
 			if ctx.Err() != nil {
 				return nil, err
 			}
@@ -284,7 +288,6 @@ func (a *Archive) writeDirectSegment(ctx context.Context, root *os.Root, data *s
 		}
 		// Bound open descriptors even when thousands of stations arrive at once.
 		const syncGroup = 64
-		dir := path.Dir(names[first])
 		for lo := first; lo < last; lo += syncGroup {
 			shard := names[lo:min(lo+syncGroup, last)]
 			type result struct {
