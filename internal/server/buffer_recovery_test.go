@@ -129,6 +129,23 @@ func TestBufferRecoveryThroughAdmin(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(source, "trace.sac")); err != nil || string(data) != "old" {
 		t.Fatal("source changed")
 	}
+	if _, err = current.db.Exec("INSERT INTO wave_live_paths(relative,file_id) VALUES('preserve.sac','pending')"); err != nil {
+		t.Fatal(err)
+	}
+	if err = ctl.stop(); err != nil {
+		t.Fatal(err)
+	}
+	ctl.pauseBuffer(storageFailure(simulatedSQLiteError(4874)))
+	view = call("GET", api, pass, nil, 200)
+	if view["retry_only"] != true || call("GET", "/api/storage", pass, nil, 503)["retry_only"] != true {
+		t.Fatal("expected disk recovery page")
+	}
+	req["revision"] = view["revision"]
+	call("PUT", api, pass, req, 200)
+	call("GET", "/healthz", "", nil, 200)
+	if err = ctl.current.server.db.QueryRow("SELECT count(*) FROM wave_live_paths WHERE relative='preserve.sac'").Scan(&n); err != nil || n != 1 {
+		t.Fatal("disk retry pruned index", n, err)
+	}
 }
 
 func TestBufferIndexRetainsLocalAndArchive(t *testing.T) {

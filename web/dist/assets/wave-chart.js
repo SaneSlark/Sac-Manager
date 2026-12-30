@@ -36311,7 +36311,7 @@ function createWaveChart(box) {
 			const grid = [], xAxis = [], yAxis = [], series = [], graphic = [];
 			const gap = 22;
 			const rowHeight = (box.clientHeight - 43 - gap * (traces.length - 1)) / traces.length;
-			const labelWidth = traces.length > 1 ? 94 : 77;
+			const labelWidth = traces.some(({ row }) => row.jopens) ? 115 : traces.length > 1 ? 94 : 77;
 			traces.forEach(({ header, trace, row }, index) => {
 				const top = 5 + index * (rowHeight + gap);
 				const bottom = index === traces.length - 1;
@@ -36320,7 +36320,7 @@ function createWaveChart(box) {
 				const scale = gain / ((normalization === "global" ? globalPeak : trace.peak) || 1);
 				const station = row.station || header.station;
 				const channel = row.channel || header.channel;
-				const label = traces.length === 1 ? station : [station, channel].filter(Boolean).join(" ");
+				const label = row.jopens || (traces.length === 1 ? station : [station, channel].filter(Boolean).join(" "));
 				let nextGap = 0;
 				const data = trace.indices.map((sample, i) => {
 					const time = offset + sample * step;

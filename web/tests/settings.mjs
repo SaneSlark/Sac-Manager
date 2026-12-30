@@ -122,6 +122,73 @@ direct:
     await page.setViewportSize({ width: 1280, height: 720 })
   })
 
+  await t.test('在线台站实时波形可以暂停、恢复和关闭', async () => {
+    const list = /\/api\/stations\/live(\?preview=1)?$/
+    const wave = '**/api/stations/live/waveform?*'
+    const station = { network: 'AA', station_group: '01', station: 'ABCD' }
+    const items = [station, { ...station, station: 'FFFF' }]
+    let online = items
+    const seen = new Set()
+    let requests = 0
+    await page.route(list, route => route.fulfill({ json: { online: online.length, items: online, window_seconds: 90 } }))
+    await page.route(wave, route => {
+      const params = Object.fromEntries(new URL(route.request().url()).searchParams)
+      assert.deepEqual(params, items.find(item => item.station === params.station))
+      seen.add(params.station)
+      requests++
+      return route.fulfill({ json: [{
+        header: { start: new Date().toISOString(), channel: 'EHZ', points: 60, delta: 1 },
+        trace: { values: [1, -1], indices: [0, 1], gaps: [], peak: 1, mean: 0, missing_samples: 58 },
+      }] })
+    })
+    try {
+      await page.reload()
+      const table = page.locator('.live-table')
+      const actions = table.locator('thead th').last()
+      await actions.getByText('操作', { exact: true }).waitFor()
+      await table.getByRole('button', { name: '实时波形' }).first().click()
+      await page.locator('.wave-chart canvas').first().waitFor()
+      await click('暂停刷新')
+      const paused = requests
+      await delay(2200)
+      assert.equal(requests, paused)
+      const resumed = page.waitForResponse(r => r.url().includes('/stations/live/waveform?'))
+      await click('继续刷新')
+      await resumed
+      await page.keyboard.press('Escape')
+      await page.locator('.wave-chart').waitFor({ state: 'hidden' })
+      await delay(2200)
+      assert.equal(requests, paused + 1)
+      seen.clear()
+      await table.getByLabel('选择台站 FFFF').check()
+      await page.waitForResponse(r => r.url().endsWith('/stations/live'))
+      assert.match(await table.locator('tbody tr').first().innerText(), /FFFF/)
+      await table.getByLabel('选择台站 ABCD').check()
+      await actions.getByRole('button', { name: '清空选择' }).click()
+      assert.equal(await actions.innerText(), '操作')
+      await table.getByLabel('选择台站 FFFF').check()
+      await table.getByLabel('选择台站 ABCD').check()
+      await actions.getByRole('button', { name: '实时波形（2）' }).click()
+      await page.locator('.wave-chart canvas').first().waitFor()
+      assert.deepEqual([...seen].sort(), ['ABCD', 'FFFF'])
+      online = [station]
+      await page.getByText('实时波形 · ABCD（北京时间）').waitFor()
+      seen.clear()
+      await delay(2300)
+      assert.deepEqual([...seen], ['ABCD'])
+      online = []
+      await page.locator('.wave-chart').waitFor({ state: 'hidden' })
+      const stopped = requests
+      await delay(2200)
+      assert.equal(requests, stopped)
+      assert.equal(await actions.innerText(), '操作')
+      assert.equal(await table.locator('input:checked').count(), 0)
+    } finally {
+      await page.unroute(list)
+      await page.unroute(wave)
+    }
+  })
+
   await t.test('采集量按北京时间切换 7、15、30 天并补齐空日期', async () => {
     const chart = page.locator('.archive-volume')
     await chart.getByText('所选时段暂无归档数据').waitFor()
@@ -155,6 +222,41 @@ direct:
       }
     } finally {
       await page.unroute(url)
+    }
+  })
+
+  await t.test('空间不足提示与归档错误摘要', async () => {
+    const health = '**/api/ingest/health'
+    const storage = '**/api/storage'
+    await page.route(health, async route => {
+      const response = await route.fetch()
+      const json = await response.json()
+      json.ingest_pause = '本地缓冲磁盘可用空间 1.00 GiB，恢复采集需超过 2.50 GiB'
+      json.storage_alerts = [{ name: '归档位置 nas-1', available: 10 * 1024 ** 3 }]
+      await route.fulfill({ response, json })
+    })
+    await page.route(storage, async route => {
+      const response = await route.fetch()
+      const json = await response.json()
+      json.archive_targets = [{ id: 'nas-1', path: '/nas-1', phase: 'retry', low_space: true,
+        error: ['a.sac', 'b.sac'].map(f => '暂时无法归档 SAC 文件 ' + f + ': 归档位置可写空间不足').join('\n') }]
+      await route.fulfill({ response, json })
+    })
+    try {
+      await page.reload()
+      await page.getByText('采集已暂停', { exact: true }).waitFor()
+      await page.getByText(/归档位置 nas-1可用 10.0 GiB/).waitFor()
+      await click('系统设置')
+      await click('运行状态')
+      const card = page.locator('.settings-archive-card').first()
+      await card.getByText('归档空间不足，待转存文件保留在本地。').waitFor()
+      assert.doesNotMatch(await card.innerText(), /a\.sac/)
+      await card.locator('summary').click()
+      assert.match(await card.innerText(), /a\.sac[\s\S]*b\.sac/)
+    } finally {
+      await page.unroute(health)
+      await page.unroute(storage)
+      await click('运行总览')
     }
   })
 
@@ -314,12 +416,146 @@ direct:
     assert.equal(await page.getByLabel('服务 ID').inputValue(), 'Changed')
   })
 
+  await t.test('离线台站勾选、批量删除、取消和重新上线', async () => {
+    const station = { network: 'AA', station_group: '01', station: 'ABCD', id: 'AA/01:ABCD', seen_ns: '1234567890123456789' }
+    const other = { ...station, station: 'FFFF', id: 'AA/01:FFFF' }
+    const active = { ...station, station: 'AAAA', id: 'AA/01:AAAA' }
+    const path = /\/api\/stations(\?.*)?$/
+    const live = '**/api/stations/live'
+    const deleted = new Set()
+    let online = false
+    await page.route(path, route => {
+      if (route.request().method() === 'DELETE') {
+        const params = new URL(route.request().url()).searchParams
+        assert.ok([station.id, other.id].includes(params.get('id')))
+        assert.equal(params.get('seen_ns'), station.seen_ns)
+        deleted.add(params.get('id'))
+        return route.fulfill({ status: 204 })
+      }
+      return route.fulfill({ json: [station, other].filter(row => !deleted.has(row.id)) })
+    })
+    await page.route(live, route => route.fulfill({ json: { online: 1 + Number(online), items: online ? [active, station] : [active] } }))
+    try {
+      await click('台站状态')
+      const table = page.locator('.mqtt-stations table')
+      const row = table.locator('tbody tr').filter({ hasText: 'ABCD' })
+      const header = table.locator('thead th').last()
+      await table.getByLabel('选择台站 AAAA').check()
+      await table.getByLabel('选择台站 ABCD').check()
+      assert.ok(await row.getByRole('button', { name: '实时波形' }).isDisabled())
+      assert.equal(await table.getByLabel('选择台站 AAAA').isChecked(), false)
+      await header.getByText('删除（1）').waitFor()
+      await table.getByLabel('选择台站 FFFF').check()
+      await page.waitForResponse(r => r.url().endsWith('/stations/live'))
+      await click('删除（2）')
+      await click('取消')
+      assert.equal(deleted.size, 0)
+      await click('删除（2）')
+      await click('确认删除')
+      await table.getByText('ABCD').waitFor({ state: 'hidden' })
+      assert.equal(deleted.size, 2)
+      online = true
+      await row.getByRole('button', { name: '实时波形' }).waitFor()
+      assert.ok(await table.getByLabel('选择台站 ABCD').isEnabled())
+      assert.ok(await row.getByRole('button', { name: '实时波形' }).isEnabled())
+      assert.equal(await header.innerText(), '操作')
+    } finally {
+      await page.unroute(path)
+      await page.unroute(live)
+      await click('系统设置')
+    }
+  })
+
+  await t.test('JOPENS 按位置码和分量查看实时波形', async () => {
+    const settings = '**/api/jopens'
+    const list = '**/api/jopens/stations'
+    const waveform = '**/api/stations/live/waveform?*'
+    const ids = ['GU.B0061..EHN', 'GU.B0061.01.EHZ', 'GU.B0061.02.EHZ']
+    const seen = new Set()
+    let disconnected = false
+    let removed = false
+    const removeURL = '**/api/jopens/stations/remove'
+    await page.route(removeURL, route => {
+      assert.equal(route.request().method(), 'PUT')
+      assert.deepEqual(route.request().postDataJSON(), { address: 'http://localhost/jopens-sss/', channels: [ids[1]] })
+      removed = true
+      return route.fulfill({ status: 204 })
+    })
+    const menu = '**/api/jopens/menu'
+    let menuCalls = 0
+    await page.route(menu, route => route.fulfill({ json: ++menuCalls === 1 ? [...ids, 'GU.OLD.00.EHN'] : ids }))
+    await page.route(settings, route => route.fulfill({ json: { config: { address: 'http://localhost/jopens-sss/', realtime: true, timeout: 90 } } }))
+    await page.route(list, route => route.fulfill({ json: Object.fromEntries(ids.map((id, i) =>
+      [id, { online: !disconnected && i !== 1, removed: removed && i === 1, live: { rate: 100 } }])) }))
+    await page.route(waveform, route => {
+      const id = new URL(route.request().url()).searchParams.get('jopens')
+      seen.add(id)
+      return route.fulfill({ json: [{
+        header: { start: new Date().toISOString(), channel: id.split('.')[3], points: 60, delta: 1 },
+        trace: { values: [1, -1], indices: [0, 1], gaps: [], peak: 1, mean: 0, missing_samples: 58 },
+      }] })
+    })
+    try {
+      await click('台站状态')
+      await click('JOPENS 台站')
+      const table = page.locator('.jo-stations table')
+      await table.getByText('GU.OLD').waitFor()
+      await page.evaluate(() => {
+        window.realNow = Date.now
+        Date.now = () => window.realNow() + 61000
+      })
+      await table.getByText('GU.OLD').waitFor({ state: 'detached' })
+      assert.equal(menuCalls, 2)
+      await table.getByLabel('选择通道 ' + ids[2]).check()
+      assert.equal(await table.locator('tbody tr').first().locator('input').isChecked(), true)
+      assert.equal(await table.locator('input:enabled').count(), 3)
+      assert.ok(await table.getByLabel('选择通道 ' + ids[1]).isEnabled())
+      assert.equal(await table.locator('tbody button:disabled').count(), 1)
+      await table.locator('tbody tr').first().getByRole('button', { name: '实时波形' }).click()
+      await page.getByText('实时波形 · ' + ids[2] + '（北京时间）').waitFor()
+      await page.locator('.wave-chart canvas').first().waitFor()
+      assert.deepEqual([...seen], [ids[2]])
+      await page.keyboard.press('Escape')
+      await page.locator('.wave-chart').waitFor({ state: 'hidden' })
+      await page.setViewportSize({ width: 390, height: 800 })
+      await table.getByLabel('选择通道 ' + ids[0]).check()
+      await table.getByRole('button', { name: '实时波形（2）' }).click()
+      await page.locator('.wave-chart canvas').first().waitFor()
+      assert.deepEqual([...seen].sort(), [ids[0], ids[2]])
+      await click('暂停刷新')
+      disconnected = true
+      await page.locator('.wave-chart').waitFor({ state: 'hidden' })
+      seen.clear()
+      await delay(2200)
+      assert.equal(seen.size, 0)
+      assert.equal(await table.locator('input:checked').count(), 0)
+      assert.equal(await table.locator('input:enabled').count(), 3)
+      assert.equal(await table.locator('tbody button:disabled').count(), 3)
+      await table.getByLabel('选择通道 ' + ids[1]).check()
+      await click('删除（1）')
+      await click('确认删除')
+      await table.getByLabel('选择通道 ' + ids[1]).waitFor({ state: 'detached' })
+      assert.ok(removed)
+      await page.waitForResponse(r => r.url().endsWith('/jopens/stations'))
+      assert.equal(await table.locator('input').count(), 2)
+    } finally {
+      await page.evaluate(() => { if (window.realNow) Date.now = window.realNow })
+      await page.setViewportSize({ width: 1280, height: 720 })
+      await page.unroute(menu)
+      await page.unroute(removeURL)
+      await page.unroute(settings)
+      await page.unroute(list)
+      await page.unroute(waveform)
+      await click('系统设置')
+    }
+  })
+
   await t.test('JOPENS 台站和手动补采布局', async () => {
     await click('台站状态')
     await click('JOPENS 台站')
     const table = page.getByRole('table', { name: 'JOPENS 实时通道' })
     await table.getByText('SAC 文件数', { exact: true }).waitFor({ state: 'attached' })
-    assert.equal(await table.locator('th').count(), 10)
+    assert.equal(await table.locator('th').count(), 11)
     assert.equal(await table.getByText('冲突点次').count(), 0)
     assert.equal(await page.getByText('仅看本小时有冲突的通道').count(), 0)
     await click('系统设置')

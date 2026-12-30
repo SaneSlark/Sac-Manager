@@ -1,6 +1,6 @@
 <script setup>
 import PageNavigation, {
-  MetricTrend, StationFilters, StationStatus, useStationList, usePagedRows, defaultPageSize, realtimeRefreshSeconds, statusClock, statusSignal,
+  LiveActions, MetricTrend, StationFilters, StationStatus, useStationList, usePagedRows, defaultPageSize, realtimeRefreshSeconds, statusClock, statusSignal,
   barHeight, clock, formatCount, minuteTimeline, stationTime, IngestLegend,
 } from './Base.vue'
 import Jopens from './Jopens.vue'
@@ -40,6 +40,11 @@ const columns = {
   files: [['name','文件名'],['project','项目'],['station','台站编号'],['channel','分量'],['sample_rate_hz','采样率'],['start','波形开始时间'],['points','归档总点数'],['recorded_points','有效点数'],['missing','缺失点数'],['size','大小']],
 }
 const archivePhases = { checking: '检测中', processing: '检查并转存', idle: '等待下次检查', retry: '待重试', stalled: '长时间未响应' }
+function archiveErrorSummary(target) {
+  if (target.low_space) return '归档空间不足，待转存文件保留在本地。'
+  if (target.error?.includes('\n') || target.error?.length > 80) return '归档异常，请展开运行详情查看。'
+  return target.error
+}
 const chinaDate = (daysAgo = 0, now = Date.now()) => new Date(now + 8 * 3600000 - daysAgo * 86400000).toISOString().slice(0, 10)
 const refreshSeconds = 20
 const state = reactive({})
@@ -51,6 +56,15 @@ const stationDetailsFailed = ref(false)
 const stationDetailsUpdated = ref(0)
 function updateStationDetails(stations) {
   state.stations = stations
+  if (offlineChoices.value.size && !deletingStation.value) {
+    const seen = new Map(stations.map(row => [row.id, row.seen_ns]))
+    for (const [key, row] of offlineChoices.value) {
+      if (seen.get(row.id) !== row.seen_ns) {
+        offlineChoices.value.delete(key)
+        confirmingRemoval.value = false
+      }
+    }
+  }
   stationDetailsUpdated.value = Date.now()
   stationDetailsFailed.value = false
 }
@@ -89,9 +103,76 @@ const stationSource = ref('mqtt')
 const jopensStations = ref(null)
 const stationLive = computed(() => live.value?.preview === false ? live.value : null)
 const stationKey = ({ station, network, station_group }) => JSON.stringify([station, network, station_group])
+const liveChoices = ref(new Set())
+const offlineChoices = ref(new Map())
+const confirmingRemoval = ref(false)
+const deletingStation = ref(false)
+const removalError = ref('')
+function clearStationChoices() {
+  liveChoices.value.clear()
+  offlineChoices.value.clear()
+  confirmingRemoval.value = false
+  removalError.value = ''
+}
+async function deleteOfflineStations() {
+  if (!confirmingRemoval.value || deletingStation.value || !stationLive.value) return
+  const selected = [...offlineChoices.value.entries()]
+  const { signal } = session
+  deletingStation.value = true
+  removalError.value = ''
+  const removed = new Set()
+  const failures = []
+  try {
+    for (const [key, row] of selected) {
+      if (signal.aborted || !stationLive.value || !offlineChoices.value.has(key)) continue
+      const query = new URLSearchParams({ id: row.id, seen_ns: row.seen_ns })
+      try {
+        await api(`stations?${query}`, { method: 'DELETE' })
+        removed.add(row.id)
+        offlineChoices.value.delete(key)
+      } catch (err) {
+        failures.push(row.station + ' ' + err.message)
+      }
+    }
+    if (!signal.aborted) {
+      state.stations = (state.stations || []).filter(row => !removed.has(row.id))
+      if (failures.length) removalError.value = `${failures.length} 个台站删除失败，${failures[0]}`
+    }
+  } finally {
+    confirmingRemoval.value = false
+    deletingStation.value = false
+    if (!signal.aborted && page.value === 'stations' && stationSource.value === 'mqtt') load(true, true)
+  }
+}
+const chosenKey = key => liveChoices.value.has(key) || offlineChoices.value.has(key)
+const isChosen = row => chosenKey(stationKey(row))
+const pinnedFirst = (a, b) => Number(isChosen(b)) - Number(isChosen(a))
+function toggleStation(row) {
+  if (deletingStation.value) return
+  confirmingRemoval.value = false
+  removalError.value = ''
+  const key = stationKey(row)
+  if (row.status === 'offline') {
+    liveChoices.value.clear()
+    if (offlineChoices.value.has(key)) offlineChoices.value.delete(key)
+    else {
+      offlineChoices.value.set(key, row)
+      stationPage.value = 1
+    }
+    return
+  }
+  offlineChoices.value.clear()
+  if (liveChoices.value.has(key)) liveChoices.value.delete(key)
+  else {
+    liveChoices.value.add(key)
+    stationPage.value = 1
+  }
+}
+const chosenStations = computed(() => (live.value?.items || []).filter(row => liveChoices.value.has(stationKey(row))))
 const liveRows = computed(() => {
   const archived = new Map((state.stations || []).map(row => [stationKey(row), row]))
-  return (live.value?.items || []).map(row => ({ ...archived.get(stationKey(row)), ...row }))
+  return [...(live.value?.items || [])].sort(pinnedFirst).slice(0, Math.max(10, liveChoices.value.size))
+    .map(row => ({ ...archived.get(stationKey(row)), ...row, status: 'online' }))
 })
 const stationProjectNames = computed(() => {
   const projects = new Map()
@@ -115,7 +196,7 @@ const stationRows = computed(() => {
     byStation.set(key, { ...archived, ...row, seen: Math.max(row.seen, archived?.seen ?? 0), status: 'online' })
   }
   return [...byStation.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => Number(chosenKey(b)) - Number(chosenKey(a)) || a.localeCompare(b))
     .map(([, row]) => ({
       ...row,
       project_names: projectsForStation(row.station),
@@ -196,6 +277,7 @@ const cacheUsage = computed(() => cacheCurrent.value?.capacity_bytes
 const mqttIndicator = computed(() => {
   if (mqttUnavailable.value) return { text: '不可用', tone: 'neutral' }
   if (!mqtt.value) return { text: '查询中…', tone: 'neutral' }
+  if (mqtt.value.ingest_paused) return { text: '采集暂停', tone: 'warning' }
   if (mqtt.value.enabled === false) return { text: '已暂停', tone: 'neutral' }
   if (mqtt.value.subscribed) return { text: '已连接', detail: '订阅就绪', tone: 'good' }
   if (mqtt.value.phase === 'failed') return { text: '连接失败', tone: 'offline' }
@@ -310,7 +392,14 @@ function showCell(row, key) {
 const form = reactive({ id: '', originalId: '', name: '', numberEditable: false })
 const canSaveProject = computed(() => !!form.id.trim() && !!form.name.trim() &&
   (form.id.trim() !== form.originalId || form.name.trim() !== form.originalName))
-const dialogTitle = computed(() => ({ wave: 'SAC 波形（北京时间）', 'project-delete': '删除项目' })[dialog.value] || (form.originalId ? '编辑项目' : '新增项目'))
+const liveStations = shallowRef(null)
+const liveCountLabel = computed(() => liveStations.value?.length + (liveStations.value?.[0]?.jopens ? ' 个通道' : ' 个台站'))
+const livePageSize = 3
+const liveNotice = ref('')
+const livePaused = ref(false)
+const dialogTitle = computed(() => liveStations.value
+  ? `实时波形 · ${liveStations.value.length === 1 ? (liveStations.value[0].jopens || liveStations.value[0].station) : liveCountLabel.value}（北京时间）`
+  : ({ wave: 'SAC 波形（北京时间）', 'project-delete': '删除项目' })[dialog.value] || (form.originalId ? '编辑项目' : '新增项目'))
 const projectFormError = ref('')
 const savingProject = ref(false)
 const selectedProjectId = ref('')
@@ -390,7 +479,9 @@ const waveError = ref('')
 const waveLoading = ref(false)
 const wavePage = ref(1)
 const wavePageSize = 8
-const wavePageCount = computed(() => Math.ceil(waveRows.value.length / wavePageSize))
+const wavePageCount = computed(() => liveStations.value
+  ? Math.ceil(liveStations.value.length / livePageSize)
+  : Math.ceil(waveRows.value.length / wavePageSize))
 const effectiveIntervals = computed(() => [...new Set(waveTraces.value.map(({ trace }) =>
   Number(trace.interval_ms.toFixed(2))))].sort((a, b) => a - b))
 
@@ -685,11 +776,27 @@ async function loadLive(background = false) {
   const preview = page.value === 'overview'
   try {
     const signal = statusSignal(request.signal)
-    const data = await (await api(preview ? 'stations/live?preview=1' : 'stations/live', { signal })).json()
-    if (!request.signal.aborted) { live.value = { ...data, preview }; liveError.value = '' }
+    // A random preview can omit selected stations even when they are online.
+    const sample = preview && !liveChoices.value.size && !liveStations.value
+    const data = await (await api(sample ? 'stations/live?preview=1' : 'stations/live', { signal })).json()
+    if (request.signal.aborted || (sample && (liveChoices.value.size || liveStations.value))) return
+    if (!sample) {
+      const online = new Set(data.items.map(stationKey))
+      for (const key of liveChoices.value) if (!online.has(key)) liveChoices.value.delete(key)
+      for (const key of offlineChoices.value.keys()) {
+        if (online.has(key)) {
+          offlineChoices.value.delete(key)
+          confirmingRemoval.value = false
+        }
+      }
+      pruneLivePreview(online, false)
+    }
+    live.value = { ...data, preview }
+    liveError.value = ''
   } catch (err) {
     if (request.signal.aborted) return
     live.value = null
+    if (!deletingStation.value) clearStationChoices()
     liveError.value = err.name === 'TimeoutError' ? '读取台站在线状态超时' : err.message
   } finally {
     if (liveRequest === request) {
@@ -1363,6 +1470,81 @@ function clearFileSelection() {
   if (!directoryVisible.value) load(false, false, 1)
 }
 
+watch([page, authorization, stationSource], clearStationChoices)
+watch([stationSearch, stationFilter], () => {
+  if (offlineChoices.value.size && !deletingStation.value) clearStationChoices()
+})
+function previewLive(stations) {
+  liveStations.value = stations
+  livePaused.value = false
+  preview([])
+}
+
+function pruneLivePreview(online, jopens) {
+  const current = liveStations.value
+  if (!current || Boolean(current[0].jopens) !== jopens || dialog.value !== 'wave') return
+  const remaining = current.filter(row => online.has(jopens ? row.jopens : stationKey(row)))
+  if (remaining.length === current.length) return
+  if (!remaining.length) {
+    dialog.value = ''
+    return
+  }
+  liveStations.value = remaining
+  wavePage.value = Math.min(wavePage.value, wavePageCount.value)
+}
+
+watch([liveStations, livePaused, dialog, wavePage], ([stations, paused, mode, pageNo], previous, cleanup) => {
+  if (!stations || mode !== 'wave') return
+  if (previous[3] !== pageNo || previous[0] !== stations) {
+    const keys = new Set(stations.map(row => row.jopens || stationKey(row)))
+    waveTraces.value = paused ? waveTraces.value.filter(t => keys.has(t.liveKey)) : []
+    waveError.value = liveNotice.value = ''
+  }
+  if (paused) return
+  const visible = stations.slice((pageNo - 1) * livePageSize, pageNo * livePageSize)
+  const controller = new AbortController()
+  const { signal } = controller
+  let refresh
+  cleanup(() => {
+    controller.abort()
+    clearTimeout(refresh)
+    waveLoading.value = false
+  })
+  async function update() {
+    try {
+      waveLoading.value = !waveTraces.value.length && !waveError.value
+      const traces = [], notices = []
+      // The server allows one local waveform read at a time.
+      for (const { network, station_group, station, jopens } of visible) {
+        const query = new URLSearchParams(jopens ? { jopens } : { network, station_group, station })
+        const duplicate = visible.some(r => r.station === station && (r.network !== network || r.station_group !== station_group))
+        const name = jopens || (duplicate ? [network, station_group, station].join('/') : station)
+        try {
+          const data = await (await api(`stations/live/waveform?${query}`, { signal: statusSignal(signal) })).json()
+          if (signal.aborted) return
+          if (!data.length) notices.push(name + ' 近 60 秒暂无已写入的波形')
+          for (const { header, trace } of data) {
+            traces.push({ header, trace, row: { station: name, channel: header.channel, jopens },
+              liveKey: jopens || stationKey({ network, station_group, station }) })
+          }
+        } catch (err) {
+          if (signal.aborted) return
+          notices.push(name + ' ' + err.message)
+        }
+      }
+      waveTraces.value = traces
+      waveError.value = traces.length ? '' : notices.join('；')
+      liveNotice.value = traces.length ? notices.join('；') : ''
+    } finally {
+      if (!signal.aborted) {
+        waveLoading.value = false
+        refresh = setTimeout(update, 2000)
+      }
+    }
+  }
+  update()
+})
+
 function preview(rows) {
   waveRows.value = rows
   wavePage.value = 1
@@ -1435,13 +1617,15 @@ function disposeWaveChart() {
 
 watch(dialog, value => {
   if (value === 'wave') return
+  liveStations.value = null
+  waveError.value = ''
   waveRequest?.abort()
   waveTraces.value = []
   waveFailures.value = []
   disposeWaveChart()
 })
 watch([dialog, waveRows, wavePage, waveInterval, waveSampling], () => {
-  if (dialog.value === 'wave') loadWave()
+  if (dialog.value === 'wave' && !liveStations.value) loadWave()
 })
 watch([waveTraces, waveNormalization, waveGain], drawWave, { flush: 'post' })
 const resize = () => { if (waveChart) drawWave() }
@@ -1559,10 +1743,11 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
       <p role="alert">{{ recovery.error }}</p>
       <h2>存储设置</h2>
       <p>本地缓冲目录 <code>{{ recovery.storage }}</code></p>
-      <p>请确认当前挂载正确。保存后将使用这个目录恢复采集和归档，自动清理本地已缺失文件的索引。即使目录为空也能启用。旧盘文件和已归档数据会保留。</p>
+      <p v-if="recovery.retry_only">请先恢复磁盘写入，再重试。重试沿用原存储配置，不会重新绑定目录或清理索引。</p>
+      <p v-else>请确认当前挂载正确。保存后将使用这个目录恢复采集和归档，自动清理本地已缺失文件的索引。即使目录为空也能启用。旧盘文件和已归档数据会保留。</p>
       <p v-if="recoveryError" role="alert" class="failure">{{ recoveryError }}</p>
-      <p v-if="recoverySaving" role="status">正在核对当前目录并更新数据库，请保持页面打开。</p>
-      <ElButton class="save-button" type="primary" :loading="recoverySaving" @click="savePausedStorage">保存存储设置</ElButton>
+      <p v-if="recoverySaving" role="status">正在恢复服务，请保持页面打开。</p>
+      <ElButton class="save-button" type="primary" :loading="recoverySaving" @click="savePausedStorage">{{ recovery.retry_only ? '重试恢复' : '保存存储设置' }}</ElButton>
     </section>
   </main>
   <div v-else class="shell">
@@ -1589,6 +1774,12 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
 
         <div class="failure" role="alert" v-if="error || refreshError">{{ error || refreshError }}</div>
         <template v-if="page === 'overview'">
+          <p v-if="ingestHealth?.ingest_pause" class="failure ingest-banner" role="alert">
+            <strong>采集已暂停</strong>　{{ ingestHealth.ingest_pause }}。归档转存继续运行，空间恢复后自动采集。
+          </p>
+          <p v-if="ingestHealth?.storage_alerts?.length" class="failure ingest-banner" role="alert">
+            <strong>存储空间不足</strong>　{{ ingestHealth.storage_alerts.map(a => a.name + '可用 ' + size(a.available)).join('，') }}
+          </p>
           <p v-if="ingestAlert" class="failure ingest-banner" role="alert">
             采集告警：本分钟丢弃 {{ ingestLatest.dropped ?? 0 }} 条报文（队列满/写入失败），请查看下方「采集健康」。
           </p>
@@ -1615,7 +1806,8 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             <section class="panel volume-panel" :class="{ 'ingest-alert': ingestAlert }">
               <div class="panel-heading status-heading">
                 <h2 id="ingest-health-title"><DataLine aria-hidden="true" />采集健康 <span class="config-path">每 {{ realtimeRefreshSeconds }} 秒更新</span></h2>
-                <span class="badge" :class="ingestAlert ? 'offline' : ingestStall || ingestMissing || ingestHealthUnavailable || ingestLatest.empty_payload > 0 ? 'warning' : ingestLatest.submitted ? 'good' : 'neutral'" role="status">
+                <span v-if="ingestHealth?.ingest_pause" class="badge warning" role="status">采集暂停</span>
+                <span v-else class="badge" :class="ingestAlert ? 'offline' : ingestStall || ingestMissing || ingestHealthUnavailable || ingestLatest.empty_payload > 0 ? 'warning' : ingestLatest.submitted ? 'good' : 'neutral'" role="status">
                   {{ ingestHealthUnavailable ? '统计暂不可用' : ingestAlert ? '告警：正在丢弃数据' : ingestStall ? '注意：归档落后' : ingestMissing ? '统计缺失' : ingestLatest.empty_payload > 0 ? '收到空报文' : ingestLatest.submitted ? '正常' : ingestLatest.minute != null ? '无提交' : '等待统计' }}
                 </span>
               </div>
@@ -1740,13 +1932,17 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
             </p>
             <div class="table-scroll live-table">
               <table>
-                <thead><tr><th v-for="[key,label] in columns.live" :key="key" scope="col">{{ label }}</th></tr></thead>
+                <thead><tr>
+                  <th v-for="[key,label] in columns.live" :key="key" scope="col">{{ label }}</th>
+                  <LiveActions :count="chosenStations.length" @preview="previewLive(chosenStations)" @clear="liveChoices.clear()" />
+                </tr></thead>
                 <tbody>
-                  <tr v-for="row in liveRows" :key="stationKey(row)">
+                  <tr v-for="row in liveRows" :key="stationKey(row)" :class="{ 'file-selected': isChosen(row) }">
                     <td v-for="[key] in columns.live" :key="key">{{ showCell(row, key) }}</td>
+                    <LiveActions :row="row" :selected="isChosen(row)" @toggle="toggleStation(row)" @preview="previewLive([row])" />
                   </tr>
                   <tr v-if="!liveRows.length">
-                    <td :colspan="columns.live.length" class="empty" role="status">{{ liveError || (liveLoading ? '正在读取在线台站…' : '当前没有在线台站') }}</td>
+                    <td :colspan="columns.live.length + 1" class="empty" role="status">{{ liveError || (liveLoading ? '正在读取在线台站…' : '当前没有在线台站') }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -1844,7 +2040,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                     </span>
                   </header>
                   <p class="config-path">{{ target.path }}</p>
-                  <p v-if="target.error" class="settings-archive-error">{{ target.error }}</p>
+                  <p v-if="target.error" class="settings-archive-error">{{ archiveErrorSummary(target) }}</p>
                   <template v-if="target.volume_token">
                     <p class="config-path">当前存储 {{ target.candidate_volume }}</p>
                     <ElButton native-type="button" @click="confirmArchiveVolume(target)">确认绑定当前存储</ElButton>
@@ -1869,6 +2065,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                   <p v-if="target.counts_ready && target.cleanup_pending_files" class="config-path">{{ target.cleanup_pending_files }} 个本地副本待清理</p>
                   <details class="settings-archive-details">
                     <summary>运行详情</summary>
+                    <p v-if="target.error && target.error !== archiveErrorSummary(target)" class="settings-archive-error">{{ target.error }}</p>
                     <dl>
                       <dt>最低保留空间</dt><dd>{{ target.min_free_gib ?? 0 }} GiB</dd>
                       <dt>最近检查</dt><dd>{{ show(target.last_check_at, 'seen') }}</dd>
@@ -2177,7 +2374,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
           <button type="button" :aria-pressed="directoryVisible" @click="switchFileView(true)"><FolderOpened />目录索引</button>
         </nav>
         <Jopens ref="jopensStations" view="stations" v-if="page === 'stations' && stationSource === 'jopens'"
-          :api="api" :projects-for-station="projectsForStation" />
+          :api="api" :projects-for-station="projectsForStation" @preview="previewLive" @online="pruneLivePreview($event, true)" />
         <article v-else class="panel table-panel" :class="{ 'mqtt-stations': page === 'stations', 'file-panel': page === 'files', 'directory-panel': directoryVisible }" :aria-label="directoryVisible ? 'SAC 文件目录索引' : undefined">
           <template v-if="page === 'stations'">
             <div class="panel-heading station-heading">
@@ -2185,6 +2382,8 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               <small>实时状态每 {{ realtimeRefreshSeconds }} 秒刷新</small>
             </div>
             <StationFilters v-model:search="stationSearch" v-model:filter="stationFilter" label="搜索 MQTT 台站" />
+            <p v-if="confirmingRemoval" class="online-window" role="status">仅删除所选 {{ offlineChoices.size }} 个离线台站的状态记录，保留 SAC 文件和项目归属。重新上线后自动恢复显示。</p>
+            <p v-if="removalError" class="failure" role="alert">{{ removalError }}</p>
             <p v-if="liveError" class="failure" role="status">台站在线状态暂不可用</p>
           </template>
           <form v-if="page==='files'" class="panel-heading search archive-search" @submit.prevent="directoryVisible ? browseDirectory(directoryParts) : searchFiles()">
@@ -2255,11 +2454,14 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                     <template v-else>{{ label }}</template>
                   </th>
                   <th v-if="page === 'files'" class="file-actions-cell" scope="col">操作</th>
+                  <LiveActions v-else-if="page === 'stations'" :count="chosenStations.length" :offline-count="offlineChoices.size"
+                    :confirming="confirmingRemoval" :deleting="deletingStation" @remove="confirmingRemoval = true"
+                    @cancel="confirmingRemoval = false" @confirm="deleteOfflineStations" @preview="previewLive(chosenStations)" @clear="clearStationChoices" />
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="(row, i) in rows" :key="page === 'stations' ? stationKey(row) : row.id ?? row.name ?? i"
-                  :class="{ 'file-selected': page === 'files' && waveChoiceIDs.has(row.id) }">
+                  :class="{ 'file-selected': page === 'stations' ? isChosen(row) : waveChoiceIDs.has(row.id) }">
                   <td v-for="[key] in listColumns" :key="key">
                     <template v-if="directoryVisible && key === 'name'">
                       <button v-if="row.folder" class="directory-entry link" type="button" @click="browseDirectory([...directoryParts, row.name])"><FolderOpened />{{ row.name }}/</button>
@@ -2273,6 +2475,8 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                     <StationStatus v-else-if="key === 'status'" :status="row.status" />
                     <template v-else>{{ showCell(row, key) }}</template>
                   </td>
+                  <LiveActions v-if="page === 'stations'" :row="row" :selected="isChosen(row)" :deleting="deletingStation"
+                    @toggle="toggleStation(row)" @preview="previewLive([row])" />
                   <td v-if="page === 'files'" class="file-actions-cell">
                     <div v-if="!row.folder" class="file-actions">
                       <label class="file-action file-choice" data-tooltip="选择文件">
@@ -2325,15 +2529,23 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
           <div class="wave-control-group" role="group" aria-label="幅值倍数">
             <span>幅值倍数</span><button type="button" aria-label="减小幅值倍数" :disabled="waveGain<=0.25" @click="waveGain-=0.25">−</button><output aria-live="polite">{{ waveGain }}</output><button type="button" aria-label="增大幅值倍数" :disabled="waveGain>=8" @click="waveGain+=0.25">+</button>
           </div>
+          <template v-if="liveStations">
+            <span>近 60 秒 · {{ livePaused ? '已暂停' : '每 2 秒刷新' }} · 峰值保留</span>
+            <button type="button" :disabled="!livePaused && !waveTraces.length" @click="livePaused = !livePaused">{{ livePaused ? '继续刷新' : '暂停刷新' }}</button>
+            <span class="wave-interval">{{ [...new Set(waveTraces.map(({ header }) => header.channel + ' ' + Math.round(1 / header.delta) + ' Hz'))].join(' · ') }}</span>
+          </template>
+          <template v-else>
           <label>降采样间隔（毫秒） <select v-model.number="waveInterval"><option v-for="interval in [40, 80, 160, 320, 640, 1000]" :key="interval" :value="interval">{{ interval }}</option></select></label>
           <label>降采样方式 <select v-model="waveSampling"><option value="decimate">抽取法降采样</option><option value="extrema">峰值保留</option></select></label>
           <span v-if="effectiveIntervals.some(interval => Math.abs(interval - waveInterval) > 0.05)" class="wave-interval">实际间隔 {{ effectiveIntervals.join(' / ') }} ms</span>
+          </template>
         </div>
         <div v-if="wavePageCount > 1" class="wave-controls" role="group" aria-label="波形分页">
-          <button type="button" :disabled="wavePage === 1" @click="wavePage--">上一页</button>
-          <span role="status">第 {{ wavePage }} / {{ wavePageCount }} 页 · {{ waveRows.length }} 条波形</span>
-          <button type="button" :disabled="wavePage === wavePageCount" @click="wavePage++">下一页</button>
+          <button type="button" :disabled="wavePage === 1 || (liveStations && livePaused)" @click="wavePage--">上一页</button>
+          <span role="status">第 {{ wavePage }} / {{ wavePageCount }} 页 · {{ liveStations ? liveCountLabel : waveRows.length + ' 条波形' }}</span>
+          <button type="button" :disabled="wavePage === wavePageCount || (liveStations && livePaused)" @click="wavePage++">下一页</button>
         </div>
+        <p v-if="liveStations && liveNotice" class="failure" role="status">{{ liveNotice }}</p>
         <div v-if="waveFailures.length" class="failure wave-file-errors" role="alert">
           <p>{{ waveFailures.length }} 个文件读取失败</p>
           <ul>
@@ -2347,7 +2559,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
         <div v-show="waveLoading || waveTraces.length || waveError" class="wave-panel" :aria-busy="waveLoading">
           <div ref="waveBox" class="wave-chart" role="img" aria-label="SAC 波形图，北京时间横轴" :style="{ minHeight: (waveTraces.length * 64 + 21) + 'px', visibility: !waveTraces.length || waveError ? 'hidden' : 'visible' }"></div>
           <p v-if="waveLoading && !waveTraces.length" class="wave-status" role="status">正在读取 SAC 波形…</p>
-          <div v-else-if="waveError" class="wave-status" role="alert"><p>{{ waveError }}</p><button class="link" @click="loadWave()">重试</button></div>
+          <div v-else-if="waveError" class="wave-status" role="alert"><p>{{ waveError }}</p><button v-if="!liveStations" class="link" @click="loadWave()">重试</button></div>
         </div>
       </template>
       <div v-else-if="dialog==='project-delete'" class="interactive-form">
@@ -2389,7 +2601,7 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
 .directory-panel .file-table :is(th, td) { padding-inline: 8px; }
 .directory-panel .file-table td:first-child { min-width: 152px; }
 .directory-panel .file-table .file-actions-cell { position: sticky; right: 0; background: white; }
-.file-table tbody tr.file-selected td { background: var(--accent-soft); }
+tbody tr.file-selected td { background: var(--accent-soft); }
 .directory-panel .file-table th.file-actions-cell { background: var(--surface-tint); }
 @media (max-width: 760px) {
   .file-panel { --file-inset: 12px; }

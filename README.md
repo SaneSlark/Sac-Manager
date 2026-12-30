@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml/badge.svg)](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml)
 
-[下载 v1.2.3](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.2.3) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
+[下载 v1.3.0](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.3.0) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
 
 SacManager 通过 MQTT 和 JOPENS SSS 实时采集地动仪波形，按样本时间、台站、分量和采样率生成每小时的 SAC 文件。缺失采样点用 NaN 标记，迟到样本可回填。JOPENS 还支持通过 AWS 补采历史波形。
 
@@ -416,11 +416,29 @@ direct:
 
 ### 波形预览
 
+MQTT 离线台站会一直保留。勾选一个或多个离线台站后，点击「操作」列表头的「删除（数量）」，再点击「确认删除」。这会永久删除所选台站的状态记录，保留历史 SAC 文件和项目归属。再次收到该台站的波形报文后，列表会重新显示它。在线和离线台站分开选择，切换时清空原选择。
+
+在「运行总览 → 在线台站」或「台站状态 → MQTT 台站列表」中，点击最右侧「操作」列的波形图标查看单台。勾选台站后，已选行自动置顶，表头显示「波形」按钮和已选数量。点击按钮即可对比，每页最多显示 3 个台站。点击旁边的 × 清空选择。
+
+「台站状态 → JOPENS 台站」可按在线通道查看和对比波形，每页最多显示 3 条通道。波形标签包含台网、台站、位置码和分量。页面每分钟刷新一次通道目录，刷新失败时保留上次成功获取的目录。
+
+台站或通道离线后，管理台会自动取消对应的波形勾选并停止请求其波形，不弹出提示。其他在线波形继续显示，当前查看的台站或通道全部离线后，波形窗口自动关闭。
+
+离线时波形按钮置灰，可重新勾选用于删除。删除 JOPENS 离线通道只从本地列表移除，保留远端目录、采集订阅和历史文件。刷新页面或重启服务不会恢复已移除的通道。收到新的实时数据后自动恢复显示，定时采集或手动补采不会触发恢复。
+
+弹窗显示最近 60 秒各分量的波形，每 2 秒刷新一次，可暂停和继续。波形按北京时间显示，采用峰值保留降采样。数据来自本地已写入的 SAC 文件，最新几秒可能因批量写入而延迟显示。跨整点自动衔接，缺测处留空。
+
 波形预览和多文件对比直接使用后台返回的采样值，纵轴和悬浮读数的单位为 count。归一化和幅值倍数只调整显示范围，原始采样值和 SAC 文件保持不变。
 
 ### 采集健康
 
 **运行总览 → 采集健康** 每 3 秒刷新，趋势图覆盖最近 60 分钟。图上方的八张卡片在宽屏上排成一行，窗口较窄时自动换行。
+
+数据库盘或本地缓冲盘可用空间低于 10% 时，运行总览显示告警。服务每 5 秒检查这两个目录，任一磁盘可用空间降至总容量的 10% 与 2 GiB 中的较小值时，暂停 MQTT、JOPENS 实时和定时采集，保留订阅配置。历史补采等待空间恢复。已入队的数据仍需写盘，管理台、查询和归档转存继续运行。两块盘可用空间都超过各自保留线的 1.25 倍后自动恢复采集。暂停期间上游未保留的数据可能缺失。
+
+归档位置空间不足时，该位置等待重试，未转存文件保留在本地。展开「系统设置 → 运行状态 → 运行详情」可查看逐文件错误。
+
+如果数据库已无法写入并出现 SQLite 4874 或磁盘写满错误，服务可进入存储恢复页。检查数据库目录（默认 Docker 挂载为 `./data/server`）的可用空间、配额和写入权限。恢复写入后点击「重试恢复」，沿用原存储绑定和索引。请勿手动删除数据库及其 `-wal`、`-shm` 文件。
 
 | 卡片 | 如何解读 |
 | --- | --- |
@@ -576,12 +594,13 @@ go run ./service/cmd/jopens-rebuild -channel GU.B3001.00.EHE -hour "2026-12-01 0
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/healthz` | 采集健康检查。正常返回 200，采集停滞返回 503 并列出 `stalled` 原因 |
+| GET | `/healthz` | 正常返回 200，因空间保护暂停采集时附带 `ingest_paused: true`。采集停滞或进入存储恢复页时返回 503 并列出 `stalled` 原因 |
 | GET | `/api/session` | 校验凭据，成功返回 204，首次需改密时返回 428 |
 | PUT | `/api/admin/password` | 使用当前凭据提交新 `password`，可同时指定 `username`，成功返回 204 |
 | POST | `/api/admin/shutdown` | 优雅停机（排空队列后退出） |
 | GET | `/api/mqtt/status` | 连接与订阅状态 |
 | GET | `/api/stations/live` | 在线台站 |
+| GET | `/api/stations/live/waveform` | 最近 60 秒波形。MQTT 使用 `network`、`station_group`、`station`，JOPENS 使用 `jopens=GU.B0061.01.EHZ` |
 | GET | `/api/overview` | 总览统计与最近 30 天的每日归档量（按北京时间，含今天） |
 | GET | `/api/ingest/health` | 采集健康趋势、丢弃详情和磁盘统计 `disk_io` |
 | GET | `/api/projects` | 项目列表与文件统计 |
@@ -590,6 +609,7 @@ go run ./service/cmd/jopens-rebuild -channel GU.B3001.00.EHE -hour "2026-12-01 0
 | GET | `/api/projects/:id/stations` | 项目台站 |
 | PUT | `/api/projects/:id/stations/:station` | 新增或更新项目台站 |
 | GET | `/api/stations` | 台站列表 |
+| DELETE | `/api/stations` | 删除离线 MQTT 台站状态，查询参数 `id` 和 `seen_ns` 使用列表返回的原始字符串。台站已上线或记录已更新时返回 409 |
 | GET | `/api/stations/projects` | 台站与项目对应关系 |
 | GET | `/api/storage` | 存储、归档位置、数据库与待处理统计 |
 | POST | `/api/storage/confirm-volume` | 管理员确认绑定当前归档存储，提交位置 id 及状态中返回的 volume_token |
@@ -660,18 +680,18 @@ sudo systemctl enable --now SacManager
 
 在 GitHub Actions 中运行 `SacManager` 工作流并填写 `vX.Y.Z`。测试和构建通过后，工作流会创建 GitHub Release 及对应标签。附件包含 Windows amd64、Linux amd64、Linux arm64 二进制、Linux amd64 Docker 镜像和 SHA-256 校验文件。同一个 Docker 镜像会发布到 GitHub Packages，最新正式发行版也会更新镜像的 `latest` 标签。
 
-从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.2.3`。
+从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.3.0`。
 
 ```sh
-docker pull ghcr.io/saneslark/sac-manager:v1.2.3
-SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.2.3 docker compose up -d --no-build
+docker pull ghcr.io/saneslark/sac-manager:v1.3.0
+SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.3.0 docker compose up -d --no-build
 ```
 
 也可以下载 Release 附件，导入镜像后启动。
 
 ```sh
 docker load -i SacManager-docker-linux-amd64.tar.gz
-SAC_IMAGE=sacmanager:v1.2.3 docker compose up -d --no-build
+SAC_IMAGE=sacmanager:v1.3.0 docker compose up -d --no-build
 ```
 
 ```sh

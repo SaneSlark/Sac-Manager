@@ -21,7 +21,7 @@ func checkWritable(dir string) error {
 			return err
 		}
 		if free < 1<<20 {
-			return errors.New("可用空间不足 1 MiB")
+			return fmt.Errorf("%w: 可用空间不足 1 MiB", errNoSpace)
 		}
 	}
 	f, err := os.CreateTemp(dir, ".sac-probe-*")
@@ -66,7 +66,8 @@ func prepareBuffer(db *sql.DB, dir string) (func() error, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := checkWritable(dir); err != nil {
+	// A full but verified buffer can still be drained by the archive worker.
+	if err := checkWritable(dir); err != nil && !errors.Is(err, errNoSpace) {
 		return nil, fmt.Errorf("缓冲目录写入检查失败: %w", err)
 	}
 	return guard, guard()

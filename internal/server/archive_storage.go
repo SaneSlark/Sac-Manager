@@ -110,6 +110,7 @@ type archiveTargetStatus struct {
 	LastMovedAt     int64  `json:"last_moved_at,omitempty"`
 	LastBatch       int    `json:"last_batch"`
 	Error           string `json:"error,omitempty"`
+	LowSpace        bool   `json:"low_space,omitempty"`
 	VolumeToken     string `json:"volume_token,omitempty"`
 	CandidateVolume string `json:"candidate_volume,omitempty"`
 	CountsReady     bool   `json:"counts_ready"`
@@ -230,6 +231,7 @@ func (s *Server) runArchiveTarget(ctx, batchCtx context.Context, collector *wave
 		polling.LastCheckAt = polling.lastActivity.Unix()
 		polling.NextCheckAt = 0
 		polling.Error = ""
+		polling.LowSpace = false
 		polling.VolumeToken, polling.CandidateVolume = "", ""
 		plan.health[slot].Store(&polling)
 		status, err := runArchiveRound(ctx, batchCtx, collector, plan, slot, polling)
@@ -283,6 +285,7 @@ func runArchiveRound(ctx, batchCtx context.Context, collector *wave.Collector, p
 			return status, fmt.Errorf("无法读取归档位置容量：%w", err)
 		}
 		if free < reserve {
+			status.LowSpace = true
 			return status, errors.New("剩余空间低于配置下限")
 		}
 		processing := status
@@ -296,6 +299,7 @@ func runArchiveRound(ctx, batchCtx context.Context, collector *wave.Collector, p
 		}
 		if err != nil {
 			roundErr = err
+			status.LowSpace = status.LowSpace || errors.Is(err, wave.ErrArchiveSpace) || noSpace(err)
 		}
 		if !more {
 			break

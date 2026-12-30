@@ -86,6 +86,54 @@ func TestCurrentLiveRefresh(t *testing.T) {
 	}
 }
 
+func TestOfflineChannelRemovalAndLiveRestore(t *testing.T) {
+	db, err := state.Open(filepath.Join(t.TempDir(), "test.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const address = "http://localhost"
+	const first, second = "GU.B0061..EHZ", "GU.B0061.01.EHZ"
+	open := func() *Manager {
+		m, err := New(t.Context(), db, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		m.status.Config.Address = address
+		m.status.Config.Channels = []string{first, second}
+		m.status.Config.Realtime = true
+		m.status.Stream.Connected = true
+		m.active = map[string]time.Time{second: time.Now()}
+		m.mu.Unlock()
+		return m
+	}
+	m := open()
+	if err := m.RemoveOfflineChannels(t.Context(), address, []string{first, second}); !errors.Is(err, ErrChannelChanged) || m.Stations()[first].Removed {
+		t.Fatalf("online channel did not prevent removal: %v", err)
+	}
+	if err := m.RemoveOfflineChannels(t.Context(), address, []string{first}); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Stations()[first].Removed || m.Stations()[second].Removed || len(m.Status().Config.Channels) != 2 {
+		t.Fatal("unexpected subscription or visibility")
+	}
+	m.Close()
+	m = open()
+	if !m.Stations()[first].Removed {
+		t.Fatal("restart lost the removal")
+	}
+	m.mu.Lock()
+	m.restoreChannelsLocked(address, []string{first})
+	m.mu.Unlock()
+	m.Close()
+	m = open()
+	defer m.Close()
+	if m.Stations()[first].Removed {
+		t.Fatal("restored channel still removed after restart")
+	}
+}
+
 func TestHealthRestart(t *testing.T) {
 	db, err := state.Open(filepath.Join(t.TempDir(), "test.db"), "")
 	if err != nil {

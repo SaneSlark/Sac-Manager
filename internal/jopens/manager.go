@@ -84,9 +84,11 @@ type Manager struct {
 	queueLimit                int
 	streamDeadline            atomic.Int64
 	active                    map[string]time.Time
+	removed                   map[removedChannel]bool
 	liveStats, scheduledStats map[string]ChannelStats
 	workers                   sync.WaitGroup
 	closed                    bool
+	paused                    bool
 	// Set at startup, before accepting history jobs.
 	HistorySpace func() error
 }
@@ -127,20 +129,24 @@ func (c *Config) validate(require bool) error {
 }
 
 func New(ctx context.Context, db *sql.DB, save func(context.Context, []wave.Frame) error) (*Manager, error) {
-	return newManager(ctx, db, save, nil, nil)
+	return newManager(ctx, db, save, nil, nil, false)
 }
 
-func NewWithCollector(ctx context.Context, db *sql.DB, store *wave.Collector, space func() error) (*Manager, error) {
-	return newManager(ctx, db, store.SaveJOPENS, store, space)
+func NewWithCollector(ctx context.Context, db *sql.DB, store *wave.Collector, space func() error, paused bool) (*Manager, error) {
+	return newManager(ctx, db, store.SaveJOPENS, store, space, paused)
 }
 
-func newManager(ctx context.Context, db *sql.DB, save func(context.Context, []wave.Frame) error, store *wave.Collector, space func() error) (*Manager, error) {
+func newManager(ctx context.Context, db *sql.DB, save func(context.Context, []wave.Frame) error, store *wave.Collector, space func() error, paused bool) (*Manager, error) {
 	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS jopens_settings(id INTEGER PRIMARY KEY,body TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS jopens_removed(address TEXT,channel TEXT,PRIMARY KEY(address,channel));
  CREATE TABLE IF NOT EXISTS jopens_cursor(address TEXT,channel TEXT,until_time INTEGER,PRIMARY KEY(address,channel));`+jobSchema+healthSchema+roundsSchema+repairSchema)
 	if err != nil {
 		return nil, err
 	}
 	m := &Manager{ctx: ctx, db: db, save: save, store: store, HistorySpace: space, inflight: map[string]repairJob{}}
+	if err := m.loadRemoved(ctx); err != nil {
+		return nil, err
+	}
 	var c Config
 	var raw string
 	err = db.QueryRowContext(ctx, "SELECT body FROM jopens_settings WHERE id=1").Scan(&raw)
@@ -168,7 +174,7 @@ func newManager(ctx context.Context, db *sql.DB, save func(context.Context, []wa
 		return nil, err
 	}
 	m.mu.Lock()
-	m.apply(c)
+	m.apply(c, paused)
 	m.mu.Unlock()
 	m.startHealth()
 	return m, nil
@@ -273,16 +279,32 @@ func (m *Manager) Update(ctx context.Context, c Config) error {
 	if roundSource(m.status.Config) != roundSource(c) {
 		m.health.rounds = nil
 	}
-	m.apply(c)
+	m.apply(c, m.paused)
 	return nil
 }
 
-func (m *Manager) apply(c Config) {
+func (m *Manager) PauseIngest(paused bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.closed && paused != m.paused {
+		m.apply(m.status.Config, paused)
+	}
+}
+
+func (m *Manager) apply(c Config, paused bool) {
 	now := time.Now()
 	m.rollCounters(now)
 	defer m.minuteLocked(now)
 	since := now.In(sac.China).Format(time.DateTime)
 	old := m.status.Config
+	// Compare effective worker settings while retaining the configured subscriptions.
+	if m.paused {
+		old.Realtime, old.Enabled = false, false
+	}
+	m.status.Config, m.paused = c, paused
+	if paused {
+		c.Realtime, c.Enabled = false, false
+	}
 	sameSource := old.Address == c.Address && slices.Equal(old.Channels, c.Channels)
 	if !sameSource || old.Realtime != c.Realtime || old.Username != c.Username || old.Password != c.Password || old.Timeout != c.Timeout || old.Reconnect != c.Reconnect || old.CompactStations != c.CompactStations {
 		if m.stream != nil {
@@ -313,7 +335,6 @@ func (m *Manager) apply(c Config) {
 			m.workers.Go(func() { m.repairLoop(ctx, c) })
 		}
 	}
-	m.status.Config = c
 	if sameSource && old.Realtime == c.Realtime && old.Repair.Grace == c.Repair.Grace && slices.Equal(old.Scheduled, c.Scheduled) && old.Enabled == c.Enabled && old.Interval == c.Interval && old.Delay == c.Delay && old.FetchFull == c.FetchFull {
 		return
 	}

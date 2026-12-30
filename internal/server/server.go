@@ -9,6 +9,7 @@ import (
 	"log"
 
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -91,6 +92,7 @@ func (s *Server) publish(cfg config.Server) {
 }
 
 type Server struct {
+	ingestPause      atomic.Pointer[string]
 	paused           *bufferPause
 	live             atomic.Pointer[config.Server]
 	mqttSince        atomic.Int64
@@ -125,9 +127,13 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 	if cfg.Direct == nil {
 		return errors.New("direct MQTT collection is not configured")
 	}
+	dbDir := filepath.Dir(cfg.Database)
+	if err := criticalSpace(dbDir); err != nil {
+		return err
+	}
 	db, err := openDatabase(cfg.Database)
 	if err != nil {
-		return err
+		return fmt.Errorf("打开数据库 %s: %w", cfg.Database, err)
 	}
 	defer db.Close()
 	guard, err := prepareBuffer(db, cfg.Storage)
@@ -186,7 +192,18 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 	s.activity.pending = make(chan activityPacket, 256)
 	stop, cancel := context.WithCancel(ctx)
 	defer cancel()
+	probe := ctl.spaceProbe
+	if probe == nil {
+		probe = diskSpace
+	}
+	if reason := s.ingestSpace(probe); reason != "" {
+		s.ingestPause.Store(&reason)
+		log.Printf("暂停采集：%s", reason)
+	}
 	s.jopens, err = jopens.NewWithCollector(stop, db, collector, func() error {
+		if reason := s.ingestPause.Load(); reason != nil {
+			return errors.New(*reason)
+		}
 		total, free, err := diskSpace(cfg.Storage)
 		if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
 			return nil
@@ -199,7 +216,7 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 			return fmt.Errorf("本地可用 %.1f GiB，需保留 %.1f GiB", float64(free)/(1<<30), float64(reserve)/(1<<30))
 		}
 		return nil
-	})
+	}, s.ingestPause.Load() != nil)
 	if err != nil {
 		return fmt.Errorf("initialize JOPENS: %w", err)
 	}
@@ -224,9 +241,7 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 			old.Disconnect(500)
 		}
 	}
-	s.switchMQTT = func(next config.Server) error {
-		mqttMu.Lock()
-		defer mqttMu.Unlock()
+	connect := func(next config.Server) error {
 		if stop.Err() != nil {
 			return stop.Err()
 		}
@@ -262,6 +277,16 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 		}
 		active.Store(client)
 		return nil
+	}
+	var desired config.Server
+	s.switchMQTT = func(next config.Server) error {
+		mqttMu.Lock()
+		defer mqttMu.Unlock()
+		desired = next
+		if s.ingestPause.Load() != nil {
+			return nil
+		}
+		return connect(next)
 	}
 	if err = s.switchMQTT(cfg); err != nil {
 		return err
@@ -312,8 +337,40 @@ func (ctl *controller) workers(ctx context.Context, cfg config.Server, inst *ins
 	close(ready)
 	monitor := time.NewTicker(time.Minute)
 	defer monitor.Stop()
+	spaceCheck := time.NewTicker(5 * time.Second)
+	defer spaceCheck.Stop()
 	for {
 		select {
+		case <-spaceCheck.C:
+			reason := s.ingestSpace(probe)
+			paused := s.ingestPause.Load() != nil
+			if reason != "" {
+				s.ingestPause.Store(&reason)
+				if !paused {
+					log.Printf("暂停采集，继续归档转存：%s", reason)
+					mqttMu.Lock()
+					disconnect()
+					mqttMu.Unlock()
+					s.jopens.PauseIngest(true)
+				}
+			} else if paused {
+				mqttMu.Lock()
+				err := connect(desired)
+				if err == nil {
+					s.mqttSince.Store(0)
+					if desired.Direct.MQTT.Broker != "" {
+						s.mqttSince.Store(time.Now().UnixNano())
+					}
+					s.ingestPause.Store(nil)
+				}
+				mqttMu.Unlock()
+				if err != nil {
+					log.Printf("恢复 MQTT 失败，稍后重试：%v", err)
+					continue
+				}
+				s.jopens.PauseIngest(false)
+				log.Print("磁盘空间已恢复，继续采集")
+			}
 		case <-monitor.C:
 			if err := guard(); err != nil {
 				return fmt.Errorf("%w: %w", errBufferPaused, err)

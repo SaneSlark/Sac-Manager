@@ -1,7 +1,7 @@
 <script>
 import { computed, defineComponent, h, ref, watch } from 'vue'
 import ElInput from 'element-plus/es/components/input/index'
-import { Search } from '@element-plus/icons-vue'
+import { Check, Close, DataLine, Delete, Search } from '@element-plus/icons-vue'
 
 export const realtimeRefreshSeconds = 3
 export function statusSignal(parent) {
@@ -199,6 +199,57 @@ export function StationStatus({ status }) {
   if (status === 'offline') return h('span', { class: 'badge offline' }, '离线')
   return '—'
 }
+
+export const LiveActions = defineComponent({
+  name: 'LiveActions',
+  props: { row: Object, selected: Boolean, count: Number, offlineCount: Number, confirming: Boolean, deleting: Boolean },
+  emits: ['toggle', 'preview', 'clear', 'remove', 'cancel', 'confirm'],
+  setup(props, { emit }) {
+    const icon = component => h(component, { 'aria-hidden': true })
+    const button = (label, image, action, disabled = false) => h('button', {
+      type: 'button', class: 'file-action', 'aria-label': label, disabled, onClick: () => emit(action),
+    }, [icon(image)])
+    const bulkAction = (text, image, event, label = text) => h('button', {
+      type: 'button', class: ['live-compare', { 'station-remove': event === 'remove' }],
+      'aria-label': label, onClick: () => emit(event),
+    }, [icon(image), text])
+    return () => {
+      const { row, count } = props
+      if (!row) {
+        let actions
+        if (props.deleting) actions = '删除中…'
+        else if (props.offlineCount && props.confirming) {
+          actions = [
+            h('button', { type: 'button', class: 'link station-remove', onClick: () => emit('confirm') }, '确认删除'),
+            h('button', { type: 'button', class: 'link', onClick: () => emit('cancel') }, '取消'),
+          ]
+        } else if (props.offlineCount || count) {
+          actions = [
+            props.offlineCount
+              ? bulkAction(`删除（${props.offlineCount}）`, Delete, 'remove')
+              : bulkAction(`波形（${count}）`, DataLine, 'preview', `实时波形（${count}）`),
+            button('清空选择', Close, 'clear'),
+          ]
+        }
+        return h('th', { class: 'live-actions-cell', scope: 'col' },
+          actions ? h('div', { class: 'live-bulk' }, actions) : '操作')
+      }
+      const disabled = row.status !== 'online'
+      const removable = row.status === 'offline'
+      const label = row.jopens ? '选择通道' : '选择台站'
+      return h('td', { class: 'live-actions-cell' }, [
+        h('div', { class: 'file-actions' }, [
+          h('label', { class: 'file-action file-choice', 'data-tooltip': label }, [
+            h('input', { type: 'checkbox', 'aria-label': label + ' ' + (row.jopens || row.station),
+              disabled: props.deleting || (disabled && !removable), checked: props.selected, onChange: () => emit('toggle') }),
+            h('span', { class: 'file-choice-mark', 'aria-hidden': true }, [icon(Check)]),
+          ]),
+          button('实时波形', DataLine, 'preview', disabled),
+        ]),
+      ])
+    }
+  },
+})
 
 export const StationFilters = defineComponent({
   name: 'StationFilters',

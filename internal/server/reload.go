@@ -45,6 +45,7 @@ type controller struct {
 	closing      bool
 	shutdown     context.CancelFunc
 	fatal        chan error
+	spaceProbe   func(string) (uint64, uint64, error)
 }
 
 type releaseKey struct{}
@@ -92,7 +93,7 @@ func (ctl *controller) start(cfg config.Server) error {
 	inst := &instance{cancel: cancel, done: make(chan struct{})}
 	ready := make(chan struct{})
 	go func() {
-		inst.err = ctl.workers(ctx, cfg, inst, ready)
+		inst.err = storageFailure(ctl.workers(ctx, cfg, inst, ready))
 		close(inst.done)
 	}()
 	select {
@@ -381,7 +382,7 @@ func (ctl *controller) apply(next config.Server) error {
 	mqttChanged := prev.Direct.MQTT != next.Direct.MQTT || !reflect.DeepEqual(prev.Direct.Topics, next.Direct.Topics) ||
 		prev.Direct.SubscriptionQoS() != next.Direct.SubscriptionQoS()
 	waitMQTT := func() error {
-		if !mqttChanged || next.Direct.MQTT.Broker == "" {
+		if !mqttChanged || next.Direct.MQTT.Broker == "" || ctl.current.server.ingestPause.Load() != nil {
 			return nil
 		}
 		session := ctl.current.server.mqttSession.Load()
@@ -433,7 +434,7 @@ func (ctl *controller) apply(next config.Server) error {
 			if ctl.current != nil {
 				err = errors.Join(err, ctl.stop())
 			}
-			if restore := ctl.start(prev); restore != nil {
+			if restore := ctl.startOrPause(prev); restore != nil {
 				ctl.fail(fmt.Errorf("restore configuration: %w", restore))
 			}
 			return err

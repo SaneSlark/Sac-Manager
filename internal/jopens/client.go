@@ -25,6 +25,15 @@ var responseTooLarge = errors.New("AWS 响应超过 16 MiB")
 
 const awsLimit = 16 << 20
 
+// ParseChannelID accepts the same network.station.location.channel codes as the SSS menu.
+func ParseChannelID(id string) (wave.Station, string, bool) {
+	if !channelID.MatchString(id) {
+		return wave.Station{}, "", false
+	}
+	parts := strings.Split(id, ".")
+	return wave.Station{Network: parts[0], Node: parts[1], Group: parts[2]}, parts[3], true
+}
+
 func endpoint(address string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(address))
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {

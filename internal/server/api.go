@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -46,6 +47,10 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 		}
 		now := time.Now()
 		var stalled []string
+		if s.ingestPause.Load() != nil {
+			c.JSON(200, gin.H{"ok": true, "ingest_paused": true})
+			return
+		}
 		if s.collector != nil {
 			if s.collector.WriteStalled(now) {
 				stalled = append(stalled, "mqtt_write")
@@ -89,7 +94,7 @@ func (s *Server) router(client mqttStatus, web fs.FS) http.Handler {
 			switch c.FullPath() {
 			case "/api/session", "/api/admin/password", "/api/admin/shutdown", "/api/settings":
 			default:
-				c.AbortWithStatusJSON(503, gin.H{"error": s.paused.reason, "storage_paused": true, "storage": s.cfg.Storage, "revision": s.paused.revision})
+				c.AbortWithStatusJSON(503, gin.H{"error": s.paused.reason, "storage_paused": true, "retry_only": s.paused.retryOnly, "storage": s.cfg.Storage, "revision": s.paused.revision})
 				return
 			}
 		}
@@ -285,7 +290,7 @@ func (s *Server) settingsRoutes(api *gin.RouterGroup) {
 	})
 	api.GET("/settings", func(c *gin.Context) {
 		if s.paused != nil {
-			c.JSON(200, gin.H{"storage_paused": true, "storage": s.cfg.Storage, "error": s.paused.reason, "revision": s.control.revision})
+			c.JSON(200, gin.H{"storage_paused": true, "retry_only": s.paused.retryOnly, "storage": s.cfg.Storage, "error": s.paused.reason, "revision": s.control.revision})
 			return
 		}
 		if s.cfg.ConfigPath == "" {
@@ -621,6 +626,25 @@ func (s *Server) jopensRoutes(g *gin.RouterGroup) {
 	})
 	g.GET("/stations", func(c *gin.Context) {
 		c.JSON(200, m.Stations())
+	})
+	g.PUT("/stations/remove", func(c *gin.Context) {
+		var in struct {
+			Address  string   `json:"address"`
+			Channels []string `json:"channels"`
+		}
+		if err := c.ShouldBindJSON(&in); err != nil || len(in.Channels) == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请选择离线通道"})
+			return
+		}
+		if err := m.RemoveOfflineChannels(c.Request.Context(), in.Address, in.Channels); err != nil {
+			if errors.Is(err, jopens.ErrChannelChanged) {
+				c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			} else {
+				failed(c, err)
+			}
+			return
+		}
+		c.Status(http.StatusNoContent)
 	})
 	g.GET("/repairs", func(c *gin.Context) {
 		page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))

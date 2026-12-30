@@ -331,6 +331,7 @@ func (s *ChannelStats) note(f wave.Frame, when string) {
 }
 
 type ChannelStatus struct {
+	Removed   bool          `json:"removed,omitempty"`
 	Backfill  string        `json:"backfill,omitempty"`
 	Repair    string        `json:"repair,omitempty"`
 	Check     *ChannelCheck `json:"check,omitempty"`
@@ -366,6 +367,13 @@ func (m *Manager) Stations() map[string]ChannelStatus {
 		if row.Backfill != "manual" {
 			row.Backfill = job.kind
 			rows[job.id] = row
+		}
+	}
+	for key := range m.removed {
+		if key.address == m.status.Config.Address {
+			row := rows[key.channel]
+			row.Removed = !row.Online
+			rows[key.channel] = row
 		}
 	}
 	return rows

@@ -30,13 +30,32 @@ func integrityManager(t *testing.T) *Manager {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
-	m, err := NewWithCollector(t.Context(), db, c, nil)
+	m, err := NewWithCollector(t.Context(), db, c, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
 	return m
 }
+func TestPauseIngestKeepsSubscriptions(t *testing.T) {
+	m := integrityManager(t)
+	m.PauseIngest(true)
+	c := m.Status().Config
+	c.Address, c.Username, c.Password = "http://127.0.0.1:1", "test", "test"
+	c.Channels, c.Scheduled = []string{testID}, []string{testID}
+	c.Realtime, c.Enabled = true, true
+	if err := m.Update(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	for _, paused := range []bool{true, false, true} {
+		m.PauseIngest(paused)
+		status := m.Status()
+		if !status.Config.Enabled || !status.Config.Realtime || status.Stream.Enabled == paused || status.Auto.Running == paused || status.Integrity.Running == paused {
+			t.Fatalf("paused=%v: %+v", paused, status)
+		}
+	}
+}
+
 func seed(t *testing.T, m *Manager, start time.Time, rate int, samples []int32) {
 	t.Helper()
 	if err := m.save(t.Context(), []wave.Frame{{Station: wave.Station{Network: "GU", Node: "B0061", Group: "00"}, Channel: "EHZ", Rate: rate, Start: start, Samples: samples}}); err != nil {

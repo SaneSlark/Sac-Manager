@@ -415,6 +415,54 @@ func TestProjectStationsCanBeAddedAndListed(t *testing.T) {
 	}
 }
 
+func TestDeleteOfflineStation(t *testing.T) {
+	dir := t.TempDir()
+	db, err := state.Open(filepath.Join(dir, "manager.db"), schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = wave.NewArchive(db, "field", dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO wave_stations VALUES
+		('field','AA/01:ABCD','AA','01',123,0,0),('field','AA/02:ABCD','AA','02',123,0,0);
+		INSERT INTO project_stations VALUES ('field','ABCD','North');
+		INSERT INTO wave_hours(project,hour,node,channel,rate) VALUES ('field',3600,'AA/01:ABCD','EHZ',100)`); err != nil {
+		t.Fatal(err)
+	}
+	station := wave.Station{Network: "AA", Group: "01", Node: "ABCD"}
+	s := &Server{db: db, cfg: config.Server{Admin: config.AdminAuth{Username: "admin", Password: "test"},
+		Direct: &config.Direct{Project: "field"}, OnlineFor: time.Minute},
+		activity: stationActivity{seen: map[wave.Station]int64{station: time.Now().Unix()}}}
+	handler := s.router(nil, fstest.MapFS{})
+	remove := func(seen string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodDelete, "/api/stations?id=AA%2F01%3AABCD&seen_ns="+seen, nil)
+		req.SetBasicAuth("admin", "test")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != want {
+			t.Fatalf("delete: %d %s, want %d", res.Code, res.Body.String(), want)
+		}
+	}
+	remove("123", http.StatusConflict)
+	delete(s.activity.seen, station)
+	remove("122", http.StatusConflict)
+	remove("123", http.StatusNoContent)
+	remove("123", http.StatusNotFound)
+	for _, sql := range []string{
+		`SELECT COUNT(*) FROM wave_stations WHERE node='AA/02:ABCD'`,
+		`SELECT COUNT(*) FROM project_stations WHERE station='ABCD'`,
+		`SELECT COUNT(*) FROM wave_hours WHERE node='AA/01:ABCD'`,
+	} {
+		var n int
+		if err := db.QueryRow(sql).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("%s: %d, %v", sql, n, err)
+		}
+	}
+}
+
 func TestDefaultProjectIncludesObservedStations(t *testing.T) {
 	db, err := state.Open(filepath.Join(t.TempDir(), "manager.db"), schema)
 	if err != nil {

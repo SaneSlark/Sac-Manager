@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"sacmanager/internal/protocol"
+	"sacmanager/internal/wave"
 )
 
 func (s *Server) projectRoutes(api *gin.RouterGroup) {
@@ -79,6 +81,7 @@ func (s *Server) projectRoutes(api *gin.RouterGroup) {
 }
 
 func (s *Server) stationRoutes(api *gin.RouterGroup) {
+	api.DELETE("/stations", s.deleteOfflineStation)
 	api.GET("/stations/projects", func(c *gin.Context) {
 		ctx, db := c.Request.Context(), s.readDB()
 		var defaultProjectName string
@@ -120,6 +123,50 @@ func (s *Server) stationRoutes(api *gin.RouterGroup) {
 		}
 		c.JSON(200, results)
 	})
+}
+
+func (s *Server) deleteOfflineStation(c *gin.Context) {
+	id := c.Query("id")
+	seen, err := strconv.ParseInt(c.Query("seen_ns"), 10, 64)
+	if id == "" || err != nil || seen < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "台站标识或最后收数时间无效"})
+		return
+	}
+	ctx := c.Request.Context()
+	project := s.cfg.Direct.Project
+	var station wave.Station
+	err = s.readDB().QueryRowContext(ctx, `SELECT network,station_group,substr(node,instr(node,':')+1)
+		FROM wave_stations WHERE project=? AND node=?`, project, id).Scan(&station.Network, &station.Group, &station.Node)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.Status(http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		failed(c, err)
+		return
+	}
+	// MQTT activity can precede the SQLite batch commit.
+	since := time.Now().Add(-s.runtimeConfig().OnlineFor)
+	s.activity.mu.Lock()
+	last, known := s.activity.seen[station]
+	s.activity.mu.Unlock()
+	if known && last >= since.Unix() {
+		c.JSON(http.StatusConflict, gin.H{"error": "台站已上线，无法删除"})
+		return
+	}
+	result, err := s.db.ExecContext(ctx, `DELETE FROM wave_stations
+		WHERE project=? AND node=? AND seen_ns=? AND seen_ns<?`, project, id, seen, since.UnixNano())
+	if err != nil {
+		failed(c, err)
+		return
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		failed(c, err)
+	} else if n == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "台站已上线或记录已更新，请刷新后重试"})
+	} else {
+		c.Status(http.StatusNoContent)
+	}
 }
 
 func (s *Server) defaultProject() string {

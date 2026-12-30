@@ -394,6 +394,7 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 		previous := st.Samples
 		st.WriteReport.Add(report)
 		st.LastReceived = last.In(sac.China).Format("2006-01-02 15:04:05.000000000")
+		var restored []string
 		for id, n := range adjusted {
 			counts.Adjusted += n
 			stats := m.liveStats[id]
@@ -404,6 +405,9 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 		for _, f := range batch {
 			id := strings.Join([]string{f.Station.Network, f.Station.Node, f.Station.Group, f.Channel}, ".")
 			m.active[id] = last
+			if len(m.removed) > 0 && m.removed[removedChannel{c.Address, id}] {
+				restored = append(restored, id)
+			}
 			stats := m.liveStats[id]
 			stats.noteLive(f, st.LastReceived)
 			m.liveStats[id] = stats
@@ -412,6 +416,9 @@ func (m *Manager) runStream(parent context.Context, c Config, stations string, s
 			st.Samples += int64(len(f.Samples))
 			sample := f.Start.Add(wave.SampleOffset(len(f.Samples)-1, f.Rate))
 			st.LastSample = max(st.LastSample, sample.In(sac.China).Format("2006-01-02 15:04:05.000000000"))
+		}
+		if len(restored) > 0 {
+			m.restoreChannelsLocked(c.Address, restored)
 		}
 		st.Speed = int64(float64(st.Samples-previous) / max(0.001, now.Sub(measured).Seconds()))
 		measured = now

@@ -1,6 +1,6 @@
 <script setup>
 import PageNavigation, {
-  MetricTrend, StationFilters, StationStatus, useStationList, realtimeRefreshSeconds, statusClock, statusSignal,
+  LiveActions, MetricTrend, StationFilters, StationStatus, useStationList, realtimeRefreshSeconds, statusClock, statusSignal,
   barHeight, clock, formatCount, minuteTimeline, stationTime, IngestLegend,
 } from './Base.vue'
 import { computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -14,7 +14,7 @@ const props = defineProps({
   projectsForStation: Function,
   review: Object,
 })
-const emit = defineEmits(['dirty','review','reviewed'])
+const emit = defineEmits(['dirty','review','reviewed','preview','online'])
 const config = ref(null)
 const error = ref('')
 const search = ref('')
@@ -191,39 +191,112 @@ async function refreshCounts() {
 defineExpose({ refreshCounts })
 const menu = ref([])
 const stats = ref({})
+const selectedChannels = ref(new Set())
+const selectingOffline = ref(false)
+const confirmingRemoval = ref(false)
+const deletingChannels = ref(false)
+const removalError = ref('')
+let removalRevision = 0
+function clearChannels() {
+  selectedChannels.value.clear()
+  selectingOffline.value = false
+  confirmingRemoval.value = false
+  removalError.value = ''
+}
+async function removeChannels() {
+  if (deletingChannels.value || !confirmingRemoval.value || !selectingOffline.value) return
+  const channels = chosen.value.map(row => row.id)
+  const address = config.value.address
+  deletingChannels.value = true
+  try {
+    await props.api('jopens/stations/remove', {
+      method: 'PUT', signal: controller.signal, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ address, channels }),
+    })
+    if (address !== config.value.address) return
+    removalRevision++
+    for (const id of channels) {
+      if (stats.value[id] && !stats.value[id].online) stats.value[id].removed = true
+    }
+    clearChannels()
+  } catch (e) {
+    removalError.value = errorText(e, '删除通道失败，请重试。')
+  } finally {
+    confirmingRemoval.value = false
+    deletingChannels.value = false
+  }
+}
 const loading = ref(false)
 const menuError = ref('')
-async function reloadMenu() {
-  if (!config.value?.address) return
+let nextMenuRefresh = 0
+let menuRequest
+async function reloadMenu(address) {
+  const request = new AbortController()
+  menuRequest = request
   loading.value = true
+  nextMenuRefresh = Date.now() + 60000
   try {
-    menu.value = await (await props.api('jopens/menu', {
-      signal: controller.signal, method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ address: config.value.address }),
+    const ids = await (await props.api('jopens/menu', {
+      signal: AbortSignal.any([controller.signal, request.signal]), method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ address }),
     })).json()
+    if (request.signal.aborted) return
+    menu.value = ids
     menuError.value = ''
-  } catch (e) { menuError.value = errorText(e, '通道目录更新失败，暂用已有信息。') }
-  finally { loading.value = false }
+  } catch (e) {
+    if (!request.signal.aborted) menuError.value = errorText(e, '通道目录更新失败，暂用已有信息。')
+  } finally {
+    if (menuRequest === request) {
+      loading.value = false
+      menuRequest = null
+    }
+  }
 }
 async function loadStations() {
-  const [settings, channels] = await Promise.all([read(''), read('/stations')])
+  const revision = removalRevision
+  const signal = statusSignal(controller.signal)
+  const [settings, channels] = await Promise.all([read('', signal), read('/stations', signal)])
+  signal.throwIfAborted()
+  if (revision !== removalRevision) return
   const changed = settings.config.address !== config.value?.address
   config.value = settings.config
   stats.value = channels
   if (changed) {
+    menuRequest?.abort()
+    menuRequest = null
+    loading.value = false
+    nextMenuRefresh = 0
     menu.value = []
     menuError.value = ''
-    if (config.value.address) await reloadMenu()
+    clearChannels()
   }
+  const online = new Set(Object.keys(channels).filter(id => config.value.realtime && channels[id].live && channels[id].online))
+  for (const id of selectedChannels.value) {
+    if (!config.value.realtime || !channels[id]?.live || channels[id].removed || online.has(id) === selectingOffline.value) {
+      selectedChannels.value.delete(id)
+      confirmingRemoval.value = false
+    }
+  }
+  emit('online', changed ? new Set() : online)
+  // Directory requests can be slow. Never block the three-second status poll.
+  if (config.value.address && !menuRequest && Date.now() >= nextMenuRefresh) reloadMenu(config.value.address)
 }
-const rows = computed(() => [...new Set([...menu.value, ...Object.keys(stats.value)])].sort().map(id => {
+const visibleIDs = computed(() => {
+  const ids = new Set(menu.value)
+  for (const [id, channel] of Object.entries(stats.value)) {
+    if (channel.removed && !channel.online) ids.delete(id)
+    else if (!menu.value.length || channel.online || channel.backfill) ids.add(id)
+  }
+  return [...ids].sort()
+})
+const rows = computed(() => visibleIDs.value.map(id => {
   const [network, station, location, channel] = id.split('.')
   const { live, scheduled, online, backfill } = stats.value[id] || {}
   const enabled = !!live && config.value.realtime
   const timed = !!scheduled && config.value.enabled
   const mode = enabled ? (timed ? '实时 + 定时' : '实时采集') : timed ? '定时采集' : ''
   return {
-    id, station: network + '.' + station, stationCode: station, location, channel, live,
+    id, jopens: id, station: network + '.' + station, stationCode: station, location, channel, live,
     rate: live?.rate || scheduled?.rate,
     mode: mode || (backfill ? '' : live || scheduled ? '已关闭' : '未选择'),
     supplement: backfill === 'manual' ? '手动补采中' : backfill === 'automatic' ? '自动补采中' : '',
@@ -232,7 +305,25 @@ const rows = computed(() => [...new Set([...menu.value, ...Object.keys(stats.val
 }))
 const stationCountAll = computed(() => new Set(rows.value.map(row => row.station)).size)
 const onlineStationCount = computed(() => new Set(rows.value.filter(row => row.status === 'online').map(row => row.station)).size)
-const { search: stationSearch, filter, page, pageSize, filtered, pages, shown } = useStationList(rows, row => row.id)
+const chosen = computed(() => rows.value.filter(row => selectedChannels.value.has(row.id)))
+const pinnedRows = computed(() => chosen.value.length
+  ? [...chosen.value, ...rows.value.filter(row => !selectedChannels.value.has(row.id))]
+  : rows.value)
+const { search: stationSearch, filter, page, pageSize, filtered, pages, shown } = useStationList(pinnedRows, row => row.id)
+watch([stationSearch, filter], () => {
+  if (selectingOffline.value && !deletingChannels.value) clearChannels()
+})
+function toggleChannel({ id, status }) {
+  if (deletingChannels.value || !status) return
+  if (selectingOffline.value !== (status === 'offline')) clearChannels()
+  confirmingRemoval.value = false
+  selectingOffline.value = status === 'offline'
+  if (selectedChannels.value.has(id)) selectedChannels.value.delete(id)
+  else {
+    selectedChannels.value.add(id)
+    page.value = 1
+  }
+}
 
 // Server, acquisition, repair and manual backfill settings
 const modes = [['live','实时采集',DataLine], ['scheduled','定时采集',Clock], ['history','手动补采',Download]]
@@ -554,6 +645,8 @@ async function action(kind) {
       <small>实时状态每 {{ realtimeRefreshSeconds }} 秒刷新</small>
     </div>
     <StationFilters v-model:search="stationSearch" v-model:filter="filter" label="搜索 JOPENS 台站" />
+    <p v-if="confirmingRemoval" class="online-window" role="status">从本地列表移除 {{ chosen.length }} 个离线通道，保留订阅和历史文件。重新上线后自动恢复显示。</p>
+    <p v-if="removalError" class="failure" role="alert">{{ removalError }}</p>
     <p v-if="error || menuError" class="failure" role="alert">{{ error || menuError }}</p>
     <div v-if="!error" class="table-scroll">
       <table aria-label="JOPENS 实时通道">
@@ -564,9 +657,12 @@ async function action(kind) {
           <th>位置码</th><th>分量</th><th>采样率</th><th>采集模式</th>
           <th title="当前通道已封存且仍在索引中的 SAC 文件，包含已转存文件">SAC 文件数</th>
           <th>最新波形时间</th><th>最新数据时间</th>
+          <LiveActions :count="selectingOffline ? 0 : chosen.length" :offline-count="selectingOffline ? chosen.length : 0"
+            :confirming="confirmingRemoval" :deleting="deletingChannels" @remove="confirmingRemoval = true"
+            @cancel="confirmingRemoval = false" @confirm="removeChannels" @preview="emit('preview', chosen)" @clear="clearChannels" />
         </tr></thead>
         <tbody>
-          <tr v-for="r in shown" :key="r.id" class="station-row">
+          <tr v-for="r in shown" :key="r.id" class="station-row" :class="{ 'file-selected': selectedChannels.has(r.id) }">
             <td>{{ r.station }}</td>
             <td data-label="项目" class="station-project">{{ projectsForStation(r.stationCode) || '—' }}</td>
             <td class="connection"><StationStatus :status="r.status" /></td>
@@ -577,8 +673,9 @@ async function action(kind) {
             <td class="file-count" data-label="SAC 文件数">{{ fileCounts ? formatCount(fileCounts[r.id] ?? 0) : '—' }}</td>
             <td class="timestamp" data-label="最新波形时间">{{ stationTime(r.live?.written) }}</td>
             <td class="timestamp" data-label="最新数据时间">{{ stationTime(r.live?.latest) }}</td>
+            <LiveActions :row="r" :selected="selectedChannels.has(r.id)" :deleting="deletingChannels" @toggle="toggleChannel(r)" @preview="emit('preview', [r])" />
           </tr>
-          <tr v-if="!shown.length"><td colspan="10" class="empty">{{ loading || !config ? '正在获取通道…' : config.address ? '没有匹配的通道' : '请先在系统设置中保存 JOPENS 服务器地址' }}</td></tr>
+          <tr v-if="!shown.length"><td colspan="11" class="empty">{{ loading || !config ? '正在获取通道…' : config.address ? '没有匹配的通道' : '请先在系统设置中保存 JOPENS 服务器地址' }}</td></tr>
         </tbody>
       </table>
     </div>
@@ -862,7 +959,10 @@ async function action(kind) {
 .jo-stations .panel-heading small {margin-left:auto}
 .jo-stations h2 {color:#192c45}
 @container(max-width:850px){
-  .jo-stations thead {position:absolute;clip-path:inset(100%);width:1px;height:1px;overflow:hidden}
+  .jo-stations thead:not(:has(.live-bulk)), .jo-stations thead th:not(.live-actions-cell) {position:absolute;clip-path:inset(100%);width:1px;height:1px;overflow:hidden}
+  .jo-stations thead:has(.live-bulk) {display:flex;justify-content:flex-end}
+  .jo-stations .station-row .live-actions-cell {position:static;grid-column:1/-1;width:auto;text-align:right}
+  .jo-stations .station-row.file-selected {background:var(--accent-soft)}
   .jo-stations table,.jo-stations tbody {display:block}
   .jo-stations .station-row {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;padding:14px;border-top:1px solid var(--border)}
   .jo-stations .station-row td {padding:0;border:0;white-space:normal;overflow-wrap:anywhere}
@@ -871,14 +971,14 @@ async function action(kind) {
   .jo-stations .station-row td.station-project {grid-column:1/-1;max-width:none}
   .jo-stations .station-row td.timestamp {grid-column:span 2}
   .jo-stations .station-row td[data-label]::before {content:attr(data-label);display:block;color:var(--muted);font-size:11px;margin-bottom:3px}
-  .jo-stations .station-row td.timestamp:last-child {grid-column:span 3;padding-right:0}
+  .jo-stations .station-row td.timestamp:nth-last-child(2) {grid-column:span 3;padding-right:0}
 }
 @container(max-width:540px){
   .jo-stations .panel-heading small {margin-left:0}
   .jo-stations .station-row {grid-template-columns:repeat(2,minmax(0,1fr))}
   .jo-stations .station-row td:first-child {grid-column:1}
   .jo-stations .station-row td.connection {grid-column:2}
-  .jo-stations .station-row td.file-count,.jo-stations .station-row td.timestamp:last-child {grid-column:span 2}
+  .jo-stations .station-row td.file-count,.jo-stations .station-row td.timestamp:nth-last-child(2) {grid-column:span 2}
   .jo-stations .station-row td:is(.timestamp,.file-count)::before {display:inline-block;width:9em;margin:0}
 }
 

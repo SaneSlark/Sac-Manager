@@ -26,12 +26,14 @@ func (s *Server) overviewRoutes(api *gin.RouterGroup, client mqttStatus) {
 			}
 		}
 		c.JSON(http.StatusOK, gin.H{
-			"phase":      phase,
-			"enabled":    s.brokerAddress() != "" || subscribed,
-			"subscribed": subscribed,
-			"connected":  subscribed || (client != nil && client.IsConnectionOpen()),
+			"phase":         phase,
+			"ingest_paused": s.ingestPause.Load() != nil,
+			"enabled":       s.brokerAddress() != "" || subscribed,
+			"subscribed":    subscribed,
+			"connected":     subscribed || (client != nil && client.IsConnectionOpen()),
 		})
 	})
+	api.GET("/stations/live/waveform", s.liveWaveform)
 	api.GET("/stations/live", func(c *gin.Context) {
 		rows := s.activity.online(time.Now().Add(-s.runtimeConfig().OnlineFor))
 		count := len(rows)
@@ -152,7 +154,9 @@ func (s *Server) healthRoutes(api *gin.RouterGroup) {
 		warn := limit / 2
 		stall := asInt64(latest["queue_bytes"]) >= warn || asInt64(latest["push_max_ms"]) >= ingestStallMS
 		c.JSON(http.StatusOK, gin.H{
-			"latest": latest, "history": history, "stations": stations,
+			"storage_alerts": s.storageAlerts(),
+			"ingest_pause":   s.ingestPause.Load(),
+			"latest":         latest, "history": history, "stations": stations,
 			"frame_cache": gin.H{"current": cacheCurrent, "history": cacheHistory},
 			"alert":       alert > 0, "stall": stall, "window_minutes": healthHistoryMinutes,
 			"window_end_minute": windowEnd,

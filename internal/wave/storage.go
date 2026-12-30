@@ -35,6 +35,7 @@ func (c *Collector) SetArchiveWindow(d time.Duration) {
 const archiveBatchSize = 24
 
 var errArchiveCandidate = errors.New("暂时无法归档 SAC 文件")
+var ErrArchiveSpace = errors.New("归档位置可写空间不足")
 
 // One worker owns the remote namespace for each target path. Local writers
 // only invalidate moves and enqueue obsolete copies; they never publish to NAS.
@@ -216,7 +217,7 @@ func (a *Archive) archiveTrace(ctx context.Context, local, target *os.Root, targ
 		return false, fmt.Errorf("%w %s: 需要普通文件，预期 %d 字节，实际 %d 字节", errArchiveCandidate, file.relative, file.size, info.Size())
 	}
 	if uint64(file.size) > usable {
-		return false, fmt.Errorf("%w %s: 归档位置可写空间不足", errArchiveCandidate, file.relative)
+		return false, fmt.Errorf("%w %s: %w", errArchiveCandidate, file.relative, ErrArchiveSpace)
 	}
 	source, err := local.Open(file.relative)
 	if errors.Is(err, os.ErrNotExist) {

@@ -169,7 +169,7 @@ direct:
 	update([]config.ArchiveTarget{{ID: "nas-1", Path: firstPath, MinFreeGiB: 1 << 30}}, "", false)
 	wait("changed reserve was not applied", func() bool {
 		status := s.archiveTargets()
-		return len(status) == 1 && status[0].MinFreeGiB == 1<<30 && status[0].Phase == "retry" &&
+		return len(status) == 1 && status[0].LowSpace && status[0].MinFreeGiB == 1<<30 && status[0].Phase == "retry" &&
 			status[0].NextCheckAt-status[0].LastCheckAt >= int64(time.Hour/time.Second)
 	})
 	second, _ := addFile(filesInRound + 1)
