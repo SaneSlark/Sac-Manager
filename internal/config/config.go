@@ -173,6 +173,7 @@ type Server struct {
 }
 
 type ArchiveTarget struct {
+	Paused     bool   `yaml:"paused,omitempty" json:"paused"`
 	ID         string `yaml:"id" json:"id"`
 	Path       string `yaml:"path" json:"path"`
 	MinFreeGiB uint64 `yaml:"min_free_gib,omitempty" json:"min_free_gib"`

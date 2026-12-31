@@ -2,11 +2,13 @@ package wave
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"sacmanager/internal/sac"
 	"sacmanager/internal/state"
 )
 
@@ -74,6 +76,119 @@ func TestDirectMetadataRefreshAndRelocation(t *testing.T) {
 		g.Correction = 2
 		if _, err = db.Exec("UPDATE wave_hours SET missing=10; UPDATE wave_direct_hours SET finalized=1, archived_storage=1, finalize_retry=42"); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestArchiveHoursKeepFilesTogether(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := state.Open(filepath.Join(dir, "db"), archiveTestSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c, err := NewCollector(db, "field", dir, nil, time.Hour, time.Minute, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	roots := []string{"a", "b"}
+	day := time.Date(2020, 1, 1, 0, 0, 0, 0, sac.China)
+	add := func(name string, h int) {
+		t.Helper()
+		_, err := db.Exec("INSERT INTO files(id,project,source,relative,size) VALUES(?,'field','mqtt-direct',?,10)", name, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Exec("INSERT INTO wave_direct_hours(project,hour,node,channel,rate,network,station_group,relative,finalized,archive_relative) VALUES('field',?,'AA','EHZ',1,'01','01',?,1,?)", day.Add(time.Duration(h)*time.Hour).Unix(), name, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("start", 0)
+	add("end", 0)
+	add("next", 1)
+	add("next-end", 1)
+	offline := errors.New("offline")
+	if err := c.PlanArchiveHours(ctx, roots, func(i int) (uint64, error) {
+		if i != 0 {
+			t.Fatal("skipped offline disk")
+		}
+		return 0, offline
+	}); !errors.Is(err, offline) {
+		t.Fatal(err)
+	}
+	if err := c.PlanArchiveHours(ctx, roots, func(i int) (uint64, error) { return 30, nil }); err != nil {
+		t.Fatal(err)
+	}
+	check := func(a, b int64) {
+		t.Helper()
+		counts, err := ArchiveBacklogs(ctx, db, "field", time.Hour, roots)
+		if err != nil || counts[0].Files != a || counts[1].Files != b {
+			t.Fatalf("got %+v, %v", counts, err)
+		}
+	}
+	check(2, 2)
+	for h, want := range []string{"a", "b"} {
+		var root string
+		if err := db.QueryRow("SELECT target_root FROM sac_archive_hours WHERE project=? AND hour=?", "field", day.Add(time.Duration(h)*time.Hour).Unix()).Scan(&root); err != nil || root != want {
+			t.Fatalf("hour %d: got %q, want %q, err=%v", h, root, want, err)
+		}
+	}
+	add("late", 0)
+	add("third", 2)
+	if err := c.PlanArchiveHours(ctx, roots, func(i int) (uint64, error) {
+		if i != 1 {
+			t.Fatal("returned to first disk")
+		}
+		return 30, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(3, 3)
+	add("fourth", 3)
+	var fullProbes []int
+	if err := c.PlanArchiveHours(ctx, roots, func(i int) (uint64, error) {
+		fullProbes = append(fullProbes, i)
+		return 35, nil
+	}); !errors.Is(err, ErrArchiveSpace) {
+		t.Fatal(err)
+	}
+	if len(fullProbes) != 2 || fullProbes[0] != 1 || fullProbes[1] != 0 {
+		t.Fatalf("expected one pass from the second disk, got %v", fullProbes)
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sac_archive_hours").Scan(&count); err != nil || count != 3 {
+		t.Fatalf("assigned %d hours: %v", count, err)
+	}
+	roots = append(roots, "c")
+	if err := c.PlanArchiveHours(ctx, roots, func(i int) (uint64, error) {
+		return []uint64{100, 39, 10}[i], nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	counts, err := ArchiveBacklogs(ctx, db, "field", time.Hour, roots)
+	if err != nil || counts[2].Files != 1 {
+		t.Fatalf("third disk: %+v %v", counts, err)
+	}
+	// Freeing space on the first disk does not interrupt writes to the third.
+	add("fifth", 4)
+	add("sixth", 5)
+	var probes []int
+	if err := c.PlanArchiveHours(ctx, roots, func(i int) (uint64, error) {
+		probes = append(probes, i)
+		return []uint64{40, 100, 20}[i], nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(probes) != 2 || probes[0] != 2 || probes[1] != 0 {
+		t.Fatalf("expected third then first, probed %v", probes)
+	}
+	for h, want := range map[int]string{4: "c", 5: "a"} {
+		var root string
+		if err := db.QueryRow("SELECT target_root FROM sac_archive_hours WHERE project=? AND hour=?", "field", day.Add(time.Duration(h)*time.Hour).Unix()).Scan(&root); err != nil || root != want {
+			t.Fatalf("hour %d: got %q, want %q, err=%v", h, root, want, err)
 		}
 	}
 }

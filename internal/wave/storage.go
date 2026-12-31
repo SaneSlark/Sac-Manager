@@ -89,31 +89,9 @@ type ArchiveBacklog struct {
 	Bytes int64 `json:"pending_bytes"`
 }
 
-func ArchiveBacklogs(ctx context.Context, db *sql.DB, project string, cutoff int64, count int) ([]ArchiveBacklog, error) {
-	result := make([]ArchiveBacklog, count)
-	if count == 0 {
-		return result, nil
-	}
-	rows, err := db.QueryContext(ctx, `SELECT d.rowid % ?3 AS slot, COUNT(*), COALESCE(SUM(f.size),0)`+
-		archiveCandidates+` GROUP BY slot`, project, cutoff, count)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var slot int
-		var pending ArchiveBacklog
-		if err := rows.Scan(&slot, &pending.Files, &pending.Bytes); err != nil {
-			return nil, err
-		}
-		result[slot] = pending
-	}
-	return result, rows.Err()
-}
-
 // ArchiveTo copies one page of closed hours beyond the late-data window. A
 // complete, full page means the caller can continue from the saved cursor.
-func (c *Collector) ArchiveTo(ctx context.Context, targetID, targetPath string, slot, count int, usable uint64) (moved int, more bool, err error) {
+func (c *Collector) ArchiveTo(ctx context.Context, targetID, targetPath string, multiTarget bool, usable uint64) (moved int, more bool, err error) {
 	if c.BacklogBytes() >= backlogBusyBytes {
 		return 0, false, nil
 	}
@@ -162,9 +140,12 @@ func (c *Collector) ArchiveTo(ctx context.Context, targetID, targetPath string, 
 	if cursor.rowID == 0 {
 		cursor.hour = math.MinInt64
 	}
+	cutoff := ArchiveCutoff(time.Now(), c.currentPolicy().archiveWindow)
 	rows, err := a.reader.QueryContext(ctx, `SELECT f.id,d.relative,f.relative,d.rowid,d.hour,f.size,f.received`+
-		archiveCandidates+` AND d.rowid % ?3=?4 AND (d.hour,d.rowid)>(?5,?6) ORDER BY d.hour,d.rowid LIMIT ?7`,
-		a.project, ArchiveCutoff(time.Now(), c.currentPolicy().archiveWindow), count, slot, cursor.hour, cursor.rowID, archiveBatchSize)
+		archiveCandidates+` AND (?3=0 OR EXISTS (SELECT 1 FROM sac_archive_hours r
+          WHERE r.project=d.project AND r.hour=d.hour AND r.target_root=?4))
+          AND (d.hour,d.rowid)>(?5,?6) ORDER BY d.hour,d.rowid LIMIT ?7`,
+		a.project, cutoff, multiTarget, targetPath, cursor.hour, cursor.rowID, archiveBatchSize)
 	if err != nil {
 		return 0, false, err
 	}

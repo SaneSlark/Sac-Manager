@@ -126,7 +126,8 @@ direct:
     const list = /\/api\/stations\/live(\?preview=1)?$/
     const wave = '**/api/stations/live/waveform?*'
     const station = { network: 'AA', station_group: '01', station: 'ABCD' }
-    const items = [station, { ...station, station: 'FFFF' }]
+    const items = [station, { ...station, station: 'FFFF' },
+      ...Array.from({ length: 7 }, (_, i) => ({ ...station, station: 'STA' + i }))]
     let online = items
     const seen = new Set()
     let requests = 0
@@ -159,6 +160,21 @@ direct:
       await page.locator('.wave-chart').waitFor({ state: 'hidden' })
       await delay(2200)
       assert.equal(requests, paused + 1)
+      seen.clear()
+      for (const item of items) await table.getByLabel('选择台站 ' + item.station).check()
+      await actions.getByRole('button', { name: '实时波形（9）' }).click()
+      const pages = page.getByRole('group', { name: '波形分页' })
+      await pages.getByText('第 1 / 2 页 · 9 个台站').waitFor()
+      await page.locator('.wave-chart canvas').first().waitFor()
+      assert.deepEqual(seen, new Set(items.slice(0, 8).map(item => item.station)))
+      seen.clear()
+      await pages.getByRole('button', { name: '下一页' }).click()
+      await pages.getByText('第 2 / 2 页 · 9 个台站').waitFor()
+      await page.locator('.wave-chart canvas').first().waitFor()
+      assert.deepEqual([...seen], [items[8].station])
+      await page.keyboard.press('Escape')
+      await page.locator('.wave-chart').waitFor({ state: 'hidden' })
+      await actions.getByRole('button', { name: '清空选择' }).click()
       seen.clear()
       await table.getByLabel('选择台站 FFFF').check()
       await page.waitForResponse(r => r.url().endsWith('/stations/live'))
@@ -239,6 +255,7 @@ direct:
       const response = await route.fetch()
       const json = await response.json()
       json.archive_targets = [{ id: 'nas-1', path: '/nas-1', phase: 'retry', low_space: true,
+        counts_ready: true, first_hour: '2026-01-01 08:00', last_hour: '2026-01-01 13:00',
         error: ['a.sac', 'b.sac'].map(f => '暂时无法归档 SAC 文件 ' + f + ': 归档位置可写空间不足').join('\n') }]
       await route.fulfill({ response, json })
     })
@@ -250,6 +267,7 @@ direct:
       await click('运行状态')
       const card = page.locator('.settings-archive-card').first()
       await card.getByText('归档空间不足，待转存文件保留在本地。').waitFor()
+      assert.match(await card.innerText(), /2026-01-01 08:00 至 2026-01-01 13:00/)
       assert.doesNotMatch(await card.innerText(), /a\.sac/)
       await card.locator('summary').click()
       assert.match(await card.innerText(), /a\.sac[\s\S]*b\.sac/)
@@ -327,6 +345,35 @@ direct:
     assert.equal(queues.archive_mib_s, 20)
     assert.equal(queues.mqtt_queue_mib, 512)
     assert.equal(queues.jopens_queue_packets, 8192)
+  })
+
+  await t.test('单独暂停和恢复归档位置', async () => {
+    const path = join(dir, 'archive-test')
+    const save = async () => {
+      const response = page.waitForResponse(r => r.url() === settingsURL && r.request().method() === 'PUT')
+      await click('保存归档设置')
+      assert.equal((await response).status(), 200)
+      await page.getByRole('button', { name: '保存归档设置', exact: true }).waitFor()
+    }
+    await mkdir(path)
+    await click('添加归档位置')
+    await page.getByLabel('位置 1 路径', { exact: true }).fill(path)
+    await save()
+    await click('运行状态')
+    const card = page.locator('.settings-archive-card').filter({ hasText: path })
+    await card.getByRole('button', { name: '暂停归档' }).click()
+    await card.getByText('已暂停', { exact: true }).waitFor()
+    const settings = async () => (await (await fetch(settingsURL, { headers })).json()).archive_targets
+    assert.equal((await settings())[0].paused, true)
+    await page.reload()
+    await click('系统设置')
+    await click('运行状态')
+    await card.getByRole('button', { name: '恢复归档' }).click()
+    await card.getByRole('button', { name: '暂停归档' }).waitFor()
+    assert.equal((await settings())[0].paused, false)
+    await click('存储设置')
+    await page.locator('.archive-target-fields').getByRole('button', { name: '移除' }).click()
+    await save()
   })
 
   await t.test('MQTT 地址、会话参数和只读连接状态', async () => {

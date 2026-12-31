@@ -316,6 +316,9 @@ func (ctl *controller) apply(next config.Server) error {
 		return nil
 	}
 	for _, target := range next.ArchiveTargets {
+		if target.Paused {
+			continue
+		}
 		known := false
 		for _, old := range prev.ArchiveTargets {
 			if old.Path == target.Path {

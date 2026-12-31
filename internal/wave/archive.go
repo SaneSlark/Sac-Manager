@@ -1,9 +1,12 @@
 package wave
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -129,4 +132,115 @@ func directBase(key Key) string {
 		return path.Join(path.Dir(name), "JOPENS_"+strings.ReplaceAll(codes, "/", "_")+"_"+path.Base(name))
 	}
 	return name
+}
+
+type pendingHour struct {
+	hour int64
+	root string
+	ArchiveBacklog
+}
+
+func pendingHours(ctx context.Context, db *sql.DB, project string, cutoff int64) ([]pendingHour, error) {
+	rows, err := db.QueryContext(ctx, `SELECT d.hour,
+ COALESCE((SELECT target_root FROM sac_archive_hours r WHERE r.project=?1 AND r.hour=d.hour),''),
+ COUNT(*), SUM(f.size)`+archiveCandidates+` GROUP BY d.hour ORDER BY d.hour`, project, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var hours []pendingHour
+	for rows.Next() {
+		var d pendingHour
+		if err := rows.Scan(&d.hour, &d.root, &d.Files, &d.Bytes); err != nil {
+			return nil, err
+		}
+		hours = append(hours, d)
+	}
+	return hours, rows.Err()
+}
+
+func currentArchiveSlot(ctx context.Context, db *sql.DB, project string, roots []string) (int, error) {
+	var root string
+	err := db.QueryRowContext(ctx, "SELECT target_root FROM sac_archive_hours WHERE project=? ORDER BY hour DESC LIMIT 1", project).Scan(&root)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	return max(0, slices.Index(roots, root)), nil
+}
+
+func ArchiveBacklogs(ctx context.Context, db *sql.DB, project string, window time.Duration, roots []string) ([]ArchiveBacklog, error) {
+	result := make([]ArchiveBacklog, len(roots))
+	if len(roots) == 0 {
+		return result, nil
+	}
+	hours, err := pendingHours(ctx, db, project, ArchiveCutoff(time.Now(), window))
+	if err != nil {
+		return nil, err
+	}
+	slot, err := currentArchiveSlot(ctx, db, project, roots)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range hours {
+		i := slices.Index(roots, d.root)
+		if i < 0 {
+			i = slot
+		}
+		result[i].Files += d.Files
+		result[i].Bytes += d.Bytes
+	}
+	return result, nil
+}
+
+// PlanArchiveHours runs under the active plan's lock. Never hold a database
+// transaction while probing a mount. Existing assignments survive restarts.
+func (c *Collector) PlanArchiveHours(ctx context.Context, roots []string, available func(int) (uint64, error)) error {
+	a := c.archive
+	cutoff := ArchiveCutoff(time.Now(), c.currentPolicy().archiveWindow)
+	hours, err := pendingHours(ctx, a.reader, a.project, cutoff)
+	if err != nil || len(hours) == 0 {
+		return err
+	}
+	slot, err := currentArchiveSlot(ctx, a.reader, a.project, roots)
+	if err != nil {
+		return err
+	}
+	reserved := make([]uint64, len(roots))
+	for _, d := range hours {
+		if i := slices.Index(roots, d.root); i >= 0 {
+			reserved[i] += uint64(d.Bytes)
+		}
+	}
+	// Sample each volume once per plan. Account for pending bytes even
+	// when the search wraps around to an earlier volume.
+	free := make([]uint64, len(roots))
+	checked := make([]bool, len(roots))
+	for _, d := range hours {
+		if slices.Contains(roots, d.root) {
+			continue
+		}
+		for tried := 0; ; tried++ {
+			if tried == len(roots) {
+				return ErrArchiveSpace
+			}
+			if !checked[slot] {
+				free[slot], err = available(slot)
+				if err != nil {
+					return err
+				}
+				checked[slot] = true
+			}
+			if free[slot] >= reserved[slot] && free[slot]-reserved[slot] >= uint64(d.Bytes) {
+				break
+			}
+			slot = (slot + 1) % len(roots)
+		}
+		_, err = a.db.ExecContext(ctx, `INSERT INTO sac_archive_hours(project,hour,target_root) VALUES(?,?,?)
+ ON CONFLICT(project,hour) DO UPDATE SET target_root=excluded.target_root`, a.project, d.hour, roots[slot])
+		if err != nil {
+			return err
+		}
+		reserved[slot] += uint64(d.Bytes)
+	}
+	return nil
 }

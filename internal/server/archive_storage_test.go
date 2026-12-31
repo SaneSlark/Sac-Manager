@@ -175,6 +175,39 @@ direct:
 	second, _ := addFile(filesInRound + 1)
 	update([]config.ArchiveTarget{{ID: "nas-1", Path: secondPath}}, "", false)
 	wait("updated archive path did not move file", func() bool { return checkMoved(second, secondPath) })
+	paused := []config.ArchiveTarget{{ID: "nas-1", Path: secondPath, Paused: true}, {ID: "nas-2", Path: firstPath, Paused: true}}
+	update(paused, "", false)
+	wait("pause did not finish", func() bool {
+		status := s.archiveTargets()
+		return !s.archiveTargetsPending() && len(status) == 2 && status[0].Phase == "paused" && status[1].Phase == "paused"
+	})
+	saved, err := config.LoadServer(configPath)
+	if err != nil || len(saved.ArchiveTargets) != 2 || !saved.ArchiveTargets[0].Paused || !saved.ArchiveTargets[1].Paused {
+		t.Fatalf("pause not persisted: %v, %v", saved.ArchiveTargets, err)
+	}
+	third, _ := addFile(filesInRound + 2)
+	maintenance := filepath.Join(dir, "maintenance")
+	if err := os.Rename(secondPath, maintenance); err != nil {
+		t.Fatal(err)
+	}
+	paused[1].Paused = false
+	update(paused, "", false)
+	wait("paused target blocked other disk", func() bool { return checkMoved(third, firstPath) })
+	if _, err := os.Stat(secondPath); !os.IsNotExist(err) {
+		t.Fatalf("paused mount accessed: %v", err)
+	}
+	if !checkMoved(second, secondPath) {
+		t.Fatal("paused index removed")
+	}
+	if err := os.Rename(maintenance, secondPath); err != nil {
+		t.Fatal(err)
+	}
+	paused[0].Paused = false
+	update(paused, "", false)
+	wait("resumed archive was not checked", func() bool {
+		status := s.archiveTargets()
+		return !s.archiveTargetsPending() && status[0].Checked && !status[0].Paused
+	})
 	update([]config.ArchiveTarget{}, "", false)
 	wait("removed target is still active", func() bool { return len(s.archiveTargets()) == 0 && !s.archiveTargetsPending() })
 	if res := request(http.MethodGet, "files/"+first+"/download", nil); res.Body.String() != firstName {
@@ -183,6 +216,74 @@ direct:
 	update([]config.ArchiveTarget{{ID: "old-buffer", Path: cfg.Storage}}, filepath.Join(dir, "replacement-buffer"), true)
 	if len(s.archiveTargets()) != 0 || s.archiveTargetsPending() {
 		t.Fatal("archive overlapping the running buffer was applied before restart")
+	}
+}
+
+func TestArchiveRotationAcrossTwelveTargets(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := state.Open(filepath.Join(dir, "manager.db"), schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c, err := wave.NewCollector(db, "field", t.TempDir(), nil, time.Hour, time.Minute, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	const full = 1 << 30 // Reserve more GiB than the test volume holds.
+	targets := make([]config.ArchiveTarget, 12)
+	for i := range targets {
+		id := fmt.Sprintf("disk-%d", i+1)
+		targets[i] = config.ArchiveTarget{ID: id, Path: filepath.Join(dir, id), MinFreeGiB: full}
+		if i == 5 || i == 10 {
+			targets[i].Paused = true
+			targets[i].MinFreeGiB = 0
+			continue
+		}
+		if err := os.Mkdir(targets[i].Path, 0750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addHour := func(h int) {
+		t.Helper()
+		id := fmt.Sprintf("hour-%d", h)
+		if _, err := db.Exec(`INSERT INTO files(id,project,source,name,relative,station,channel,start,delta,points,size,sha,received)
+			VALUES(?,'field','mqtt-direct',?,?,'AA','EHZ','2020-01-01T00:00:00Z',1,2,10,'',1)`, id, id, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO wave_direct_hours(project,hour,node,channel,rate,network,station_group,relative,finalized,archive_relative)
+			VALUES('field',?,'AA','EHZ',1,'01','01',?,1,?)`, h*3600, id, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assign := func(h, disk int) {
+		t.Helper()
+		addHour(h)
+		if err := newArchivePlan(targets).assignHours(ctx, c, disk-1); err != nil {
+			t.Fatal(err)
+		}
+		var path string
+		if err := db.QueryRow("SELECT target_root FROM sac_archive_hours WHERE hour=?", h*3600).Scan(&path); err != nil || path != targets[disk-1].Path {
+			t.Fatalf("hour %d: expected disk %d, got %s, err=%v", h, disk, path, err)
+		}
+	}
+	targets[11].MinFreeGiB = 0
+	assign(1, 12)
+	targets[0].MinFreeGiB = 0
+	assign(2, 12)
+	targets[11].MinFreeGiB = full
+	assign(3, 1)
+	targets[0].MinFreeGiB = full
+	addHour(4)
+	if err := newArchivePlan(targets).assignHours(ctx, c, 0); !errors.Is(err, wave.ErrArchiveSpace) {
+		t.Fatalf("all full: %v", err)
+	}
+	for _, i := range []int{5, 10} {
+		if _, err := os.Stat(targets[i].Path); !os.IsNotExist(err) {
+			t.Fatalf("paused disk %d accessed", i+1)
+		}
 	}
 }
 
@@ -215,13 +316,13 @@ func TestMultipleArchiveTargetsBufferAndReadFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer collector.Close()
-	old := time.Now().Add(-5 * time.Hour).UTC().Truncate(time.Hour)
+	old := time.Now().Add(-6 * time.Hour).UTC().Truncate(time.Hour)
 	recent := time.Now().Add(-time.Hour).UTC().Truncate(time.Hour)
 	head := sac.GridHeader(sac.Grid{Rate: 1, Hour: old, Station: "AA", Channel: "EHZ"}, 2)
 	payload := append(head[:], make([]byte, 8)...)
 	ids := make([]string, 3)
 	paths := []string{"original/segment/archive-0.sac", "archive-1.sac", "archive-2.sac"}
-	for i, stamp := range []time.Time{old, old, recent} {
+	for i, stamp := range []time.Time{old.Add(time.Hour), old, recent} {
 		ids[i] = fmt.Sprintf("%064x", i+1)
 		relative := paths[i]
 		filePath := filepath.Join(local, filepath.FromSlash(relative))
@@ -273,11 +374,15 @@ func TestMultipleArchiveTargetsBufferAndReadFiles(t *testing.T) {
 	if err := s.syncFileCatalog(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if moved, _, err := collector.ArchiveTo(ctx, "a", offline, 0, 2, 1<<20); moved != 0 || err == nil {
+	// Two consecutive hours fit on separate volumes. The first goes offline after assignment.
+	if err := collector.PlanArchiveHours(ctx, []string{offline, online}, func(int) (uint64, error) { return uint64(len(payload)), nil }); err != nil {
+		t.Fatal(err)
+	}
+	if moved, _, err := collector.ArchiveTo(ctx, "a", offline, true, 1<<20); moved != 0 || err == nil {
 		t.Fatalf("offline target moved=%d err=%v", moved, err)
 	}
 	checkLocal(1, true)
-	if moved, _, err := collector.ArchiveTo(ctx, "b", online, 1, 2, 1<<20); moved != 1 || err != nil {
+	if moved, _, err := collector.ArchiveTo(ctx, "b", online, true, 1<<20); moved != 1 || err != nil {
 		t.Fatalf("healthy target moved=%d err=%v", moved, err)
 	}
 	checkLocal(0, false)
@@ -407,17 +512,21 @@ func TestMultipleArchiveTargetsBufferAndReadFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	status := s.archiveTargets()
+	wantHour := old.Add(time.Hour).In(sac.China).Format("2006-01-02 15:04")
+	if status[1].FirstHour != wantHour || status[1].LastHour != wantHour {
+		t.Fatalf("expected archive hour %s, got %+v", wantHour, status[1])
+	}
 	if !status[0].CountsReady || status[0].Files != 1 || status[1].Archived != 1 || status[1].ArchivedBytes != int64(len(payload)) || status[1].CleanupFiles != 0 {
 		t.Fatalf("unexpected archive backlog: %+v", status)
 	}
 	if err := os.Mkdir(offline, 0750); err != nil {
 		t.Fatal(err)
 	}
-	if moved, _, err := collector.ArchiveTo(ctx, "a", offline, 0, 2, uint64(len(payload)-1)); moved != 0 || err == nil {
+	if moved, _, err := collector.ArchiveTo(ctx, "a", offline, true, uint64(len(payload)-1)); moved != 0 || err == nil {
 		t.Fatalf("capacity-limited target moved=%d err=%v", moved, err)
 	}
 	checkLocal(1, true)
-	if moved, _, err := collector.ArchiveTo(ctx, "a", offline, 0, 2, 1<<20); moved != 1 || err != nil {
+	if moved, _, err := collector.ArchiveTo(ctx, "a", offline, true, 1<<20); moved != 1 || err != nil {
 		t.Fatalf("recovered target moved=%d err=%v", moved, err)
 	}
 	checkLocal(1, false)
@@ -428,7 +537,7 @@ func TestMultipleArchiveTargetsBufferAndReadFiles(t *testing.T) {
 	if _, err := db.Exec("UPDATE sac_archive_volumes SET identity='replacement' WHERE root=?", online); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := collector.ArchiveTo(ctx, "b", online, 1, 2, 1<<20); err == nil {
+	if _, _, err := collector.ArchiveTo(ctx, "b", online, true, 1<<20); err == nil {
 		t.Fatal("target worker accepted a different volume")
 	}
 	if res := get("/api/files/" + ids[0] + "/download"); res.Code != http.StatusServiceUnavailable {

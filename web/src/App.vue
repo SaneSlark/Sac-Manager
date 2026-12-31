@@ -5,7 +5,7 @@ import PageNavigation, {
 } from './Base.vue'
 import Jopens from './Jopens.vue'
 import { computed, defineAsyncComponent, defineComponent, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
-import { Clock, Odometer, ArrowRight, Box, Check, CircleCheck, Connection, DataLine, Delete, Document, Download, EditPen, FolderOpened, Grid, Link, Monitor, Plus, RefreshRight, Search, Setting, SwitchButton } from '@element-plus/icons-vue'
+import { Clock, Odometer, ArrowRight, Box, Check, CircleCheck, Connection, DataLine, Delete, Document, Download, EditPen, FolderOpened, Grid, Link, Monitor, Plus, RefreshRight, Search, Setting, SwitchButton, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 import ElButton from 'element-plus/es/components/button/index'
 import ElInput from 'element-plus/es/components/input/index'
 import 'element-plus/es/components/button/style/css'
@@ -39,7 +39,7 @@ const columns = {
   live: [['station','台站编号'],['network','网络'],['station_group','台站组'],['channels','分量'],['sample_rates_hz','采样率'],['files','SAC 文件数'],['latest','最新波形时间'],['seen','最新数据时间']],
   files: [['name','文件名'],['project','项目'],['station','台站编号'],['channel','分量'],['sample_rate_hz','采样率'],['start','波形开始时间'],['points','归档总点数'],['recorded_points','有效点数'],['missing','缺失点数'],['size','大小']],
 }
-const archivePhases = { checking: '检测中', processing: '检查并转存', idle: '等待下次检查', retry: '待重试', stalled: '长时间未响应' }
+const archivePhases = { paused: '已暂停', checking: '检测中', processing: '检查并转存', idle: '等待下次检查', retry: '待重试', stalled: '长时间未响应' }
 function archiveErrorSummary(target) {
   if (target.low_space) return '归档空间不足，待转存文件保留在本地。'
   if (target.error?.includes('\n') || target.error?.length > 80) return '归档异常，请展开运行详情查看。'
@@ -394,7 +394,6 @@ const canSaveProject = computed(() => !!form.id.trim() && !!form.name.trim() &&
   (form.id.trim() !== form.originalId || form.name.trim() !== form.originalName))
 const liveStations = shallowRef(null)
 const liveCountLabel = computed(() => liveStations.value?.length + (liveStations.value?.[0]?.jopens ? ' 个通道' : ' 个台站'))
-const livePageSize = 3
 const liveNotice = ref('')
 const livePaused = ref(false)
 const dialogTitle = computed(() => liveStations.value
@@ -479,9 +478,7 @@ const waveError = ref('')
 const waveLoading = ref(false)
 const wavePage = ref(1)
 const wavePageSize = 8
-const wavePageCount = computed(() => liveStations.value
-  ? Math.ceil(liveStations.value.length / livePageSize)
-  : Math.ceil(waveRows.value.length / wavePageSize))
+const wavePageCount = computed(() => Math.ceil((liveStations.value ?? waveRows.value).length / wavePageSize))
 const effectiveIntervals = computed(() => [...new Set(waveTraces.value.map(({ trace }) =>
   Number(trace.interval_ms.toFixed(2))))].sort((a, b) => a - b))
 
@@ -1379,6 +1376,38 @@ function markSettingsDirty(section) {
     if (status.dirty) status.dirty = JSON.stringify(settingsValues(section)) !== status.baseline
   })
 }
+async function toggleArchivePause(target) {
+  const status = settingsStatus.archive
+  if (status.saving || state.storage.archive_targets_pending) return
+  if (status.dirty) return window.alert('请先保存或撤销存储设置中未保存的归档修改。')
+  const { archive_targets, revision } = state.settings
+  const selected = archive_targets?.find(t => t.id === target.id && t.path === target.path)
+  if (!selected || !!selected.paused !== !!target.paused) {
+    return window.alert('归档配置已变化，请刷新后重试。')
+  }
+  const prompt = target.paused
+    ? '恢复后会继续转存和清理缺失文件的索引。请确认磁盘已挂载并完成数据核对。'
+    : '新小时将跳过此位置。请等运行状态显示“已暂停”后再维护磁盘。'
+  if (!window.confirm(`${target.paused ? '恢复' : '暂停'}归档位置 ${target.id}？\n${target.path}\n${prompt}`)) return
+  const requestSession = session
+  status.saving = true
+  try {
+    const targets = archive_targets.map(t => t === selected ? { ...t, paused: !t.paused } : t)
+    const result = await (await api('settings', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revision, archive_targets: targets }),
+    })).json()
+    if (requestSession.signal.aborted) return
+    for (const draft of Object.values(settingsStatus)) {
+      if (draft.dirty && draft.revision === revision) draft.revision = result.revision
+    }
+    await load(false)
+  } catch (e) {
+    if (!requestSession.signal.aborted) window.alert(e.message)
+  } finally {
+    if (!requestSession.signal.aborted) status.saving = false
+  }
+}
 async function confirmArchiveVolume(target) {
   if (!window.confirm([`确认将 ${target.path} 绑定到当前存储？`, target.candidate_volume,
     '请先核对磁盘或网络共享。确认后将恢复转存、移除已转存的本地副本，并清理此位置缺失文件的索引。'].join('\n'))) return
@@ -1501,7 +1530,7 @@ watch([liveStations, livePaused, dialog, wavePage], ([stations, paused, mode, pa
     waveError.value = liveNotice.value = ''
   }
   if (paused) return
-  const visible = stations.slice((pageNo - 1) * livePageSize, pageNo * livePageSize)
+  const visible = stations.slice((pageNo - 1) * wavePageSize, pageNo * wavePageSize)
   const controller = new AbortController()
   const { signal } = controller
   let refresh
@@ -2030,12 +2059,13 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                 <h2 id="settings-target-status-title">归档位置运行状态</h2>
                 <ElButton native-type="button" @click="settingsSection = 'storage'">归档设置</ElButton>
               </div>
-              <p v-if="state.storage?.archive_targets_pending" class="settings-switch-status" role="status">归档位置正在切换，当前转存批次结束后生效。</p>
+              <p v-if="state.storage?.archive_targets_pending" class="settings-switch-status" role="status">正在等待转存和后台检查结束，请等目标位置显示“已暂停”后再维护。</p>
+              <p v-else-if="state.storage?.archive_targets?.length && state.storage.archive_targets.every(t => t.paused)" class="settings-switch-status" role="status">所有归档位置已暂停，待转存文件保留在本地，请留意缓冲盘空间。</p>
               <div v-if="state.storage?.archive_targets?.length" class="settings-archive-cards">
                 <article v-for="target in state.storage.archive_targets" :key="target.id" class="settings-archive-card">
                   <header>
                     <h3>{{ target.id }}</h3>
-                    <span class="badge" :class="target.error ? 'offline' : target.phase === 'processing' || target.checked ? 'good' : ''">
+                    <span class="badge" :class="target.paused ? 'archive-paused' : target.error ? 'offline' : target.phase === 'processing' || target.checked ? 'good' : ''">
                       {{ archivePhases[target.phase] || (target.error ? '待重试' : target.checked ? '可用' : '检测中') }}
                     </span>
                   </header>
@@ -2062,19 +2092,26 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
                       <dd v-if="target.counts_ready" class="config-path">{{ size(target.archived_bytes) }}</dd>
                     </div>
                   </dl>
+                  <p v-if="target.counts_ready && target.first_hour" class="config-path">归档时段（北京时间）{{ target.first_hour }}<template v-if="target.last_hour !== target.first_hour"> 至 {{ target.last_hour }}</template></p>
                   <p v-if="target.counts_ready && target.cleanup_pending_files" class="config-path">{{ target.cleanup_pending_files }} 个本地副本待清理</p>
-                  <details class="settings-archive-details">
-                    <summary>运行详情</summary>
-                    <p v-if="target.error && target.error !== archiveErrorSummary(target)" class="settings-archive-error">{{ target.error }}</p>
-                    <dl>
-                      <dt>最低保留空间</dt><dd>{{ target.min_free_gib ?? 0 }} GiB</dd>
-                      <dt>最近检查</dt><dd>{{ show(target.last_check_at, 'seen') }}</dd>
-                      <dt>下次检查</dt><dd>{{ show(target.next_check_at, 'seen') }}</dd>
-                      <dt>最近转存</dt><dd>{{ show(target.last_moved_at, 'seen') }}</dd>
-                      <dt>最近一轮转存</dt><dd>{{ target.last_check_at ? target.last_batch + ' 个' : '—' }}</dd>
-                    </dl>
-                    <p class="config-path">以上时间均为北京时间。</p>
-                  </details>
+                  <div class="archive-footer">
+                    <details class="settings-archive-details">
+                      <summary>运行详情</summary>
+                      <p v-if="target.paused" class="config-path">转存和索引清理已暂停。维护期间请避免读取此盘文件。</p>
+                      <p v-if="target.error && target.error !== archiveErrorSummary(target)" class="settings-archive-error">{{ target.error }}</p>
+                      <dl>
+                        <dt>最低保留空间</dt><dd>{{ target.min_free_gib ?? 0 }} GiB</dd>
+                        <dt>最近检查</dt><dd>{{ show(target.last_check_at, 'seen') }}</dd>
+                        <dt>下次检查</dt><dd>{{ show(target.next_check_at, 'seen') }}</dd>
+                        <dt>最近转存</dt><dd>{{ show(target.last_moved_at, 'seen') }}</dd>
+                        <dt>最近一轮转存</dt><dd>{{ target.last_check_at ? target.last_batch + ' 个' : '—' }}</dd>
+                      </dl>
+                      <p class="config-path">以上时间均为北京时间。</p>
+                    </details>
+                    <ElButton native-type="button" class="archive-toggle" text :type="target.paused ? 'primary' : 'default'"
+                      :icon="target.paused ? VideoPlay : VideoPause" :disabled="settingsStatus.archive.saving || state.storage.archive_targets_pending"
+                      @click="toggleArchivePause(target)">{{ target.paused ? '恢复归档' : '暂停归档' }}</ElButton>
+                  </div>
                 </article>
               </div>
               <p v-else class="panel-empty">{{ state.storage ? '暂无运行中的归档位置。' : refreshError ? '归档运行状态暂不可用。' : '正在读取归档运行状态…' }}</p>
@@ -2141,9 +2178,11 @@ onBeforeUnmount(() => { session.abort(); cancelLoading(); projectStationsRequest
               </fieldset>
               <fieldset class="settings-edit-fields settings-target-form" :disabled="settingsStatus.archive.saving">
                 <p class="settings-note">保存后在线切换归档位置，已转存的文件仍从原位置读取。</p>
+                <p v-if="settingsForm.archive_targets.length > 1" class="settings-note">按列表顺序循环选盘，跳过已暂停的位置。扣除保留空间和待转存量后，当前盘放不下整小时文件时检查下一盘。所有位置都放不下时保留在本地。</p>
+                <p v-if="settingsForm.archive_targets.length" class="settings-note">在“运行状态”中可单独暂停或恢复归档位置。</p>
                 <p v-if="!settingsForm.archive_targets.length" class="settings-note">暂无已配置的归档位置。</p>
                 <div v-for="(target, index) in settingsForm.archive_targets" :key="index" class="archive-target-fields">
-                  <label>位置编号<ElInput v-model="target.id" :aria-label="'位置 ' + (index + 1) + ' 编号'" @input="markSettingsDirty('archive')" /></label>
+                  <label>位置编号{{ target.paused ? '（已暂停）' : '' }}<ElInput v-model="target.id" :aria-label="'位置 ' + (index + 1) + ' 编号'" @input="markSettingsDirty('archive')" /></label>
                   <label>路径<ElInput v-model="target.path" :aria-label="'位置 ' + (index + 1) + ' 路径'" placeholder="服务器上的绝对路径" @input="markSettingsDirty('archive')" /></label>
                   <label>最低剩余 GiB<ElInput v-model.number="target.min_free_gib" :aria-label="'位置 ' + (index + 1) + ' 最低剩余空间'" type="number" min="0" step="1" @input="markSettingsDirty('archive')" /></label>
                   <ElButton native-type="button" @click="removeArchiveTarget(index)">移除</ElButton>

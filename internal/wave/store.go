@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS wave_direct_hours(project TEXT NOT NULL,hour INTEGER 
  PRIMARY KEY(project,relative));
 CREATE INDEX IF NOT EXISTS wave_direct_hours_due ON wave_direct_hours(project,finalized,hour);
 CREATE INDEX IF NOT EXISTS wave_direct_hours_storage_due ON wave_direct_hours(project,hour) WHERE finalized=1 AND rename_to='' AND archived_storage=0;
+CREATE TABLE IF NOT EXISTS sac_archive_hours(
+ project TEXT NOT NULL, hour INTEGER NOT NULL, target_root TEXT NOT NULL, PRIMARY KEY(project,hour));
 CREATE TABLE IF NOT EXISTS sac_archive_moves(
  file_id TEXT PRIMARY KEY, project TEXT NOT NULL, base_relative TEXT NOT NULL, local_relative TEXT NOT NULL,
  hour INTEGER NOT NULL, target_id TEXT NOT NULL, target_root TEXT NOT NULL, target_relative TEXT NOT NULL,

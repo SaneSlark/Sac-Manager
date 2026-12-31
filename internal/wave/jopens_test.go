@@ -178,7 +178,7 @@ func TestJOPENSContinuousWriteAndCompleteArchive(t *testing.T) {
 		t.Fatal(complete, e)
 	}
 	dest := t.TempDir()
-	n, _, err := c.ArchiveTo(ctx, "nas", dest, 0, 1, 1<<30)
+	n, _, err := c.ArchiveTo(ctx, "nas", dest, false, 1<<30)
 	if err != nil {
 		t.Fatal(err)
 	}

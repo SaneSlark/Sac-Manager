@@ -119,19 +119,27 @@ type archiveTargetStatus struct {
 
 type archiveTargetCounts struct {
 	wave.ArchiveBacklog
-	Archived      int64 `json:"archived_files"`
-	ArchivedBytes int64 `json:"archived_bytes"`
-	CleanupFiles  int64 `json:"cleanup_pending_files"`
+	FirstHour     string `json:"first_hour,omitempty"`
+	LastHour      string `json:"last_hour,omitempty"`
+	Archived      int64  `json:"archived_files"`
+	ArchivedBytes int64  `json:"archived_bytes"`
+	CleanupFiles  int64  `json:"cleanup_pending_files"`
 }
 
 type archivePlan struct {
-	targets []config.ArchiveTarget
-	health  []atomic.Pointer[archiveTargetStatus]
-	counts  atomic.Pointer[[]archiveTargetCounts]
+	planning sync.Mutex
+	roots    []string
+	targets  []config.ArchiveTarget
+	health   []atomic.Pointer[archiveTargetStatus]
+	counts   atomic.Pointer[[]archiveTargetCounts]
 }
 
 func newArchivePlan(targets []config.ArchiveTarget) *archivePlan {
-	return &archivePlan{targets: slices.Clone(targets), health: make([]atomic.Pointer[archiveTargetStatus], len(targets))}
+	roots := make([]string, len(targets))
+	for i, t := range targets {
+		roots[i] = t.Path
+	}
+	return &archivePlan{roots: roots, targets: slices.Clone(targets), health: make([]atomic.Pointer[archiveTargetStatus], len(targets))}
 }
 
 type archiveManager struct {
@@ -168,6 +176,9 @@ func (s *Server) runArchives(ctx context.Context, collector *wave.Collector) {
 		planCtx, cancel := context.WithCancel(ctx)
 		var workers sync.WaitGroup
 		for slot := range plan.targets {
+			if plan.targets[slot].Paused {
+				continue
+			}
 			recheck := make(chan struct{})
 			workers.Go(func() { s.runArchiveTarget(planCtx, ctx, collector, plan, slot, recheck) })
 			workers.Go(func() {
@@ -199,7 +210,7 @@ func (s *Server) runArchives(ctx context.Context, collector *wave.Collector) {
 			case <-s.archives.wake:
 			}
 		}
-		// Finish in-flight batches before starting any workers with new shard assignments.
+		// Publish the next plan only after transfers and reconciliation have stopped.
 		cancel()
 		workers.Wait()
 		collector.ResetArchiveScans()
@@ -263,6 +274,39 @@ func (s *Server) runArchiveTarget(ctx, batchCtx context.Context, collector *wave
 	}
 }
 
+func (plan *archivePlan) assignHours(ctx context.Context, collector *wave.Collector, slot int) error {
+	if len(plan.targets) < 2 {
+		return nil
+	}
+	plan.planning.Lock()
+	defer plan.planning.Unlock()
+	// A mount error belongs to the affected target only. Other workers
+	// can still finish hours already assigned to their own volumes.
+	failedSlot := -1
+	err := collector.PlanArchiveHours(ctx, plan.roots, func(i int) (uint64, error) {
+		t := plan.targets[i]
+		// Keep existing hours pinned, but never probe a paused mount.
+		if t.Paused {
+			return 0, nil
+		}
+		if err := collector.PrepareArchive(ctx, t.Path); err != nil {
+			failedSlot = i
+			return 0, fmt.Errorf("%s: %w", t.ID, err)
+		}
+		_, free, err := diskSpace(t.Path)
+		if err != nil {
+			failedSlot = i
+			return 0, fmt.Errorf("%s: %w", t.ID, err)
+		}
+		reserve := t.MinFreeGiB << 30
+		return free - min(free, reserve), nil
+	})
+	if failedSlot >= 0 && failedSlot != slot {
+		return nil
+	}
+	return err
+}
+
 func runArchiveRound(ctx, batchCtx context.Context, collector *wave.Collector, plan *archivePlan, slot int, status archiveTargetStatus) (archiveTargetStatus, error) {
 	target := plan.targets[slot]
 	reserve := target.MinFreeGiB << 30
@@ -272,7 +316,10 @@ func runArchiveRound(ctx, batchCtx context.Context, collector *wave.Collector, p
 	if err := collector.PrepareArchive(ctx, target.Path); err != nil {
 		return status, err
 	}
-	var roundErr error
+	roundErr := plan.assignHours(ctx, collector, slot)
+	if errors.Is(roundErr, wave.ErrArchiveSpace) {
+		status.LowSpace = true
+	}
 	for ctx.Err() == nil {
 		// Recheck available space before copying each page of an active round.
 		total, free, err := diskSpace(target.Path)
@@ -292,7 +339,7 @@ func runArchiveRound(ctx, batchCtx context.Context, collector *wave.Collector, p
 		processing.Phase = "processing"
 		processing.lastActivity = time.Now()
 		plan.health[slot].Store(&processing)
-		moved, more, err := collector.ArchiveTo(batchCtx, target.ID, target.Path, slot, len(plan.targets), free-reserve)
+		moved, more, err := collector.ArchiveTo(batchCtx, target.ID, target.Path, len(plan.targets) > 1, free-reserve)
 		status.LastBatch += moved
 		if moved > 0 {
 			status.LastMovedAt = time.Now().Unix()
@@ -314,16 +361,17 @@ func runArchiveRound(ctx, batchCtx context.Context, collector *wave.Collector, p
 
 func (s *Server) loadArchiveCounts(ctx context.Context, plan *archivePlan) error {
 	targets := plan.targets
-	backlogs, err := wave.ArchiveBacklogs(ctx, s.readDB(), s.cfg.Direct.Project, wave.ArchiveCutoff(time.Now(), s.runtimeConfig().Direct.ArchiveLateWindow), len(targets))
+	backlogs, err := wave.ArchiveBacklogs(ctx, s.readDB(), s.cfg.Direct.Project, s.runtimeConfig().Direct.ArchiveLateWindow, plan.roots)
 	if err != nil {
 		return err
 	}
 	counts := make([]archiveTargetCounts, len(targets))
 	for slot, target := range targets {
 		counts[slot].ArchiveBacklog = backlogs[slot]
-		if err := s.readDB().QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(size),0),COUNT(*) FILTER (WHERE local_removed=0)
+		if err := s.readDB().QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(size),0),COUNT(*) FILTER (WHERE local_removed=0),
+ COALESCE(strftime('%Y-%m-%d %H:00',MIN(hour),'unixepoch','+8 hours'),''),COALESCE(strftime('%Y-%m-%d %H:00',MAX(hour),'unixepoch','+8 hours'),'')
 			FROM sac_archive_moves WHERE target_id=? AND target_root=?`, target.ID, target.Path).
-			Scan(&counts[slot].Archived, &counts[slot].ArchivedBytes, &counts[slot].CleanupFiles); err != nil {
+			Scan(&counts[slot].Archived, &counts[slot].ArchivedBytes, &counts[slot].CleanupFiles, &counts[slot].FirstHour, &counts[slot].LastHour); err != nil {
 			return err
 		}
 	}
@@ -359,7 +407,9 @@ func (s *Server) archiveTargets() []archiveTargetStatus {
 	counts := plan.counts.Load()
 	for slot, target := range targets {
 		status := archiveTargetStatus{ArchiveTarget: target}
-		if cached := plan.health[slot].Load(); cached != nil {
+		if target.Paused {
+			status.Phase = "paused"
+		} else if cached := plan.health[slot].Load(); cached != nil {
 			status = *cached
 			if status.Phase == "checking" && time.Since(status.lastActivity) > time.Minute {
 				status.Phase = "stalled"

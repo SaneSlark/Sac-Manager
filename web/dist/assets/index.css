@@ -5362,9 +5362,36 @@ th .live-bulk .file-action:after {
 
 .settings-archive-card header {
   justify-content: space-between;
-  align-items: flex-start;
+  align-items: center;
   gap: 10px;
   display: flex;
+}
+
+.settings-archive-card .archive-paused {
+  color: #905800;
+  background: #fff4dd;
+}
+
+.archive-footer {
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  display: grid;
+}
+
+.archive-footer > * {
+  grid-area: 1 / 1;
+}
+
+.settings-archive-card .archive-toggle {
+  justify-self: end;
+  margin-right: -6px;
+  padding: 6px;
+  font-size: 13px;
+  position: relative;
+}
+
+.settings-archive-card .archive-toggle .el-icon {
+  font-size: 16px;
 }
 
 .settings-archive-card h3 {
@@ -5432,6 +5459,7 @@ th .live-bulk .file-action:after {
   color: var(--accent);
   cursor: pointer;
   font-size: 13px;
+  line-height: 32px;
 }
 
 .settings-archive-details dl {

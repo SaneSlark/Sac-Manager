@@ -126,7 +126,7 @@ func TestArchiveContinuesAfterCandidateCannotBeCopied(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			moved, _, err := collector.ArchiveTo(ctx, "target", destination, 0, 1, budget)
+			moved, _, err := collector.ArchiveTo(ctx, "target", destination, false, budget)
 			if moved != 1 || !errors.Is(err, errArchiveCandidate) || !strings.Contains(err.Error(), wantError) {
 				t.Fatalf("moved=%d error=%v", moved, err)
 			}
@@ -148,7 +148,7 @@ func TestArchiveContinuesAfterCandidateCannotBeCopied(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if moved, _, err := collector.ArchiveTo(ctx, "target", destination, 0, 1, 1<<20); moved != 1 || err != nil {
+			if moved, _, err := collector.ArchiveTo(ctx, "target", destination, false, 1<<20); moved != 1 || err != nil {
 				t.Fatalf("retry moved=%d error=%v", moved, err)
 			}
 		})
@@ -204,7 +204,7 @@ func TestArchiveSkipsFullBatchOfTruncatedFilesAndRetriesAfterRepair(t *testing.T
 		}
 	}
 	move := func() (int, bool, error) {
-		return collector.ArchiveTo(ctx, "target", destination, 0, 1, uint64(len(payload)))
+		return collector.ArchiveTo(ctx, "target", destination, false, uint64(len(payload)))
 	}
 	if moved, more, err := move(); moved != 0 || !more || !errors.Is(err, errArchiveCandidate) {
 		t.Fatalf("truncated batch moved=%d more=%t error=%v", moved, more, err)
@@ -258,7 +258,7 @@ func TestMovedSACRehydratesForLateSamples(t *testing.T) {
 	if err := archive.finalizeClosed(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	if moved, _, err := collector.ArchiveTo(ctx, "target", destination, 0, 1, 1<<20); moved != 1 || err != nil {
+	if moved, _, err := collector.ArchiveTo(ctx, "target", destination, false, 1<<20); moved != 1 || err != nil {
 		t.Fatalf("moved %d: %v", moved, err)
 	}
 	name := directNameWithMissing(archiveName(key), 3599)
@@ -377,7 +377,7 @@ func TestLateRewriteCleansObsoleteArchiveCopy(t *testing.T) {
 	if err := archive.finalizeClosed(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	if moved, _, err := collector.ArchiveTo(ctx, "target", destination, 0, 1, 1<<20); moved != 1 || err != nil {
+	if moved, _, err := collector.ArchiveTo(ctx, "target", destination, false, 1<<20); moved != 1 || err != nil {
 		t.Fatalf("moved %d: %v", moved, err)
 	}
 	oldName := directNameWithMissing(archiveName(key), 3599)
@@ -401,7 +401,7 @@ func TestLateRewriteCleansObsoleteArchiveCopy(t *testing.T) {
 	if err := archive.finalizeClosed(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	if moved, _, err := collector.ArchiveTo(ctx, "target", destination, 0, 1, 1<<20); moved != 1 || err != nil {
+	if moved, _, err := collector.ArchiveTo(ctx, "target", destination, false, 1<<20); moved != 1 || err != nil {
 		t.Fatalf("re-archive moved %d: %v", moved, err)
 	}
 	if _, err := os.Stat(oldRemote); !errors.Is(err, os.ErrNotExist) {
@@ -429,7 +429,7 @@ func TestArchiveCleanupRequiresVerifiedVolume(t *testing.T) {
 	}
 	defer c.Close()
 	ctx := t.Context()
-	if _, _, err := c.ArchiveTo(ctx, "dest", target, 0, 1, 1<<20); err != nil {
+	if _, _, err := c.ArchiveTo(ctx, "dest", target, false, 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"missing", "present", "local"} {

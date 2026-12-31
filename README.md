@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml/badge.svg)](https://github.com/SaneSlark/Sac-Manager/actions/workflows/SacManager.yml)
 
-[下载 v1.3.0](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.3.0) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
+[下载 v1.3.1](https://github.com/SaneSlark/Sac-Manager/releases/tag/v1.3.1) · [更新日志](CHANGELOG.md) · [快速开始](#快速开始) · [Docker 部署](#docker-compose)
 
 SacManager 通过 MQTT 和 JOPENS SSS 实时采集地动仪波形，按样本时间、台站、分量和采样率生成每小时的 SAC 文件。缺失采样点用 NaN 标记，迟到样本可回填。JOPENS 还支持通过 AWS 补采历史波形。
 
@@ -235,6 +235,7 @@ archive_targets:
   - id: nas-east
     path: /mnt/nas-east/sac
     min_free_gib: 100
+    paused: false
   - id: nas-west
     path: /mnt/nas-west/sac
     min_free_gib: 100
@@ -243,6 +244,7 @@ archive_targets:
 - 最多 32 个位置，`id` 不能重复，路径必须为绝对路径。
 - 归档路径不能与 `storage` 或其他归档路径重叠。
 - `min_free_gib` 是继续向该位置转存所需的最低剩余空间，`0` 表示不限制。
+- `paused` 默认为 `false`。在“系统设置 → 运行状态 → 归档位置运行状态”中点击对应位置的“暂停归档”或“恢复归档”即可在线切换，重启后仍保留设置。
 - 在管理台保存归档位置后，服务会在当前转存批次结束后切换到新配置。已转存的文件仍从原位置读取。本地缓冲路径、归档等待期和 MQTT 接收时限保存后自动应用。
 
 ### 完整示例
@@ -418,9 +420,9 @@ direct:
 
 MQTT 离线台站会一直保留。勾选一个或多个离线台站后，点击「操作」列表头的「删除（数量）」，再点击「确认删除」。这会永久删除所选台站的状态记录，保留历史 SAC 文件和项目归属。再次收到该台站的波形报文后，列表会重新显示它。在线和离线台站分开选择，切换时清空原选择。
 
-在「运行总览 → 在线台站」或「台站状态 → MQTT 台站列表」中，点击最右侧「操作」列的波形图标查看单台。勾选台站后，已选行自动置顶，表头显示「波形」按钮和已选数量。点击按钮即可对比，每页最多显示 3 个台站。点击旁边的 × 清空选择。
+在「运行总览 → 在线台站」或「台站状态 → MQTT 台站列表」中，点击最右侧「操作」列的波形图标查看单台。勾选台站后，已选行自动置顶，表头显示「波形」按钮和已选数量。点击按钮即可对比，每页最多显示 8 个台站。点击旁边的 × 清空选择。
 
-「台站状态 → JOPENS 台站」可按在线通道查看和对比波形，每页最多显示 3 条通道。波形标签包含台网、台站、位置码和分量。页面每分钟刷新一次通道目录，刷新失败时保留上次成功获取的目录。
+「台站状态 → JOPENS 台站」可按在线通道查看和对比波形，每页最多显示 8 条通道。波形标签包含台网、台站、位置码和分量。页面每分钟刷新一次通道目录，刷新失败时保留上次成功获取的目录。
 
 台站或通道离线后，管理台会自动取消对应的波形勾选并停止请求其波形，不弹出提示。其他在线波形继续显示，当前查看的台站或通道全部离线后，波形窗口自动关闭。
 
@@ -680,18 +682,18 @@ sudo systemctl enable --now SacManager
 
 在 GitHub Actions 中运行 `SacManager` 工作流并填写 `vX.Y.Z`。测试和构建通过后，工作流会创建 GitHub Release 及对应标签。附件包含 Windows amd64、Linux amd64、Linux arm64 二进制、Linux amd64 Docker 镜像和 SHA-256 校验文件。同一个 Docker 镜像会发布到 GitHub Packages，最新正式发行版也会更新镜像的 `latest` 标签。
 
-从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.3.0`。
+从 GitHub Packages 拉取镜像并用 Docker Compose 启动。以下命令使用仓库自带的 `compose.yaml`，固定运行 `v1.3.1`。
 
 ```sh
-docker pull ghcr.io/saneslark/sac-manager:v1.3.0
-SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.3.0 docker compose up -d --no-build
+docker pull ghcr.io/saneslark/sac-manager:v1.3.1
+SAC_IMAGE=ghcr.io/saneslark/sac-manager:v1.3.1 docker compose up -d --no-build
 ```
 
 也可以下载 Release 附件，导入镜像后启动。
 
 ```sh
 docker load -i SacManager-docker-linux-amd64.tar.gz
-SAC_IMAGE=sacmanager:v1.3.0 docker compose up -d --no-build
+SAC_IMAGE=sacmanager:v1.3.1 docker compose up -d --no-build
 ```
 
 ```sh
@@ -719,7 +721,12 @@ make release
 
 ### 归档位置
 
-- 每个位置独立转存，空间不足或不可访问时文件保留在本地并等待重试。
+- 按小时转存。配置多个位置时，按时间先后汇总每小时已封存文件的实际字节数。
+- 首次从列表第一个位置开始，之后从最新分配的小时所在盘继续。扣除保留空间和已分配的待转存量后，若放不下该小时全部文件，则按列表顺序循环检查，最后一盘之后回到第一盘。跳过已暂停的位置。检查一圈仍放不下或全部暂停时，文件保留在本地。循环选盘不会为腾出空间删除或覆盖历史文件。
+- 维护磁盘前点击“暂停归档”，等状态显示“已暂停”。此时该位置的转存、后台核对及清理已停止，已分配给它的小时等待恢复，其他位置继续接收新小时。暂停不阻止下载、预览等读取，请先结束相关操作。迁移后核验副本再清空原盘。
+- 恢复前请核对挂载和文件。恢复后缺失文件的索引会按下述规则清理，手动迁移到其他路径的文件不会自动重新关联。恢复的位置按原顺序参与循环，当前写入盘仍能容纳下一小时就继续使用。
+- 每小时的目标路径记录在 SQLite 中。同一小时的补采和重试沿用该路径。目标暂时不可访问或分配后空间不足时，文件留在本地等待恢复。移除目标或修改路径后，待转存文件按当前配置重新选盘。
+- 已归档文件不迁移。运行状态显示各位置已归档文件的最早和最晚小时（北京时间），旧数据可能在多个位置有相同时段。
 - 服务启动或归档位置配置切换后立即检查。每轮结束后间隔一小时再检查；有积压时，同一轮内分批转存并在写入前核对可用空间。
 - 复制后校验 SHA-256，写入位置索引，再清理本地副本；文件 ID 保持不变，下载与波形预览不受影响。
 - 清理本地副本后，自动移除已空的小时目录和日期目录。保留本地磁盘根目录及所有非空目录，收到迟到数据时会按需重建目录。
